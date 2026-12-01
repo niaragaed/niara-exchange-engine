@@ -5,7 +5,11 @@
  *
  *   node --env-file=.env scripts/counter-order.ts --side sell|buy --price 25 --quantity 5
  *        [--wallet equity-seller|equity-buyer] [--expires-hours 24] [--dry-run]
+ *        [--display-quantity 2]
  *        [--engine-url http://127.0.0.1:8787]
+ *
+ * --display-quantity: an ICEBERG order (intent v3, GTC): only that many shares show in the
+ * book at a time, the rest is hidden and refreshes the slice as it fills.
  *
  * --engine-url: the order service to trade against (default: the local one). https
  * anywhere; plain http only for localhost. For the deployed service:
@@ -67,6 +71,7 @@ const { values: args } = parseArgs({
     wallet: { type: "string", default: "equity-seller" },
     "expires-hours": { type: "string", default: "24" },
     "engine-url": { type: "string", default: "http://127.0.0.1:8787" },
+    "display-quantity": { type: "string" },
     "dry-run": { type: "boolean", default: false },
   },
 });
@@ -148,6 +153,7 @@ async function main(): Promise<void> {
     price: args.price,
     expiresAt: Math.floor(Date.now() / 1000) + hours * 3600,
     nonce: randomBytes(16).toString("hex"),
+    ...(args["display-quantity"] !== undefined && { displayQuantity: args["display-quantity"] }),
   });
   const need = counterDelegation(intent);
   const needMint = new PublicKey(need.mint);
@@ -157,7 +163,7 @@ async function main(): Promise<void> {
   const tokenAccount = associatedTokenAddress(needMint, owner.publicKey, mintAccount.owner);
 
   say(`wallet:  ${owner.publicKey.toBase58()} (demo "${args.wallet}" wallet)`);
-  say(`order:   ${side} ${formatUnits(intent.quantity, market.assetDecimals)} tEQTY at ${args.price} mockUSDT per share (limit ${intent.limitPrice} base units per lot), expires ${new Date(intent.expiresAt * 1000).toISOString()}`);
+  say(`order:   ${side} ${formatUnits(intent.quantity, market.assetDecimals)} tEQTY ${intent.displayQuantity !== undefined ? `iceberg (shows ${formatUnits(intent.displayQuantity, market.assetDecimals)}) ` : ""}at ${args.price} mockUSDT per share (limit ${intent.limitPrice} base units per lot), expires ${new Date(intent.expiresAt * 1000).toISOString()}`);
   say(`delegation: exactly ${formatUnits(need.amount, needDecimals)} ${symbol} to the vault PDA ${p.vaultAuthority().toBase58()}`);
 
   const others = await http("GET", `/v1/orders?chain=solana-devnet&wallet=${owner.publicKey.toBase58()}&limit=100`);

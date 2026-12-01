@@ -21,6 +21,25 @@ describe("counter order intent", () => {
     expect(counterIntent(market, { ...args, price: "25.5" }).limitPrice).toBe(25_500_000n);
   });
 
+  it("signs a v3 iceberg intent with --display-quantity, and the service's parser and signature check accept it", async () => {
+    const owner = Keypair.generate();
+    const i = counterIntent(market, { ...args, wallet: owner.publicKey.toBase58(), quantity: "10", displayQuantity: "2" });
+    expect(i).toMatchObject({ version: 3, timeInForce: "GTC", quantity: 10n, displayQuantity: 2n });
+    const wire = JSON.parse(JSON.stringify(i, (_k, v) => (typeof v === "bigint" ? v.toString() : v)));
+    expect(parseOrderIntent(wire)).toEqual(i);
+    expect(new TextDecoder().decode(solanaIntentMessage(i))).toContain("Display quantity: 2 (");
+    expect(counterIntent(market, args).version).toBe(2); // no flag: a plain v2 order
+    expect(counterIntent(market, args).displayQuantity).toBeUndefined();
+  });
+
+  it("refuses a display quantity that is zero, fractional, not whole lots or not below the quantity", () => {
+    const m = { ...market, assetDecimals: 2, lotSize: 50n };
+    expect(() => counterIntent(market, { ...args, quantity: "10", displayQuantity: "0" })).toThrow(/display quantity/);
+    expect(() => counterIntent(market, { ...args, quantity: "10", displayQuantity: "10" })).toThrow(/less than/);
+    expect(() => counterIntent(market, { ...args, quantity: "10", displayQuantity: "11" })).toThrow(/less than/);
+    expect(() => counterIntent(m, { ...args, quantity: "3", displayQuantity: "0.25" })).toThrow(/whole number of lots/);
+  });
+
   it("scales the price to the lot for a divisible asset", () => {
     const m = { ...market, assetDecimals: 2, lotSize: 50n }; // a lot is half a share
     const i = counterIntent(m, { ...args, quantity: "3", price: "10" });

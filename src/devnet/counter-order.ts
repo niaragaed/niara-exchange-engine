@@ -1,4 +1,4 @@
-import { INTENT_VERSION, type OrderIntent } from "../intents/types.ts";
+import { ICEBERG_INTENT_VERSION, INTENT_VERSION, type OrderIntent } from "../intents/types.ts";
 import type { Side } from "../engine/types.ts";
 import { orderNeed, type CoverageNeed } from "../solana/coverage.ts";
 import { parseUnits } from "../units.ts";
@@ -32,6 +32,8 @@ export interface CounterOrderArgs {
   expiresAt: number;
   /** 32 lowercase hex chars. */
   nonce: string;
+  /** Iceberg: shares shown in the book at a time (decimal text). Signs a v3 intent; omitted: a v2 order shown whole. */
+  displayQuantity?: string;
 }
 
 export class CounterOrderError extends Error {
@@ -56,8 +58,16 @@ export function counterIntent(market: CounterMarket, a: CounterOrderArgs): Order
   const scaled = perShare * market.lotSize;
   const shareUnits = 10n ** BigInt(market.assetDecimals);
   if (perShare <= 0n || scaled % shareUnits !== 0n) throw new CounterOrderError("price must be positive and a whole number of mockUSDT base units per lot");
+  let displayQuantity: bigint | undefined;
+  if (a.displayQuantity !== undefined) {
+    displayQuantity = parseUnits(a.displayQuantity, market.assetDecimals);
+    if (displayQuantity <= 0n || displayQuantity % market.lotSize !== 0n) {
+      throw new CounterOrderError(`display quantity must be a positive whole number of lots (a lot is ${market.lotSize} base units)`);
+    }
+    if (displayQuantity >= quantity) throw new CounterOrderError("display quantity must be less than the quantity (an order shown whole is not an iceberg)");
+  }
   return {
-    version: INTENT_VERSION,
+    version: displayQuantity === undefined ? INTENT_VERSION : ICEBERG_INTENT_VERSION,
     timeInForce: "GTC",
     chain: "solana-devnet",
     settlement: market.program,
@@ -70,6 +80,7 @@ export function counterIntent(market: CounterMarket, a: CounterOrderArgs): Order
     paymentAsset: market.usdt,
     nonce: a.nonce,
     expiresAt: a.expiresAt,
+    ...(displayQuantity !== undefined && { displayQuantity }),
   };
 }
 
