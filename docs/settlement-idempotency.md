@@ -71,3 +71,24 @@ the node forgot (`getTransaction` null) was taken as dropped even though its non
 still unused and it could still be mined.
 
 Fixed in step 3 (below).
+
+## 2. On-chain idempotency, per chain (read only)
+
+Sources read: `niara-exchange-solana` at `ed7d32c`, `niara-contracts` at `ffbfa68`. That
+the deployed bytecode matches these sources was not re-verified here (no chain reads of
+program data or contract code).
+
+| Chain | Deployed at | Match id recorded | Checked before any transfer | Never cleared | Test |
+|---|---|---|---|---|---|
+| Solana devnet | program `B311xH3PcEx86gdRbuinrGrh1r9G2qzjDCji8uc6eD9v` | PDA `["settled", match_id]` created with Anchor `init`: `programs/niara_exchange/src/instructions/settle.rs:121-129`, seed `constants.rs:46`, account `state.rs:406-412` | `init` fails ("already in use") before the handler body runs, so no token moves on a replay; `settle.rs:121` | `state.rs:407` "Never closed"; no `close` of `SettlementRecord` anywhere in `programs/niara_exchange/src` | `programs/niara_exchange/tests/test_settle.rs:242` `same_match_id_cannot_settle_twice` |
+| Base Sepolia, Robinhood Chain testnet, Tempo testnet | `NiaraSettlement` `0x14C6F9DeD6C97F67149B4305c57331F9d3820B6F` on all three (`README.md:738, 901, 1058`) | `mapping(bytes16 => bool) settledMatches`: `src/NiaraSettlement.sol:63` | `if (settledMatches[matchId]) revert MatchAlreadySettled(matchId)`: `NiaraSettlement.sol:150`; set to true before any external call (checks-effects-interactions) at `:185`; `settle` is also `nonReentrant` (`:148`) | no write other than `:185`; the contract is not upgradeable (no proxy/UUPS in the source) | `test/NiaraSettlement.t.sol:1063, 1083`; invariant `test/invariant/Handler.sol:436` |
+
+**Verdict: both chains reject a second settlement of the same match id. No program or
+contract fix is needed.** One documentation nit, not a defect: the NatSpec at
+`NiaraSettlement.sol:61-62` calls the Solana record `["settled", order_id]`; it is
+`["settled", match_id]`. To fix in `niara-contracts` when convenient.
+
+The engine's own guarantees stay layered on top of these (single worker by advisory lock,
+the unique `settlements.match_id`, the record check before every send), but **the
+on-chain check is the real guarantee**: everything the engine does only avoids wasted or
+racing sends.
