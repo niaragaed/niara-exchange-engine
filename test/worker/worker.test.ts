@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import type { SettleOutcome, SettlementAdapter } from "../../src/adapters/settlement-adapter.ts";
+import type { AttemptState, SentAttempt, SettleOutcome, SettlementAdapter } from "../../src/adapters/settlement-adapter.ts";
 import { SolanaSettlementAdapter } from "../../src/adapters/solana-adapter.ts";
 import { asServiceRole, insertMatch, insertOrder, loadOrder } from "../../src/db/repository.ts";
 import { loadSettlement } from "../../src/db/settlements.ts";
@@ -56,12 +56,20 @@ async function seedMatch(over: { expiresIn?: number } = {}): Promise<Match> {
   return match;
 }
 
+/** A send that reaches the chain (onSent is called) and then throws `error` (e.g. a confirm timeout). */
+interface SentThenThrow {
+  sentThenThrow: Error;
+}
+
 interface FakeAdapter extends SettlementAdapter {
   settled: Map<string, string>;
   settleCalls: string[];
   /** Scripted settle results, consumed in order; default: success. */
-  script: (SettleOutcome | Error)[];
+  script: (SettleOutcome | Error | SentThenThrow)[];
   findFailures: Error[];
+  /** Scripted attemptState results, consumed in order (the last one repeats). */
+  attemptScript: (AttemptState | Error)[];
+  attemptCalls: SentAttempt[];
 }
 
 function fakeAdapter(): FakeAdapter {
@@ -71,16 +79,30 @@ function fakeAdapter(): FakeAdapter {
     settleCalls: [],
     script: [],
     findFailures: [],
+    attemptScript: [],
+    attemptCalls: [],
     findSettlement: async (m) => {
       const f = a.findFailures.shift();
       if (f) throw f;
       return a.settled.get(m.id) ?? null;
     },
-    settle: async (m) => {
+    settle: async (m, hooks) => {
       a.settleCalls.push(m.id);
       const r = a.script.shift() ?? { txHash: `TEST-TX-${a.settleCalls.length}`, alreadySettled: false };
       if (r instanceof Error) throw r;
+      if ("sentThenThrow" in r) {
+        await hooks?.onSent?.(`TEST-TX-${a.settleCalls.length}`);
+        throw r.sentThenThrow;
+      }
+      await hooks?.onSent?.(r.txHash);
       a.settled.set(m.id, r.txHash);
+      return r;
+    },
+    attemptState: async (_m, attempt) => {
+      a.attemptCalls.push(attempt);
+      const r = a.attemptScript.length > 1 ? a.attemptScript.shift()! : a.attemptScript[0];
+      if (!r) throw new Error("fake adapter: no scripted attemptState");
+      if (r instanceof Error) throw r;
       return r;
     },
     isListed: async () => true,
@@ -267,6 +289,89 @@ describe("settlement worker (fake adapter)", () => {
     const m = await seedMatch();
     expect(await worker(fakeAdapter(), { adapters: {} }).runOnce()).toBe("idle");
     expect((await loadSettlement(t.db, m.id))?.matchStatus).toBe("pending");
+  });
+});
+
+describe("settlement worker: an attempt that may still land is never duplicated", () => {
+  const timeout = () => new SettlementFailure("transient", "RPC: confirmation timed out");
+
+  it("attempt 1 lands late: the worker waits for it, sends nothing else, and records attempt 1's hash", async () => {
+    const m = await seedMatch();
+    const adapter = fakeAdapter();
+    adapter.script = [{ sentThenThrow: timeout() }];
+    adapter.attemptScript = [
+      { state: "pending", reason: "no status yet" },
+      { state: "pending", reason: "no status yet" },
+      { state: "landed", txHash: "TEST-TX-1" },
+    ];
+    expect(await worker(adapter).runOnce()).toBe("settled");
+    expect(adapter.settleCalls).toEqual([m.id]); // one send only
+    expect(adapter.attemptCalls.map((a) => a.txHash)).toEqual(["TEST-TX-1", "TEST-TX-1", "TEST-TX-1"]);
+    expect(await loadSettlement(t.db, m.id)).toMatchObject({ status: "confirmed", attempts: 1, txHash: "TEST-TX-1", error: null });
+  });
+
+  it("attempt 1 expires (final, never landed): only then is attempt 2 sent", async () => {
+    const m = await seedMatch();
+    const adapter = fakeAdapter();
+    adapter.script = [{ sentThenThrow: new SettlementFailure("transient", "RPC: Signature TEST-TX-1 has expired: block height exceeded.") }];
+    adapter.attemptScript = [
+      { state: "pending", reason: "blockhash valid until 1000 (finalized 990)" },
+      { state: "failed", reason: "expired: finalized block height 1001 passed its last valid 1000, never landed" },
+    ];
+    expect(await worker(adapter).runOnce()).toBe("settled");
+    expect(adapter.settleCalls).toEqual([m.id, m.id]);
+    expect(adapter.attemptCalls).toHaveLength(2); // asked again after "pending", sent only after "failed"
+    expect(await loadSettlement(t.db, m.id)).toMatchObject({ status: "confirmed", attempts: 2, txHash: "TEST-TX-2" });
+  });
+
+  it("an RPC error while checking attempt 1 counts as unknown: no new send, no failure; the match waits for the next run", async () => {
+    const m = await seedMatch();
+    const adapter = fakeAdapter();
+    adapter.script = [{ sentThenThrow: timeout() }];
+    adapter.attemptScript = [new SettlementFailure("transient", "RPC: 503 Service Unavailable")];
+    await expect(worker(adapter).runOnce()).rejects.toThrow(/chain unreachable.*will retry on the next run/);
+    expect(adapter.settleCalls).toEqual([m.id]);
+    expect(failures).toEqual([]);
+    // The row keeps the hash of the attempt still in flight; the match stays settling.
+    expect(await loadSettlement(t.db, m.id)).toMatchObject({ matchStatus: "settling", status: "submitted", attempts: 1, txHash: "TEST-TX-1" });
+
+    // Next run (a new worker, as after a restart): attempt 1 is read back from the row and checked first.
+    adapter.attemptScript = [{ state: "landed", txHash: "TEST-TX-1" }];
+    expect(await worker(adapter).runOnce()).toBe("settled");
+    expect(adapter.settleCalls).toEqual([m.id]);
+    expect(adapter.attemptCalls.at(-1)).toMatchObject({ txHash: "TEST-TX-1" });
+  });
+
+  it("does not fail an expired match while its attempt may still land", async () => {
+    const m = await seedMatch({ expiresIn: 3600 });
+    await t.pglite.query("update public.matches set status = 'settling' where id = $1", [m.id]);
+    await t.pglite.query(
+      "insert into public.settlements (match_id, chain_id, status, attempts, tx_hash) values ($1, 'solana-devnet', 'submitted', 1, 'TEST-TX-INFLIGHT')",
+      [m.id],
+    );
+    const adapter = fakeAdapter();
+    adapter.attemptScript = [{ state: "pending", reason: "not mined yet" }];
+    await expect(worker(adapter, { clock: () => now() + 3601 }).runOnce()).rejects.toThrow(/may still land/);
+    expect(failures).toEqual([]);
+    expect(adapter.settleCalls).toEqual([]);
+    adapter.attemptScript = [{ state: "failed", reason: "never mined: nonce used" }];
+    expect(await worker(adapter, { clock: () => now() + 3601 }).runOnce()).toBe("failed");
+    expect(failures).toEqual([{ matchId: m.id, fault: "expired", reason: "expired before settlement (expires_at has passed)" }]);
+  });
+
+  it("a send that lands and fails because another send settled the match first is confirmed, not failed", async () => {
+    const m = await seedMatch();
+    const adapter = fakeAdapter();
+    const lost = new SettlementFailure("account", "instruction failed with custom error 0", { code: 0 });
+    adapter.script = [{ sentThenThrow: lost }];
+    const settle = adapter.settle;
+    adapter.settle = async (match, hooks) => {
+      adapter.settled.set(match.id, "TEST-OTHER-SEND"); // the record now exists on-chain
+      return settle(match, hooks);
+    };
+    expect(await worker(adapter).runOnce()).toBe("already_settled");
+    expect(failures).toEqual([]);
+    expect(await loadSettlement(t.db, m.id)).toMatchObject({ status: "confirmed", txHash: "TEST-OTHER-SEND" });
   });
 });
 

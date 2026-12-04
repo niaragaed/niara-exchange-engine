@@ -21,6 +21,10 @@ export interface MockRpc extends SolanaRpc {
   /** Throws this on the next getAccounts (once). */
   failNextRead?: Error;
   transactions: Map<string, TransactionDetails>;
+  /** getSignatureStatus results by signature (absent: null, never seen). */
+  statuses: Map<string, { err: TransactionError | null; confirmationStatus: string | null }>;
+  /** getFinalizedBlockHeight (getLatestBlockhash hands out lastValidBlockHeight 1000). */
+  finalizedHeight: number;
   signaturesFor: Map<string, string[]>;
   calls: string[];
   sent: VersionedTransaction[];
@@ -41,6 +45,8 @@ export function mockRpc(): MockRpc {
     sendResults: [],
     confirmResults: [{ err: null }],
     transactions: new Map(),
+    statuses: new Map(),
+    finalizedHeight: 900,
     signaturesFor: new Map(),
     calls: [],
     sent: [],
@@ -95,6 +101,19 @@ export function mockRpc(): MockRpc {
     getSignaturesForAddress: async (address) => {
       rpc.calls.push("getSignaturesForAddress");
       return (rpc.signaturesFor.get(address.toBase58()) ?? []).map((signature) => ({ signature, err: null }));
+    },
+    getSignatureStatus: async (signature) => {
+      rpc.calls.push("getSignatureStatus");
+      if (rpc.failNextRead) {
+        const e = rpc.failNextRead;
+        delete rpc.failNextRead;
+        throw e;
+      }
+      return rpc.statuses.get(signature) ?? null;
+    },
+    getFinalizedBlockHeight: async () => {
+      rpc.calls.push("getFinalizedBlockHeight");
+      return rpc.finalizedHeight;
     },
     getTransaction: async (signature) => {
       rpc.calls.push("getTransaction");

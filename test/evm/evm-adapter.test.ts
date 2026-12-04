@@ -207,6 +207,61 @@ describe("settle on Base Sepolia (EIP-1559)", () => {
   });
 });
 
+describe("EVM attempt state (before any resend)", () => {
+  it("a sent transaction without a receipt is pending while its nonce is unmined, landed once mined", async () => {
+    const a = await adapter();
+    const m = match("base-sepolia");
+    mock.holdReceipts = true;
+    const sent: string[] = [];
+    expect((await failure(a.settle(m, { onSent: async (h) => void sent.push(h) }))).kind).toBe("transient");
+    const hash = mock.sent()[0]!.hash;
+    expect(sent).toEqual([hash]); // reported before the receipt wait
+    expect(await a.attemptState(m, { txHash: hash, sentAt: 0 })).toMatchObject({ state: "pending" });
+    mock.release();
+    expect(await a.attemptState(m, { txHash: hash, sentAt: 0 })).toEqual({ state: "landed", txHash: hash });
+  });
+
+  it("a transaction the node forgot is NOT final while its nonce is free: no resend; final once the nonce is used by another", async () => {
+    const a = await adapter();
+    const m = match("base-sepolia");
+    mock.holdReceipts = true;
+    await failure(a.settle(m));
+    const hash = mock.sent()[0]!.hash;
+    mock.forget(hash);
+    expect(await a.attemptState(m, { txHash: hash, sentAt: 0 })).toMatchObject({ state: "pending" });
+    expect((await failure(a.settle(m))).message).toMatch(/still pending/);
+    expect(mock.count("eth_sendRawTransaction")).toBe(1);
+    mock.mineOtherWithNonce(operator.address, 0);
+    expect(await a.attemptState(m, { txHash: hash, sentAt: 0 })).toMatchObject({ state: "failed", reason: expect.stringMatching(/nonce 0 was used/) });
+    mock.holdReceipts = false;
+    expect((await a.settle(m)).alreadySettled).toBe(false); // now a second send is safe
+    expect(mock.count("eth_sendRawTransaction")).toBe(2);
+  });
+
+  it("after a restart, a transaction the node still knows is resolved through its own nonce; an unknown one stays pending", async () => {
+    const first = await adapter();
+    const m = match("base-sepolia");
+    mock.holdReceipts = true;
+    await failure(first.settle(m));
+    const hash = mock.sent()[0]!.hash;
+    const restarted = await adapter(); // empty in-memory state
+    expect(await restarted.attemptState(m, { txHash: hash, sentAt: 0 })).toMatchObject({ state: "pending" });
+    mock.forget(hash);
+    expect(await restarted.attemptState(m, { txHash: hash, sentAt: 0 })).toMatchObject({ state: "pending", reason: expect.stringMatching(/nonce is unknown/) });
+  });
+
+  it("a reverted receipt is final; an RPC error while reading the state is thrown as transient", async () => {
+    const a = await adapter();
+    const m = match("base-sepolia");
+    await a.settle(m);
+    const hash = mock.sent()[0]!.hash;
+    mock.txs.get(hash)!.status = "reverted";
+    expect(await a.attemptState(m, { txHash: hash, sentAt: 0 })).toMatchObject({ state: "failed" });
+    mock.failNext.set("eth_getTransactionReceipt", new Error("503 Service Unavailable"));
+    expect((await failure(a.attemptState(m, { txHash: hash, sentAt: 0 }))).kind).toBe("transient");
+  });
+});
+
 describe("per-chain gas rules", () => {
   it("Robinhood: gas = estimate x 2", async () => {
     await setup("robinhood-testnet");

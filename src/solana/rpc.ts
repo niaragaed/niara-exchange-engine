@@ -51,6 +51,13 @@ export interface SolanaRpc {
   /** Newest first. */
   getSignaturesForAddress(address: PublicKey, limit: number): Promise<{ signature: string; err: TransactionError | null }[]>;
   getTransaction(signature: string): Promise<TransactionDetails | null>;
+  /**
+   * A signature's status, searching the transaction history; null if the cluster has
+   * never seen it land. `confirmationStatus`: processed, confirmed or finalized.
+   */
+  getSignatureStatus(signature: string): Promise<{ err: TransactionError | null; confirmationStatus: string | null } | null>;
+  /** The current block height at `finalized` commitment. */
+  getFinalizedBlockHeight(): Promise<number>;
 }
 
 export class NotDevnetError extends Error {
@@ -114,6 +121,12 @@ export function connectionRpc(connection: Connection): SolanaRpc {
         signature: s.signature,
         err: s.err,
       })),
+    getSignatureStatus: async (signature) => {
+      const r = await connection.getSignatureStatuses([signature], { searchTransactionHistory: true });
+      const st = r.value[0];
+      return st ? { err: st.err, confirmationStatus: st.confirmationStatus ?? null } : null;
+    },
+    getFinalizedBlockHeight: () => connection.getBlockHeight("finalized"),
     getTransaction: async (signature) => {
       const t = await connection.getTransaction(signature, { commitment: "confirmed", maxSupportedTransactionVersion: 0 });
       if (!t) return null;

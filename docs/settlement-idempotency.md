@@ -92,3 +92,36 @@ The engine's own guarantees stay layered on top of these (single worker by advis
 the unique `settlements.match_id`, the record check before every send), but **the
 on-chain check is the real guarantee**: everything the engine does only avoids wasted or
 racing sends.
+
+## 3. Engine fix: resolve the previous attempt on-chain before any resend
+
+- `SettlementAdapter.settle(match, { onSent })` reports the tx hash the moment the chain
+  has it; the worker stores it at once (`settlements.status = submitted`, `tx_hash`), so it
+  survives a restart and is visible in `GET /v1/matches/:id` while unresolved.
+- `SettlementAdapter.attemptState(match, { txHash, sentAt })` reads the chain and answers
+  `landed`, `failed` (final: can never land) or `pending` (may still land):
+  - **Solana**: signature status with history (confirmed/finalized: landed; landed with an
+    error: final). No status: final only once the **finalized** block height has passed
+    the attempt's `lastValidBlockHeight` (its blockhash expired). After a restart that
+    height is unknown: final only after 5 minutes with no status (a blockhash lives 150
+    blocks, about 60-90 s).
+  - **EVM**: receipt (success: landed; reverted: final). No receipt: final only once the
+    operator's **mined** nonce has passed the attempt's nonce (another transaction used
+    it). A transaction the node forgot is not final by itself; a new send would then reuse
+    the same free nonce, so at most one of the two can be mined.
+  - An RPC error while reading is thrown and the worker treats it as `pending`.
+- The worker resolves the previous attempt right after the replay-guard check and
+  **before** expiry, coverage or a new send. While it is `pending`: no new send, no
+  `expired` failure, no "gave up" failure; after `maxAttempts` rounds the match is left
+  `settling` with its tx hash for the next run.
+- A send that lands and fails (non-transient) is no longer failed blindly: the worker
+  checks the replay guard first, and the Solana adapter checks the record after a failed
+  confirmation (it returns no logs), so a send that lost the race to an earlier one of
+  the same match is recorded as settled by the winner, not failed.
+- The on-chain replay guard (section 2) remains the real guarantee; this only stops the
+  engine from racing itself.
+
+Tests: `test/worker/worker.test.ts` ("an attempt that may still land is never
+duplicated": lands late, expires, RPC error and restart, no expiry while in flight, lost
+race), `test/adapters/solana-adapter.test.ts` ("Solana attempt state"),
+`test/evm/evm-adapter.test.ts` ("EVM attempt state").

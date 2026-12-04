@@ -8,6 +8,8 @@ import {
   type Hex,
   type LocalAccount,
   type Log,
+  TransactionNotFoundError,
+  TransactionReceiptNotFoundError,
 } from "viem";
 import { isUuidV4 } from "../engine/ids.ts";
 import type { Match } from "../engine/types.ts";
@@ -19,7 +21,7 @@ import { SETTLE_ABI, mapEvmError } from "../evm/errors.ts";
 import { findLogBackward } from "../evm/logs.ts";
 import type { DeployedEvmChain } from "../evm/settings.ts";
 import { SettlementFailure } from "./failure.ts";
-import type { SettleOutcome, SettlementAdapter } from "./settlement-adapter.ts";
+import type { AttemptState, SentAttempt, SettleHooks, SettleOutcome, SettlementAdapter } from "./settlement-adapter.ts";
 
 /**
  * EVM TESTNET settlement adapter: `NiaraSettlement.settle` on Base Sepolia, Robinhood
@@ -28,15 +30,23 @@ import type { SettleOutcome, SettlementAdapter } from "./settlement-adapter.ts";
  * For each match:
  * 1. Replay guard first: if `settledMatches(matchId)` is true the match is settled;
  *    nothing is sent, and the transaction that emitted its `Settled` event is returned.
- *    A transaction this adapter sent earlier for the match and that is still pending is
- *    waited for, never sent again.
+ *    A transaction sent earlier for the match (kept here, and recorded by the worker so
+ *    it survives a restart) is resolved first with `attemptState`: while it may still be
+ *    mined, nothing is sent again.
  * 2. `settle` is SIMULATED (`eth_call` from the operator). A failed simulation is never
  *    sent; its custom error is decoded (contract or token).
  * 3. Gas: the node's estimate x the chain's multiplier, refused above the chain's
  *    per-transaction cap; fees per the chain's pricing (EIP-1559, Tempo with its fee
  *    token, or legacy); the operator must be able to pay gas limit x max fee.
  * 4. The transaction is signed locally (the operator's key never leaves the process),
- *    sent once, and its receipt awaited. A timeout is transient; the next try starts at 1.
+ *    sent once (its hash goes to the worker, `onSent`), and its receipt awaited. A
+ *    timeout is transient; the next try starts at 1.
+ *
+ * An attempt without a receipt is final (`failed`) only once the operator's MINED nonce
+ * has passed the attempt's nonce: another transaction used that nonce, so this one can
+ * never be mined. A transaction the node no longer knows is not final by itself (another
+ * node may still hold it). A new send uses the pending nonce: while an unmined attempt
+ * holds it, the new one competes for the same nonce and at most one can be mined.
  *
  * `matchId` is the match UUID's 16 bytes (`bytes16`, as NiaraSettlement declares it).
  */
@@ -79,6 +89,8 @@ export class EvmSettlementAdapter implements SettlementAdapter {
   private readonly logChunk: bigint;
   /** Transactions sent for a match whose outcome is not known yet. */
   private readonly inflight = new Map<string, Hex>();
+  /** The nonce of each transaction this process sent. */
+  private readonly sentNonces = new Map<string, number>();
 
   private constructor(o: EvmAdapterOptions) {
     this.client = o.client;
@@ -145,7 +157,42 @@ export class EvmSettlementAdapter implements SettlementAdapter {
     return (await this.isSettled(id)) ? this.settleTransactionOf(match, id) : null;
   }
 
-  async settle(match: Match): Promise<SettleOutcome> {
+  async attemptState(match: Match, attempt: SentAttempt): Promise<AttemptState> {
+    const hash = attempt.txHash as Hex;
+    // "Not found" is an answer; any other error is unknown and thrown (transient), never taken as "absent".
+    const receiptOf = () =>
+      this.call(() => this.client.getTransactionReceipt({ hash }).catch((e: unknown) => (e instanceof TransactionReceiptNotFoundError ? null : Promise.reject(e))));
+    const fromReceipt = (r: { status: string }): AttemptState => {
+      this.forget(match.id, hash);
+      return r.status === "success" ? { state: "landed", txHash: hash } : { state: "failed", reason: "reverted on-chain" };
+    };
+    const receipt = await receiptOf();
+    if (receipt) return fromReceipt(receipt);
+    let nonce = this.sentNonces.get(hash);
+    if (nonce === undefined) {
+      const tx = await this.call(() =>
+        this.client.getTransaction({ hash }).catch((e: unknown) => (e instanceof TransactionNotFoundError ? null : Promise.reject(e))),
+      );
+      if (tx) nonce = Number(tx.nonce);
+    }
+    if (nonce === undefined) {
+      return { state: "pending", reason: "unknown to this node and its nonce is unknown: it may still be mined" };
+    }
+    const mined = await this.call(() => this.client.getTransactionCount({ address: this.operator.address, blockTag: "latest" }));
+    if (mined <= nonce) return { state: "pending", reason: `not mined yet (nonce ${nonce}, operator's mined nonce ${mined})` };
+    // The nonce is used. By this transaction (the receipt was not indexed a moment ago)?
+    const late = await receiptOf();
+    if (late) return fromReceipt(late);
+    this.forget(match.id, hash);
+    return { state: "failed", reason: `never mined: nonce ${nonce} was used by another transaction` };
+  }
+
+  private forget(matchId: string, hash: Hex): void {
+    if (this.inflight.get(matchId) === hash) this.inflight.delete(matchId);
+    this.sentNonces.delete(hash);
+  }
+
+  async settle(match: Match, hooks: SettleHooks = {}): Promise<SettleOutcome> {
     if (match.chain !== this.chain) throw new SettlementFailure("precondition", `match is on ${match.chain}, not ${this.chain}`);
     const id = matchIdBytes16(match.id);
     if (!isAddressEqual(getAddress(match.paymentAsset), this.s.quoteAsset)) {
@@ -184,6 +231,8 @@ export class EvmSettlementAdapter implements SettlementAdapter {
     const raw = await this.operator.signTransaction(tx as never, serializer ? { serializer: serializer as never } : undefined);
     const hash = await this.call(() => this.client.sendRawTransaction({ serializedTransaction: raw }));
     this.inflight.set(match.id, hash);
+    this.sentNonces.set(hash, Number(tx["nonce"]));
+    await hooks.onSent?.(hash);
     return this.outcome(match, id, hash);
   }
 
@@ -238,27 +287,21 @@ export class EvmSettlementAdapter implements SettlementAdapter {
     } catch (e) {
       throw new SettlementFailure("transient", `settle transaction ${hash} not confirmed yet (${e instanceof Error ? e.name : "error"})`);
     }
-    this.inflight.delete(match.id);
+    this.forget(match.id, hash);
     if (receipt.status === "success") return { txHash: hash, alreadySettled: false };
     // Reverted on-chain after a passing simulation: another settlement may have landed first.
     if (await this.isSettled(id)) return { txHash: await this.settleTransactionOf(match, id), alreadySettled: true };
     throw new SettlementFailure("program", `settle transaction ${hash} reverted on-chain`);
   }
 
-  /** A transaction sent earlier for `match`: its outcome if known; throws transient while pending. */
+  /** A transaction sent earlier for `match` by this process: its outcome if known; throws transient while it may still be mined. */
   private async resolveInflight(match: Match): Promise<SettleOutcome | null> {
     const hash = this.inflight.get(match.id);
     if (!hash) return null;
-    const receipt = await this.call(() => this.client.getTransactionReceipt({ hash }).catch(() => null));
-    if (receipt) {
-      this.inflight.delete(match.id);
-      if (receipt.status === "success") return { txHash: hash, alreadySettled: false };
-      return null; // reverted: decide again from the replay guard and a fresh simulation
-    }
-    const tx = await this.call(() => this.client.getTransaction({ hash }).catch(() => null));
-    if (tx) throw new SettlementFailure("transient", `settle transaction ${hash} is still pending`);
-    this.inflight.delete(match.id); // dropped by the node: never mined
-    return null;
+    const st = await this.attemptState(match, { txHash: hash, sentAt: 0 });
+    if (st.state === "landed") return { txHash: st.txHash, alreadySettled: false };
+    if (st.state === "pending") throw new SettlementFailure("transient", `settle transaction ${hash} is still pending (${st.reason})`);
+    return null; // failed for good: decide again from the replay guard and a fresh simulation
   }
 
   private async isSettled(id: Hex): Promise<boolean> {

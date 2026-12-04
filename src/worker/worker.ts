@@ -1,4 +1,4 @@
-import type { SettlementAdapter } from "../adapters/settlement-adapter.ts";
+import type { AttemptState, SentAttempt, SettlementAdapter } from "../adapters/settlement-adapter.ts";
 import type { ChainId } from "../chains.ts";
 import type { Database } from "../db/database.ts";
 import { addSettledQuantity, asServiceRole } from "../db/repository.ts";
@@ -18,11 +18,17 @@ import { EVM_COVERAGE_ERRORS } from "../evm/errors.ts";
  *
  * 1. asks the chain whether the match is already settled (replay guard): if so, records
  *    it confirmed with that transaction and sends nothing;
+ * 1b. if an earlier attempt was handed to the chain and its outcome is unknown (this run,
+ *    or the stored `submitted` row with its tx hash after a restart), asks the adapter for
+ *    its state: landed (confirm it), may still land (wait: no new send, no expiry, no
+ *    failure), or final (carry on). A transaction that may still land is never
+ *    duplicated by the engine; the chain's replay guard stays the real guarantee;
  * 2. fails it if `expires_at` has passed, or is too close to land a transaction before
  *    it (spec §2: a match never settles after `expiresAt`);
  * 3. checks both legs' on-chain delegations (Solana) or allowances (EVM) and balances
  *    (spec §3.5): if one does not cover the match, the match fails with that side at fault;
- * 4. sets `settling`, records the attempt, and calls the chain adapter;
+ * 4. sets `settling`, records the attempt, and calls the chain adapter, which reports the
+ *    tx hash as soon as it is sent (stored at once with the `submitted` row);
  * 5. records the outcome: `settled` + `confirmed` with the tx hash (and the match's
  *    quantity settled on both orders), or a failure. Transient RPC errors are retried
  *    with an exponential, bounded backoff (`maxAttempts`), each retry starting again
@@ -117,15 +123,33 @@ export class SettlementWorker {
     let attempts = next.attempts;
     let tries = 0;
     let lastError = "";
+    // The last transaction handed to the chain whose outcome is not known: it may still
+    // land, so it is resolved on-chain before anything else is decided for the match.
+    let previous: SentAttempt | null = next.lastAttempt;
+    // True while `previous` may still land: the row is left as it is (tx hash kept).
+    let inFlight = false;
 
     for (;;) {
       tries += 1;
+      inFlight = false;
       try {
         // 1. Already settled on-chain? (Also after a crash in the middle of a send.)
         const existing = await adapter.findSettlement(match);
         if (existing) return this.confirm(match, attempts, existing, true);
 
-        // 2. Expiry.
+        // 2. The previous attempt: landed, may still land, or final.
+        if (previous) {
+          const st = await this.previousState(adapter, match, previous);
+          if (st.state === "landed") return this.confirm(match, attempts, st.txHash, false);
+          if (st.state === "pending") {
+            inFlight = true;
+            throw new SettlementFailure("transient", `attempt ${attempts} (${previous.txHash}) may still land: ${st.reason}`);
+          }
+          this.o.log?.("settle_attempt_final", { matchId: match.id, attempt: attempts, txHash: previous.txHash, reason: st.reason });
+          previous = null;
+        }
+
+        // 3. Expiry.
         const now = this.o.clock();
         if (now >= match.expiresAt) {
           return this.fail(match, attempts, "expired before settlement (expires_at has passed)", "expired");
@@ -139,46 +163,73 @@ export class SettlementWorker {
           );
         }
 
-        // 3. Both legs still delegated and funded (spec §3.5).
+        // 4. Both legs still delegated and funded (spec §3.5).
         const uncovered = await this.uncovered(match);
         if (uncovered) {
           return this.fail(match, attempts, `delegation no longer covers the match (${uncovered.why})`, uncovered.fault);
         }
 
-        // 4. Send.
+        // 5. Send. The hash is recorded as soon as the chain has it.
         attempts += 1;
         await asServiceRole(this.o.db, async (tx) => {
           await setMatchStatus(tx, match.id, "settling");
           await writeSettlement(tx, { matchId: match.id, chain: match.chain, status: "submitted", attempts, txHash: null, error: null });
         });
         this.o.log?.("settle_attempt", { matchId: match.id, attempt: attempts });
-        const outcome = await adapter.settle(match);
+        const sentAttempts = attempts;
+        const outcome = await adapter.settle(match, {
+          onSent: async (txHash) => {
+            previous = { txHash, sentAt: this.o.clock() };
+            await asServiceRole(this.o.db, (tx) =>
+              writeSettlement(tx, { matchId: match.id, chain: match.chain, status: "submitted", attempts: sentAttempts, txHash, error: null }),
+            );
+          },
+        });
+        previous = null;
         return this.confirm(match, attempts, outcome.txHash, outcome.alreadySettled);
       } catch (e) {
         const failure = e instanceof SettlementFailure ? e : null;
         lastError = e instanceof Error ? e.message : String(e);
         // Unknown exceptions are treated as transient: bounded retries, then a final check.
         if (failure && !failure.transient) {
-          // A refusal about delegation, allowance or funds: find the side at fault on-chain.
-          // Solana: DelegateNotSet (6025), InsufficientDelegation (6026), or a token transfer
-          // short of funds. EVM: the token's ERC20InsufficientAllowance/Balance, or
-          // SafeERC20FailedOperation.
-          const aboutCoverage =
-            failure.code === 6025 ||
-            failure.code === 6026 ||
-            failure.errorName === "DelegateNotSet" ||
-            failure.errorName === "InsufficientDelegation" ||
-            (failure.errorName !== undefined && EVM_COVERAGE_ERRORS.has(failure.errorName)) ||
-            /insufficient funds/i.test(lastError);
-          const uncovered = aboutCoverage ? await this.uncovered(match).catch(() => null) : null;
-          return this.fail(match, attempts, lastError, uncovered?.fault ?? "none");
+          // A send that landed and failed may have lost to another send of the same match:
+          // the record decides. Unknown (RPC down): retry rather than fail a settled match.
+          const settledBy = await adapter.findSettlement(match).catch(() => undefined);
+          if (settledBy) return this.confirm(match, attempts, settledBy, true);
+          if (settledBy === null) {
+            previous = null; // it landed and failed: final
+            // A refusal about delegation, allowance or funds: find the side at fault on-chain.
+            // Solana: DelegateNotSet (6025), InsufficientDelegation (6026), or a token transfer
+            // short of funds. EVM: the token's ERC20InsufficientAllowance/Balance, or
+            // SafeERC20FailedOperation.
+            const aboutCoverage =
+              failure.code === 6025 ||
+              failure.code === 6026 ||
+              failure.errorName === "DelegateNotSet" ||
+              failure.errorName === "InsufficientDelegation" ||
+              (failure.errorName !== undefined && EVM_COVERAGE_ERRORS.has(failure.errorName)) ||
+              /insufficient funds/i.test(lastError);
+            const uncovered = aboutCoverage ? await this.uncovered(match).catch(() => null) : null;
+            return this.fail(match, attempts, lastError, uncovered?.fault ?? "none");
+          }
         }
         if (tries >= this.o.maxAttempts || attempts >= this.o.maxAttempts) {
-          return this.giveUp(adapter, match, attempts, lastError);
+          return this.giveUp(adapter, match, attempts, lastError, previous);
         }
-        await asServiceRole(this.o.db, (tx) =>
-          writeSettlement(tx, { matchId: match.id, chain: match.chain, status: "pending", attempts, txHash: null, error: lastError }),
-        );
+        // While an attempt may still land the row keeps its tx hash (and its updated_at,
+        // the attempt's age after a restart) untouched.
+        if (!inFlight) {
+          await asServiceRole(this.o.db, (tx) =>
+            writeSettlement(tx, {
+              matchId: match.id,
+              chain: match.chain,
+              status: previous ? "submitted" : "pending",
+              attempts,
+              txHash: previous?.txHash ?? null,
+              error: lastError,
+            }),
+          );
+        }
         const delay = Math.min(this.o.backoffMaxMs, this.o.backoffBaseMs * 2 ** (tries - 1));
         this.o.log?.("settle_retry", { matchId: match.id, attempts, tries, delayMs: delay, error: lastError });
         await this.o.sleep(delay);
@@ -186,18 +237,53 @@ export class SettlementWorker {
     }
   }
 
-  /** After the last attempt: settled anyway (an ambiguous send that landed)? Else failed. */
-  private async giveUp(adapter: SettlementAdapter, match: Match, attempts: number, lastError: string): Promise<WorkerResult> {
+  /** The previous attempt's state; an RPC error while finding out counts as `pending`. */
+  private async previousState(adapter: SettlementAdapter, match: Match, previous: SentAttempt): Promise<AttemptState> {
+    try {
+      return await adapter.attemptState(match, previous);
+    } catch (e) {
+      return { state: "pending", reason: `state unknown (${e instanceof Error ? e.message : String(e)})` };
+    }
+  }
+
+  /**
+   * After the last round: settled anyway (an ambiguous send that landed)? Else failed,
+   * but never while the last attempt may still land or the chain cannot be read: the
+   * match is then left to the next run.
+   */
+  private async giveUp(
+    adapter: SettlementAdapter,
+    match: Match,
+    attempts: number,
+    lastError: string,
+    previous: SentAttempt | null,
+  ): Promise<WorkerResult> {
+    let unresolved: string | null = null;
     try {
       const existing = await adapter.findSettlement(match);
       if (existing) return this.confirm(match, attempts, existing, true);
-    } catch {
-      // Unknown: leave the match `settling` for the next run rather than fail it blindly.
-      this.o.log?.("settle_unknown", { matchId: match.id, attempts, error: lastError });
+      if (previous) {
+        const st = await adapter.attemptState(match, previous);
+        if (st.state === "landed") return this.confirm(match, attempts, st.txHash, false);
+        if (st.state === "pending") unresolved = `attempt ${attempts} (${previous.txHash}) may still land: ${st.reason}`;
+      }
+    } catch (e) {
+      unresolved = `chain unreachable (${e instanceof Error ? e.message : String(e)})`;
+    }
+    if (unresolved !== null) {
+      // Unknown: leave the match `settling` (the tx hash kept) for the next run rather than fail it blindly.
+      this.o.log?.("settle_unknown", { matchId: match.id, attempts, error: lastError, why: unresolved });
       await asServiceRole(this.o.db, (tx) =>
-        writeSettlement(tx, { matchId: match.id, chain: match.chain, status: "pending", attempts, txHash: null, error: lastError }),
+        writeSettlement(tx, {
+          matchId: match.id,
+          chain: match.chain,
+          status: previous ? "submitted" : "pending",
+          attempts,
+          txHash: previous?.txHash ?? null,
+          error: lastError,
+        }),
       );
-      throw new Error(`match ${match.id}: chain unreachable after ${attempts} attempts; will retry on the next run`);
+      throw new Error(`match ${match.id}: ${unresolved} after ${attempts} attempts; will retry on the next run`);
     }
     return this.fail(match, attempts, `gave up after ${attempts} attempts: ${lastError}`, "none");
   }

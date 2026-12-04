@@ -122,7 +122,10 @@ export class MockEvmChain {
   listings = new Map<string, Listing>();
   logs: RawLog[] = [];
   txs = new Map<string, MinedTx>();
+  /** Pending nonce per sender (the next nonce a send must use). */
   nonces = new Map<string, number>();
+  /** Mined nonce per sender (`eth_getTransactionCount` at "latest"). */
+  minedNonces = new Map<string, number>();
   /** Calls per JSON-RPC method, and the eth_call function names. */
   calls: { method: string; fn?: string }[] = [];
   /** While true, sent transactions stay pending (no receipt). */
@@ -247,8 +250,10 @@ export class MockEvmChain {
         return hexNum(this.nativeBalances.get(String(params[0]).toLowerCase()) ?? 0n);
       case "eth_getCode":
         return this.tokens.has(String(params[0]).toLowerCase()) || this.isContract(String(params[0])) ? "0x6080" : "0x";
-      case "eth_getTransactionCount":
-        return hexNum(this.nonces.get(String(params[0]).toLowerCase()) ?? 0);
+      case "eth_getTransactionCount": {
+        const from = String(params[0]).toLowerCase();
+        return hexNum((params[1] === "latest" ? this.minedNonces : this.nonces).get(from) ?? 0);
+      }
       case "eth_call": {
         const p = params[0] as { to: Address; data: Hex; from?: Address };
         this.calls.push({ method, fn: this.fnName(p.data) });
@@ -435,9 +440,27 @@ export class MockEvmChain {
     return hash;
   }
 
+  /** The node forgets a pending transaction (dropped from its mempool); its nonce is free again. */
+  forget(hash: Hex): void {
+    const tx = this.txs.get(hash);
+    if (!tx || tx.blockNumber !== null) throw new Error("mock: forget a pending transaction only");
+    this.txs.delete(hash);
+    this.nonces.set(tx.from.toLowerCase(), tx.nonce);
+  }
+
+  /** Another transaction of `from` is mined with `nonce` (e.g. sent from elsewhere). */
+  mineOtherWithNonce(from: Address, nonce: number): void {
+    const key = from.toLowerCase();
+    this.block += 1n;
+    this.minedNonces.set(key, Math.max(this.minedNonces.get(key) ?? 0, nonce + 1));
+    this.nonces.set(key, Math.max(this.nonces.get(key) ?? 0, nonce + 1));
+  }
+
   private mine(tx: MinedTx): void {
     this.block += 1n;
     tx.blockNumber = this.block;
+    const key = tx.from.toLowerCase();
+    this.minedNonces.set(key, Math.max(this.minedNonces.get(key) ?? 0, tx.nonce + 1));
     this.pendingLogs = [];
     try {
       this.ethCall(tx.from, tx.to, (tx as MinedTx & { data: Hex }).data, true);

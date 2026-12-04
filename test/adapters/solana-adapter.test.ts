@@ -159,6 +159,66 @@ describe("Solana settle transaction", () => {
   });
 });
 
+describe("Solana attempt state (before any resend)", () => {
+  it("a sent attempt is pending until the FINALIZED block height passes its last valid height, then final", async () => {
+    const w = world();
+    const adapter = await adapterFor(w);
+    const match = w.match();
+    w.rpc.confirmResults = [new Error("Signature TEST-SIG-1 has expired: block height exceeded.")];
+    const sent: string[] = [];
+    expect((await failure(adapter.settle(match, { onSent: async (h) => void sent.push(h) }))).kind).toBe("transient");
+    expect(sent).toEqual(["TEST-SIG-1"]); // reported before the confirmation
+    const attempt = { txHash: "TEST-SIG-1", sentAt: 0 };
+    w.rpc.finalizedHeight = 1000; // = lastValidBlockHeight: a leader may still include it
+    expect(await adapter.attemptState(match, attempt)).toMatchObject({ state: "pending" });
+    w.rpc.finalizedHeight = 1001;
+    expect(await adapter.attemptState(match, attempt)).toMatchObject({ state: "failed", reason: expect.stringMatching(/expired/) });
+  });
+
+  it("a late landing is seen through its signature status: confirmed is landed, processed still pending, an error is final", async () => {
+    const w = world();
+    const adapter = await adapterFor(w);
+    const match = w.match();
+    const attempt = { txHash: "TEST-SIG-X", sentAt: 0 };
+    w.rpc.statuses.set("TEST-SIG-X", { err: null, confirmationStatus: "processed" });
+    expect(await adapter.attemptState(match, attempt)).toMatchObject({ state: "pending" });
+    w.rpc.statuses.set("TEST-SIG-X", { err: null, confirmationStatus: "confirmed" });
+    expect(await adapter.attemptState(match, attempt)).toEqual({ state: "landed", txHash: "TEST-SIG-X" });
+    w.rpc.statuses.set("TEST-SIG-X", { err: { InstructionError: [0, { Custom: 6026 }] }, confirmationStatus: "confirmed" });
+    expect(await adapter.attemptState(match, attempt)).toMatchObject({ state: "failed" });
+  });
+
+  it("after a restart (last valid height unknown) an unseen attempt is pending for 5 minutes, then final", async () => {
+    const w = world();
+    let clock = 10_000;
+    const adapter = await SolanaSettlementAdapter.create({ rpc: w.rpc, operator: w.operator, clock: () => clock });
+    const attempt = { txHash: "TEST-SIG-FROM-DB", sentAt: 10_000 - 120 };
+    expect(await adapter.attemptState(w.match(), attempt)).toMatchObject({ state: "pending" });
+    clock = 10_000 + 181;
+    expect(await adapter.attemptState(w.match(), attempt)).toMatchObject({ state: "failed" });
+  });
+
+  it("an RPC error while reading the attempt's state is thrown as transient (never taken as final)", async () => {
+    const w = world();
+    const adapter = await adapterFor(w);
+    w.rpc.failNextRead = new Error("429 Too Many Requests");
+    expect((await failure(adapter.attemptState(w.match(), { txHash: "TEST-SIG-1", sentAt: 0 }))).kind).toBe("transient");
+  });
+
+  it("a send that lands and fails after another send created the record is reported as already settled", async () => {
+    const w = world();
+    const adapter = await adapterFor(w);
+    const match = w.match();
+    const record = pdas().settlementRecord(uuidToBytes(match.id));
+    w.rpc.onSend = () => {
+      w.rpc.set(record, { owner: PROGRAM_ID, lamports: 1, data: new Uint8Array(9) });
+      w.rpc.signaturesFor.set(record.toBase58(), ["TEST-SIG-WINNER"]);
+    };
+    w.rpc.confirmResults = [{ err: { InstructionError: [0, { Custom: 0 }] } }]; // confirm returns no logs
+    expect(await adapter.settle(match)).toEqual({ txHash: "TEST-SIG-WINNER", alreadySettled: true });
+  });
+});
+
 describe("Settled event", () => {
   it("is decoded from the settle transaction's inner instructions", async () => {
     const w = world();

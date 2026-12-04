@@ -20,7 +20,7 @@ import { concat, encodeFields } from "../solana/borsh.ts";
 import { SettlementFailure, isTransientRpcError, mapTransactionError } from "../solana/errors.ts";
 import { PROGRAM_ID, idlInstruction } from "../solana/idl.ts";
 import { assertDevnet, type SolanaRpc } from "../solana/rpc.ts";
-import type { SettleOutcome, SettlementAdapter } from "./settlement-adapter.ts";
+import type { AttemptState, SentAttempt, SettleHooks, SettleOutcome, SettlementAdapter } from "./settlement-adapter.ts";
 
 /**
  * Solana DEVNET settlement adapter: `niara_exchange::settle`, built from the IDL.
@@ -32,21 +32,34 @@ import type { SettleOutcome, SettlementAdapter } from "./settlement-adapter.ts";
  * 2. The settle transaction is built (instruction data and account order from the IDL;
  *    `match_id` = the 16 bytes of the match UUID), signed by the settlement operator,
  *    and SIMULATED. A failed simulation is never sent.
- * 3. It is sent once (no RPC-side retries) and confirmed. A retry after an ambiguous
- *    failure starts again at step 1, so the same match is never settled twice (and the
- *    program's `init` of the record would refuse it anyway).
+ * 3. It is sent once (no RPC-side retries) and confirmed. The signature goes to the
+ *    worker (`onSent`) before confirming, and its `lastValidBlockHeight` is kept here.
+ * 4. Before any new send for the same match, the worker asks `attemptState` for the
+ *    previous signature: it is final only once it landed, or once the FINALIZED block
+ *    height passed its `lastValidBlockHeight` with no status (its blockhash expired, so
+ *    no leader can include it any more). Until then nothing is sent again. The program's
+ *    `init` of the record is the real guarantee either way.
  *
  * Token accounts: the parties' associated token accounts for each mint's token program.
  */
 
 export interface SolanaAdapterOptions {
   rpc: SolanaRpc;
+  /** Unix seconds (tests pass their own). */
+  clock?: () => number;
   /** The settlement operator (Config.settlement_operator); pays fee and record rent. */
   operator: Keypair;
   programId?: PublicKey;
 }
 
 const SETTLE = idlInstruction("settle");
+
+/**
+ * A signature whose `lastValidBlockHeight` is not known (sent before a restart): final
+ * only once it is this old with no status. A blockhash is valid for 150 blocks (about
+ * 60-90 s); 5 minutes leaves a wide margin.
+ */
+export const SOLANA_UNKNOWN_ATTEMPT_MAX_AGE_SECS = 300;
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -56,9 +69,13 @@ export class SolanaSettlementAdapter implements SettlementAdapter {
   private readonly operator: Keypair;
   private readonly programId: PublicKey;
   private readonly pda: ReturnType<typeof pdas>;
+  private readonly clock: () => number;
+  /** Signatures sent by this process and not resolved yet: their lastValidBlockHeight. */
+  private readonly inflight = new Map<string, number>();
 
   private constructor(options: SolanaAdapterOptions) {
     this.rpc = options.rpc;
+    this.clock = options.clock ?? (() => Math.floor(Date.now() / 1000));
     this.operator = options.operator;
     this.programId = options.programId ?? PROGRAM_ID;
     this.pda = pdas(this.programId);
@@ -96,7 +113,37 @@ export class SolanaSettlementAdapter implements SettlementAdapter {
     return account ? this.settleTransactionOf(record) : null;
   }
 
-  async settle(match: Match): Promise<SettleOutcome> {
+  async attemptState(_match: Match, attempt: SentAttempt): Promise<AttemptState> {
+    const signature = attempt.txHash;
+    const status = await this.rpcCall(() => this.rpc.getSignatureStatus(signature));
+    if (status) {
+      if (status.err !== null) {
+        this.inflight.delete(signature);
+        return { state: "failed", reason: `landed with an error: ${JSON.stringify(status.err)}` };
+      }
+      if (status.confirmationStatus === "confirmed" || status.confirmationStatus === "finalized") {
+        this.inflight.delete(signature);
+        return { state: "landed", txHash: signature };
+      }
+      return { state: "pending", reason: `seen at ${status.confirmationStatus ?? "processed"}, not confirmed yet` };
+    }
+    const lastValid = this.inflight.get(signature);
+    if (lastValid !== undefined) {
+      const height = await this.rpcCall(() => this.rpc.getFinalizedBlockHeight());
+      if (height > lastValid) {
+        this.inflight.delete(signature);
+        return { state: "failed", reason: `expired: finalized block height ${height} passed its last valid ${lastValid}, never landed` };
+      }
+      return { state: "pending", reason: `no status yet, blockhash valid until block height ${lastValid} (finalized ${height})` };
+    }
+    const age = this.clock() - attempt.sentAt;
+    if (age > SOLANA_UNKNOWN_ATTEMPT_MAX_AGE_SECS) {
+      return { state: "failed", reason: `never landed, sent ${age} s ago (its blockhash has long expired)` };
+    }
+    return { state: "pending", reason: `no status yet, sent ${age} s ago (last valid block height unknown)` };
+  }
+
+  async settle(match: Match, hooks: SettleHooks = {}): Promise<SettleOutcome> {
     if (match.chain !== this.chain) throw new SettlementFailure("precondition", `match is on ${match.chain}, not solana-devnet`);
     if (!isUuidV4(match.id)) throw new SettlementFailure("precondition", `match id is not a UUID v4: ${match.id}`);
     const matchId = uuidToBytes(match.id);
@@ -116,10 +163,17 @@ export class SolanaSettlementAdapter implements SettlementAdapter {
       throw failure;
     }
 
-    // 3. Send once, confirm.
+    // 3. Send once, report the signature, confirm.
     const signature = await this.rpcCall(() => this.rpc.send(tx.transaction));
+    this.inflight.set(signature, tx.lastValidBlockHeight);
+    await hooks.onSent?.(signature);
     const confirmation = await this.rpcCall(() => this.rpc.confirm(signature, tx.blockhash, tx.lastValidBlockHeight));
+    this.inflight.delete(signature);
     if (confirmation.err) {
+      // Landed and failed. If the record exists, another send for this match created it
+      // first (the system program's "already in use": confirm returns no logs to show it).
+      const recorded = await this.rpcCall(async () => (await this.rpc.getAccounts([record]))[0] !== null);
+      if (recorded) return { txHash: await this.settleTransactionOf(record), alreadySettled: true };
       const failure = mapTransactionError(confirmation.err, []);
       if (failure === "already_settled") return { txHash: await this.settleTransactionOf(record), alreadySettled: true };
       throw failure;

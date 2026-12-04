@@ -8,7 +8,8 @@ import type { Queryable } from "./database.ts";
  * attempts.
  *
  *   pending    created, or waiting for a retry after a transient failure
- *   submitted  handed to the chain adapter for this attempt
+ *   submitted  handed to the chain adapter for this attempt; with tx_hash once the
+ *              transaction was sent and its outcome is not known yet (it may still land)
  *   confirmed  settled on-chain (tx_hash set)
  *   failed     will not be settled (error set)
  */
@@ -19,6 +20,11 @@ export interface MatchToSettle {
   match: Match;
   status: MatchStatus;
   attempts: number;
+  /**
+   * The last attempt handed to the chain whose outcome was not recorded (settlement
+   * `submitted` with a tx hash, e.g. after a restart): resolved on-chain before any new send.
+   */
+  lastAttempt: { txHash: string; sentAt: number } | null;
 }
 
 /** The oldest (lowest seq) match still to settle on one of `chains`, with its parties. */
@@ -43,12 +49,16 @@ export async function nextMatchToSettle(tx: Queryable, chains: readonly ChainId[
     expires_at: string;
     status: MatchStatus;
     attempts: number | null;
+    settlement_status: string | null;
+    tx_hash: string | null;
+    sent_at: string | null;
   }>(
     `select m.id::text, m.seq::text, m.chain_id, m.asset, b.payment_asset, m.buy_order::text, m.sell_order::text,
             m.maker_order::text, b.wallet as buyer, s.wallet as seller,
             (case when m.maker_order = m.buy_order then 'buy' else 'sell' end) as maker_side,
             m.quantity::text, m.lot_size::text, m.price::text, m.payment_amount::text,
-            extract(epoch from m.expires_at)::bigint::text as expires_at, m.status::text, st.attempts
+            extract(epoch from m.expires_at)::bigint::text as expires_at, m.status::text, st.attempts,
+            st.status::text as settlement_status, st.tx_hash, extract(epoch from st.updated_at)::bigint::text as sent_at
        from public.matches m
        join public.orders b on b.id = m.buy_order
        join public.orders s on s.id = m.sell_order
@@ -63,6 +73,10 @@ export async function nextMatchToSettle(tx: Queryable, chains: readonly ChainId[
   return {
     status: row.status,
     attempts: row.attempts ?? 0,
+    lastAttempt:
+      row.settlement_status === "submitted" && row.tx_hash !== null && row.sent_at !== null
+        ? { txHash: row.tx_hash, sentAt: Number(row.sent_at) }
+        : null,
     match: {
       id: row.id,
       sequence: Number(row.seq),
