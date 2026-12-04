@@ -29,7 +29,8 @@
  *      the tEQTY quantity; buy: quantity x price in mockUSDT). --dry-run stops after
  *      the simulation, sending and submitting nothing;
  *   3. signs the order intent (Solana signMessage text, ed25519) and submits it; it
- *      rests in the book unless it crosses a resting order.
+ *      rests in the book unless it crosses a resting order. To cancel it later:
+ *      scripts/cancel-order.ts --order-id <id> --wallet <same wallet>.
  *
  * Wallets: the demo run of 2026-11-14 (~/.config/niara-exchange/devnet/demo-runs/...),
  * "equity-seller" by default (it holds both tEQTY and mockUSDT). Keys are read into
@@ -47,6 +48,7 @@ import { signAsync } from "@noble/ed25519";
 import { base58 } from "@scure/base";
 import { PublicKey, TransactionMessage, VersionedTransaction } from "@solana/web3.js";
 import { redactSecrets } from "../src/config.ts";
+import { DEVNET_KEYS as KEYS, demoWalletPath, isDemoWallet, DEMO_WALLETS as WALLETS } from "../src/devnet/demo-wallets.ts";
 import { DEPLOYED_ENGINE_URL, counterDelegation, counterIntent, engineUrl, ordersSharingDelegation, type CounterMarket } from "../src/devnet/counter-order.ts";
 import { solanaIntentMessage } from "../src/intents/solana.ts";
 import type { OrderIntent } from "../src/intents/types.ts";
@@ -59,9 +61,6 @@ import { approveChecked } from "../src/solana/token-instructions.ts";
 import { formatUnits } from "../src/units.ts";
 
 const ASSET_MINT = new PublicKey("8LjQkS1rTJGpzz9wbyAmqJk7oZgDsZS6vhPBv2BhzsTo"); // tEQTY (TEST)
-const KEYS = join(homedir(), ".config", "niara-exchange", "devnet");
-const RUN = join(KEYS, "demo-runs", "2026-11-14T10-31-02-302Z");
-const WALLETS = { "equity-seller": "equity-seller.json", "equity-buyer": "equity-buyer.json" } as const;
 
 const { values: args } = parseArgs({
   options: {
@@ -106,7 +105,7 @@ async function main(): Promise<void> {
   const side = args.side;
   if (side !== "buy" && side !== "sell") throw new Error("--side must be buy or sell");
   if (!args.price || !args.quantity) throw new Error("--price (mockUSDT per share) and --quantity (shares) are required");
-  if (!(args.wallet in WALLETS)) throw new Error(`--wallet must be one of ${Object.keys(WALLETS).join(", ")}`);
+  if (!isDemoWallet(args.wallet)) throw new Error(`--wallet must be one of ${Object.keys(WALLETS).join(", ")}`);
   const hours = Number(args["expires-hours"]);
   if (!Number.isInteger(hours) || hours < 1 || hours > 720) throw new Error("--expires-hours must be a whole number from 1 to 720");
 
@@ -144,7 +143,7 @@ async function main(): Promise<void> {
     usdt: config.feeMint.toBase58(),
     usdtDecimals: decodeMintDecimals(usdtMintAccount.data),
   };
-  const owner = loadKeypairFile(join(RUN, WALLETS[args.wallet as keyof typeof WALLETS]), `demo ${args.wallet} wallet`);
+  const owner = loadKeypairFile(demoWalletPath(args.wallet), `demo ${args.wallet} wallet`);
   const funder = loadKeypairFile(join(KEYS, "demo-funder.json"), "demo funder");
   const intent: OrderIntent = counterIntent(market, {
     wallet: owner.publicKey.toBase58(),
