@@ -125,3 +125,19 @@ Tests: `test/worker/worker.test.ts` ("an attempt that may still land is never
 duplicated": lands late, expires, RPC error and restart, no expiry while in flight, lost
 race), `test/adapters/solana-adapter.test.ts` ("Solana attempt state"),
 `test/evm/evm-adapter.test.ts` ("EVM attempt state").
+
+## 4. Tracing: one `settlement_attempt` log line per step
+
+Every step of every attempt logs one JSON line (`event: "settlement_attempt"`) with
+`matchId`, `chain`, `chainId` (CAIP-2), `attempt`, `txHash` (Solana signature / EVM hash,
+null before a send), `outcome` and `errorClass`, plus `error`/`reason`/`fault`/`delayMs`
+where they apply. Outcomes: `sent`, `confirmed`, `already_settled`, `in_flight`,
+`not_landed`, `retry`, `failed`, `unresolved`. Error classes: a `SettlementFailure` kind
+(`transient`, `program`, `account`, `operator_funds`, `precondition`), or `expired`,
+`coverage`, `unclassified`. Error texts are URL-scrubbed in the worker (`<url>`), and the
+service's log function redacts every configured secret on top (database URL, private RPC
+URLs, keystore passwords, operator keys). The old `settle_attempt`, `settled`,
+`settle_retry`, `settle_failed` and `settle_unknown` events are replaced.
+
+Railway filter for one match: `@event:settlement_attempt @matchId:<uuid>` (or plain
+text search for the match id).

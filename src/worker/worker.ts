@@ -1,5 +1,5 @@
 import type { AttemptState, SentAttempt, SettlementAdapter } from "../adapters/settlement-adapter.ts";
-import type { ChainId } from "../chains.ts";
+import { CHAINS, type ChainId } from "../chains.ts";
 import type { Database } from "../db/database.ts";
 import { addSettledQuantity, asServiceRole } from "../db/repository.ts";
 import { nextMatchToSettle, setMatchStatus, writeSettlement, type MatchToSettle } from "../db/settlements.ts";
@@ -63,6 +63,34 @@ export interface WorkerOptions {
 
 export type WorkerResult = "idle" | "settled" | "already_settled" | "failed";
 
+/**
+ * Outcome of one step of a settlement attempt, in the `settlement_attempt` log line:
+ * - `sent`: handed to the chain (tx hash known);
+ * - `confirmed` / `already_settled`: the match is settled (by this attempt / by an earlier one);
+ * - `in_flight`: an earlier attempt may still land; nothing sent;
+ * - `not_landed`: an earlier attempt is final without landing (expired, nonce reused, failed);
+ * - `retry`: a transient error, retried after a backoff;
+ * - `failed`: the match failed (no more attempts);
+ * - `unresolved`: rounds exhausted while the chain could not be read or an attempt may
+ *   still land; left to the next run.
+ */
+export type AttemptOutcome = "sent" | "confirmed" | "already_settled" | "in_flight" | "not_landed" | "retry" | "failed" | "unresolved";
+
+/** The error classes of the log: a SettlementFailure's kind, or the worker's own reasons. */
+export type ErrorClass = "transient" | "program" | "account" | "operator_funds" | "precondition" | "expired" | "coverage" | "unclassified";
+
+/**
+ * Masks URLs in a text that goes to the logs (an RPC URL can carry an API key in its
+ * path or query). The service's log function also redacts the configured secrets.
+ */
+export function scrubUrls(text: string): string {
+  return text.replace(/\b(?:https?|wss?):\/\/[^\s"'<>)]+/gi, "<url>");
+}
+
+function errorClassOf(e: unknown): ErrorClass {
+  return e instanceof SettlementFailure ? e.kind : "unclassified";
+}
+
 export class SettlementWorker {
   private readonly o: WorkerOptions;
   private running = false;
@@ -101,7 +129,7 @@ export class SettlementWorker {
       try {
         await this.drain();
       } catch (e) {
-        this.o.log?.("worker_error", { error: e instanceof Error ? e.message : String(e) });
+        this.o.log?.("worker_error", { error: scrubUrls(e instanceof Error ? e.message : String(e)) });
       } finally {
         this.running = false;
       }
@@ -143,16 +171,17 @@ export class SettlementWorker {
           if (st.state === "landed") return this.confirm(match, attempts, st.txHash, false);
           if (st.state === "pending") {
             inFlight = true;
+            this.trace(match, attempts, "in_flight", { txHash: previous.txHash, reason: scrubUrls(st.reason) });
             throw new SettlementFailure("transient", `attempt ${attempts} (${previous.txHash}) may still land: ${st.reason}`);
           }
-          this.o.log?.("settle_attempt_final", { matchId: match.id, attempt: attempts, txHash: previous.txHash, reason: st.reason });
+          this.trace(match, attempts, "not_landed", { txHash: previous.txHash, reason: scrubUrls(st.reason) });
           previous = null;
         }
 
         // 3. Expiry.
         const now = this.o.clock();
         if (now >= match.expiresAt) {
-          return this.fail(match, attempts, "expired before settlement (expires_at has passed)", "expired");
+          return this.fail(match, attempts, "expired before settlement (expires_at has passed)", "expired", "expired");
         }
         if (match.expiresAt - now < this.o.deadlineMarginSecs) {
           return this.fail(
@@ -160,13 +189,14 @@ export class SettlementWorker {
             attempts,
             `too close to expires_at to settle in time (< ${this.o.deadlineMarginSecs} s left)`,
             "expired",
+            "expired",
           );
         }
 
         // 4. Both legs still delegated and funded (spec §3.5).
         const uncovered = await this.uncovered(match);
         if (uncovered) {
-          return this.fail(match, attempts, `delegation no longer covers the match (${uncovered.why})`, uncovered.fault);
+          return this.fail(match, attempts, `delegation no longer covers the match (${uncovered.why})`, uncovered.fault, "coverage");
         }
 
         // 5. Send. The hash is recorded as soon as the chain has it.
@@ -175,11 +205,11 @@ export class SettlementWorker {
           await setMatchStatus(tx, match.id, "settling");
           await writeSettlement(tx, { matchId: match.id, chain: match.chain, status: "submitted", attempts, txHash: null, error: null });
         });
-        this.o.log?.("settle_attempt", { matchId: match.id, attempt: attempts });
         const sentAttempts = attempts;
         const outcome = await adapter.settle(match, {
           onSent: async (txHash) => {
             previous = { txHash, sentAt: this.o.clock() };
+            this.trace(match, sentAttempts, "sent", { txHash });
             await asServiceRole(this.o.db, (tx) =>
               writeSettlement(tx, { matchId: match.id, chain: match.chain, status: "submitted", attempts: sentAttempts, txHash, error: null }),
             );
@@ -197,7 +227,6 @@ export class SettlementWorker {
           const settledBy = await adapter.findSettlement(match).catch(() => undefined);
           if (settledBy) return this.confirm(match, attempts, settledBy, true);
           if (settledBy === null) {
-            previous = null; // it landed and failed: final
             // A refusal about delegation, allowance or funds: find the side at fault on-chain.
             // Solana: DelegateNotSet (6025), InsufficientDelegation (6026), or a token transfer
             // short of funds. EVM: the token's ERC20InsufficientAllowance/Balance, or
@@ -210,7 +239,9 @@ export class SettlementWorker {
               (failure.errorName !== undefined && EVM_COVERAGE_ERRORS.has(failure.errorName)) ||
               /insufficient funds/i.test(lastError);
             const uncovered = aboutCoverage ? await this.uncovered(match).catch(() => null) : null;
-            return this.fail(match, attempts, lastError, uncovered?.fault ?? "none");
+            const failedHash = previous?.txHash ?? null;
+            previous = null; // it landed and failed, or was never sent: final
+            return this.fail(match, attempts, lastError, uncovered?.fault ?? "none", failure.kind, failedHash);
           }
         }
         if (tries >= this.o.maxAttempts || attempts >= this.o.maxAttempts) {
@@ -231,10 +262,38 @@ export class SettlementWorker {
           );
         }
         const delay = Math.min(this.o.backoffMaxMs, this.o.backoffBaseMs * 2 ** (tries - 1));
-        this.o.log?.("settle_retry", { matchId: match.id, attempts, tries, delayMs: delay, error: lastError });
+        if (!inFlight) {
+          this.trace(match, attempts, "retry", { txHash: previous?.txHash ?? null, errorClass: errorClassOf(e), error: lastError, tries, delayMs: delay });
+        }
         await this.o.sleep(delay);
       }
     }
+  }
+
+  /**
+   * One structured line per settlement attempt step (`settlement_attempt`): match id,
+   * chain and its CAIP-2 id, attempt number, tx hash (Solana signature / EVM hash),
+   * outcome and error class. Never keys or RPC URLs: errors are URL-scrubbed here and the
+   * service's log function redacts the configured secrets.
+   */
+  private trace(
+    match: Match,
+    attempt: number,
+    outcome: AttemptOutcome,
+    f: { txHash?: string | null; errorClass?: ErrorClass | null; error?: string; [k: string]: unknown } = {},
+  ): void {
+    const { txHash = null, errorClass = null, error, ...more } = f;
+    this.o.log?.("settlement_attempt", {
+      matchId: match.id,
+      chain: match.chain,
+      chainId: CHAINS[match.chain].caip2,
+      attempt,
+      txHash,
+      outcome,
+      errorClass,
+      ...(error !== undefined && { error: scrubUrls(error) }),
+      ...more,
+    });
   }
 
   /** The previous attempt's state; an RPC error while finding out counts as `pending`. */
@@ -272,7 +331,7 @@ export class SettlementWorker {
     }
     if (unresolved !== null) {
       // Unknown: leave the match `settling` (the tx hash kept) for the next run rather than fail it blindly.
-      this.o.log?.("settle_unknown", { matchId: match.id, attempts, error: lastError, why: unresolved });
+      this.trace(match, attempts, "unresolved", { txHash: previous?.txHash ?? null, errorClass: "transient", error: lastError, why: scrubUrls(unresolved) });
       await asServiceRole(this.o.db, (tx) =>
         writeSettlement(tx, {
           matchId: match.id,
@@ -285,7 +344,7 @@ export class SettlementWorker {
       );
       throw new Error(`match ${match.id}: ${unresolved} after ${attempts} attempts; will retry on the next run`);
     }
-    return this.fail(match, attempts, `gave up after ${attempts} attempts: ${lastError}`, "none");
+    return this.fail(match, attempts, `gave up after ${attempts} attempts: ${lastError}`, "none", "transient");
   }
 
   /** The side(s) whose on-chain delegation or balance does not cover the match, if any. */
@@ -305,14 +364,21 @@ export class SettlementWorker {
       await setMatchStatus(tx, match.id, "settled");
       await addSettledQuantity(tx, [match.buyOrderId, match.sellOrderId], match.quantity);
     });
-    this.o.log?.("settled", { matchId: match.id, txHash, alreadySettled: already, attempts });
+    this.trace(match, attempts, already ? "already_settled" : "confirmed", { txHash });
     return already ? "already_settled" : "settled";
   }
 
-  private async fail(match: Match, attempts: number, error: string, fault: MatchFault): Promise<WorkerResult> {
+  private async fail(
+    match: Match,
+    attempts: number,
+    error: string,
+    fault: MatchFault,
+    errorClass: ErrorClass,
+    txHash: string | null = null,
+  ): Promise<WorkerResult> {
     const r = await this.o.failMatch({ match, fault, reason: error, attempts });
     if (r.status !== 200) throw new Error(`match ${match.id}: could not record the failure (status ${r.status}); will retry`);
-    this.o.log?.("settle_failed", { matchId: match.id, attempts, fault, error });
+    this.trace(match, attempts, "failed", { txHash, errorClass, error, fault });
     return "failed";
   }
 }

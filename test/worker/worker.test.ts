@@ -11,7 +11,7 @@ import { SettlementFailure } from "../../src/solana/errors.ts";
 import { PROGRAM_ID } from "../../src/solana/idl.ts";
 import { randomMatchId } from "../../src/engine/random-id.ts";
 import { OrderService } from "../../src/service/order-service.ts";
-import { SettlementWorker, type WorkerOptions } from "../../src/worker/worker.ts";
+import { SettlementWorker, scrubUrls, type WorkerOptions } from "../../src/worker/worker.ts";
 import { resetData, startPglite, type TestDb } from "../db/pglite.ts";
 import { world, type World } from "../solana/world.ts";
 
@@ -372,6 +372,50 @@ describe("settlement worker: an attempt that may still land is never duplicated"
     expect(await worker(adapter).runOnce()).toBe("already_settled");
     expect(failures).toEqual([]);
     expect(await loadSettlement(t.db, m.id)).toMatchObject({ status: "confirmed", txHash: "TEST-OTHER-SEND" });
+  });
+});
+
+describe("settlement attempt logs", () => {
+  it("one structured settlement_attempt line per step: match, chain, CAIP-2 id, attempt, tx hash, outcome, error class", async () => {
+    const m = await seedMatch();
+    const adapter = fakeAdapter();
+    // TEST URL with a fake key, as an RPC error could quote it.
+    const leaky = "RPC: 429 Too Many Requests from https://devnet.example.test/v2/TEST-FAKE-API-KEY?api-key=TEST-FAKE";
+    adapter.script = [{ sentThenThrow: new SettlementFailure("transient", leaky) }];
+    adapter.attemptScript = [
+      { state: "pending", reason: "no status yet" },
+      { state: "failed", reason: "expired: never landed" },
+    ];
+    const lines: { event: string; data: Record<string, unknown> | undefined }[] = [];
+    expect(await worker(adapter, { log: (event, data) => lines.push({ event, data }) }).runOnce()).toBe("settled");
+    const steps = lines.filter((l) => l.event === "settlement_attempt").map((l) => l.data!);
+    expect(steps.map((d) => [d["attempt"], d["outcome"], d["txHash"], d["errorClass"]])).toEqual([
+      [1, "sent", "TEST-TX-1", null],
+      [1, "retry", "TEST-TX-1", "transient"],
+      [1, "in_flight", "TEST-TX-1", null],
+      [1, "not_landed", "TEST-TX-1", null],
+      [2, "sent", "TEST-TX-2", null],
+      [2, "confirmed", "TEST-TX-2", null],
+    ]);
+    for (const d of steps) {
+      expect(d).toMatchObject({ matchId: m.id, chain: "solana-devnet", chainId: expect.stringMatching(/^solana:/) });
+    }
+    const text = JSON.stringify(lines);
+    expect(text).not.toMatch(/TEST-FAKE|devnet\.example\.test/);
+    expect(steps[1]!["error"]).toBe("RPC: 429 Too Many Requests from <url>");
+  });
+
+  it("a failed match logs its error class and fault", async () => {
+    await seedMatch();
+    const adapter = fakeAdapter();
+    adapter.script = [new SettlementFailure("program", "DelegateNotSet (6025): delegate not set", { code: 6025, name: "DelegateNotSet" })];
+    const lines: Record<string, unknown>[] = [];
+    await worker(adapter, { log: (event, data) => event === "settlement_attempt" && lines.push(data!) }).runOnce();
+    expect(lines.at(-1)).toMatchObject({ outcome: "failed", errorClass: "program", attempt: 1, txHash: null, fault: "none" });
+  });
+
+  it("scrubUrls masks http(s) and ws(s) URLs, keeps the rest", () => {
+    expect(scrubUrls("fetch failed: wss://rpc.test/ws?key=TEST-FAKE and https://a.test/x")).toBe("fetch failed: <url> and <url>");
   });
 });
 
