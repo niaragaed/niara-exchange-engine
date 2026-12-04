@@ -222,8 +222,12 @@ The site (Vercel, `https://niaraglobal.com` and `https://www.niaraglobal.com`) t
 
 Run these from any machine; they use only public endpoints.
 
-**Health.** Expect `{"status":"ok","testnet":true,...}`. `"standby"` appears only for
-the few seconds of a redeploy switch-over (section 2).
+**Health.** Expect `{"status":"ok","testnet":true,"commit":"<short sha>",...}`. `"standby"`
+appears only for the few seconds of a redeploy switch-over (section 2). `commit` is the
+first 7 characters of `RAILWAY_GIT_COMMIT_SHA`, which Railway provides for deployments
+from the GitHub repository (Variables Reference, Git variables); it is `"unknown"` when
+the variable is not set (a local run, or a deployment not made from git) and should then
+be checked in the Railway dashboard (the deployment's commit).
 
 ```bash
 curl -sS https://api.niaraglobal.com/health

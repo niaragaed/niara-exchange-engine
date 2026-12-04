@@ -4,6 +4,7 @@ import { cors } from "hono/cors";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import type { OrderService, Reply } from "./order-service.ts";
 import { RateLimiter } from "./rate-limit.ts";
+import { deployedCommit } from "./version.ts";
 
 /**
  * HTTP API of the order service. TESTNET ONLY. Amounts are decimal strings in JSON.
@@ -17,7 +18,8 @@ import { RateLimiter } from "./rate-limit.ts";
  *   GET  /v1/matches?chain=&wallet=[&limit=&before=] a wallet's matches with settlement status and tx hash (unsigned: testnet only)
  *   GET  /v1/matches/:id                             a match's settlement status and tx hash
  *   GET  /v1/trades/:chain/:asset[?limit=&before=&since=]  settled trades of a market (no wallets)
- *   GET  /health                                     {status: "ok"}; "standby" while waiting for the instance lock
+ *   GET  /health                                     {status: "ok", commit}; "standby" while waiting for the instance lock
+ *                                                    (commit: the deployed git commit's short SHA, or "unknown")
  *
  * Bodies above `maxBodyBytes` are refused with 413 before they are parsed.
  *
@@ -43,6 +45,8 @@ export interface EdgeOptions {
     now?: () => number;
   };
   log?: (event: string, data?: Record<string, unknown>) => void;
+  /** The deployed commit /health reports; default: `deployedCommit()` (RAILWAY_GIT_COMMIT_SHA). */
+  commit?: string;
 }
 
 const TESTNET_NOTICE = "TESTNET ONLY: no real assets, no real money. Solana devnet matches are settled on devnet by the settlement worker.";
@@ -97,7 +101,7 @@ export function createApp(service: OrderService, options: EdgeOptions & { maxBod
   app.get("/v1/matches/:id", async (c) => send(c, await service.settlementStatus(c.req.param("id"))));
 
   app.get("/health", (c) =>
-    c.json({ status: "ok", testnet: true, notice: TESTNET_NOTICE }),
+    c.json({ status: "ok", testnet: true, commit: options.commit ?? deployedCommit(), notice: TESTNET_NOTICE }),
   );
 
   app.notFound((c) => c.json({ error: "not_found" }, 404));
@@ -168,6 +172,7 @@ export function createStandbyApp(options: EdgeOptions): Hono {
     c.json({
       status: "standby",
       testnet: true,
+      commit: options.commit ?? deployedCommit(),
       notice: TESTNET_NOTICE,
       detail: "waiting for the previous instance to stop and release the single-instance lock; not serving yet",
     }),
