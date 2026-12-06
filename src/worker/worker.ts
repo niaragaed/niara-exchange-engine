@@ -4,6 +4,7 @@ import type { Database } from "../db/database.ts";
 import { addSettledQuantity, asServiceRole } from "../db/repository.ts";
 import { nextMatchToSettle, setMatchStatus, writeSettlement, type MatchToSettle } from "../db/settlements.ts";
 import { allowanceShortfall, type AllowanceReader } from "../solana/allowance.ts";
+import { hasPasskey, type NiaraWalletDirectory } from "../solana/niara-wallet.ts";
 import type { MatchFault } from "../engine/engine.ts";
 import type { Match } from "../engine/types.ts";
 import { matchNeeds, type CoverageChecker, type CoverageNeed } from "../solana/coverage.ts";
@@ -57,8 +58,19 @@ export interface WorkerOptions {
    * `deadlineMarginSecs` from now, and the delegated amount and balance must cover the leg.
    */
   niaraAllowances?: AllowanceReader;
-  /** OrderService.failMatch: fails the match and returns the innocent side's quantity. */
-  failMatch: (failed: { match: Match; fault: MatchFault; reason: string; attempts: number }) => Promise<{ status: number }>;
+  /** Niara Wallet devices: read fresh before each settlement of a passkey-signed order (W6). */
+  niaraWallets: NiaraWalletDirectory;
+  /**
+   * OrderService.failMatch: fails the match and returns the innocent side's quantity;
+   * with `passkeysRemoved`, also cancels the live orders those passkeys signed (W6).
+   */
+  failMatch: (failed: {
+    match: Match;
+    fault: MatchFault;
+    reason: string;
+    attempts: number;
+    passkeysRemoved?: readonly { wallet: string; publicKey: Uint8Array }[];
+  }) => Promise<{ status: number }>;
   /** Unix seconds. */
   clock: () => number;
   sleep: (ms: number) => Promise<void>;
@@ -86,7 +98,16 @@ export type WorkerResult = "idle" | "settled" | "already_settled" | "failed";
 export type AttemptOutcome = "sent" | "confirmed" | "already_settled" | "in_flight" | "not_landed" | "retry" | "failed" | "unresolved";
 
 /** The error classes of the log: a SettlementFailure's kind, or the worker's own reasons. */
-export type ErrorClass = "transient" | "program" | "account" | "operator_funds" | "precondition" | "expired" | "coverage" | "unclassified";
+export type ErrorClass =
+  | "transient"
+  | "program"
+  | "account"
+  | "operator_funds"
+  | "precondition"
+  | "expired"
+  | "coverage"
+  | "passkey_removed"
+  | "unclassified";
 
 /**
  * Masks URLs in a text that goes to the logs (an RPC URL can carry an API key in its
@@ -199,6 +220,21 @@ export class SettlementWorker {
             `too close to expires_at to settle in time (< ${this.o.deadlineMarginSecs} s left)`,
             "expired",
             "expired",
+          );
+        }
+
+        // 3b. W6: the passkeys that signed are still devices of their wallets.
+        const removed = await this.removedPasskeys(next);
+        if (removed.length > 0) {
+          const sides = removed.map((r) => r.side);
+          return this.fail(
+            match,
+            attempts,
+            `the passkey that signed the ${sides.join(" and the ")} order is no longer a device of its wallet (passkey_removed)`,
+            sides.length === 2 ? "both" : sides[0]!,
+            "passkey_removed",
+            null,
+            removed.map(({ wallet, publicKey }) => ({ wallet, publicKey })),
           );
         }
 
@@ -357,6 +393,24 @@ export class SettlementWorker {
   }
 
   /**
+   * W6: the passkey-signed sides whose signing passkey is no longer one of their wallet's
+   * devices (or whose wallet is no longer a Niara wallet), read on-chain now; never a
+   * cached answer. Throws on RPC trouble (retried; nothing is cancelled meanwhile).
+   */
+  private async removedPasskeys({ match, signers }: MatchToSettle): Promise<{ side: "seller" | "buyer"; wallet: string; publicKey: Uint8Array }[]> {
+    const removed: { side: "seller" | "buyer"; wallet: string; publicKey: Uint8Array }[] = [];
+    for (const side of ["seller", "buyer"] as const) {
+      const { scheme, publicKey } = signers[side];
+      if (scheme !== "webauthn") continue;
+      if (!publicKey) throw new Error(`match ${match.id}: the ${side} order is passkey-signed but has no signer key`);
+      const wallet = side === "seller" ? match.seller : match.buyer;
+      const passkeys = await this.o.niaraWallets.passkeys(wallet, { fresh: true });
+      if (!passkeys || !hasPasskey(passkeys, publicKey)) removed.push({ side, wallet, publicKey });
+    }
+    return removed;
+  }
+
+  /**
    * The side(s) whose on-chain delegation, trading allowance (passkey-signed orders) or
    * balance does not cover the match, if any. Throws on RPC trouble (retried).
    */
@@ -401,8 +455,9 @@ export class SettlementWorker {
     fault: MatchFault,
     errorClass: ErrorClass,
     txHash: string | null = null,
+    passkeysRemoved: readonly { wallet: string; publicKey: Uint8Array }[] = [],
   ): Promise<WorkerResult> {
-    const r = await this.o.failMatch({ match, fault, reason: error, attempts });
+    const r = await this.o.failMatch({ match, fault, reason: error, attempts, ...(passkeysRemoved.length > 0 && { passkeysRemoved }) });
     if (r.status !== 200) throw new Error(`match ${match.id}: could not record the failure (status ${r.status}); will retry`);
     this.trace(match, attempts, "failed", { txHash, errorClass, error, fault });
     return "failed";

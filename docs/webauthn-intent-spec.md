@@ -218,7 +218,7 @@ intent, and that its own verifier (`webauthn-check.ts`) agrees on every `asserti
 entry. Re-running the generator draws a new test passkey (and ECDSA draws a random
 nonce), so keys, wallet address and signatures change; the rules do not.
 
-## 6. The wallet's devices (W6 at admission)
+## 6. The wallet's devices (W6)
 
 After the rules, the order service reads the intent's (or cancellation's) `wallet` on
 Solana (`src/solana/niara-wallet.ts`) and requires `publicKey` to be one of its current
@@ -237,6 +237,27 @@ passkeys:
   each settlement.
 - A Niara wallet's orders are all passkey-signed: a cancellation signed with another
   scheme than its order is refused (422 `wrong_signature_scheme`).
+
+**A passkey removed after signing** cancels the orders it signed that are still open,
+partially filled or stale, with reason `passkey_removed` (no wallet signature:
+`cancel_signature` null). Two places find it:
+
+- **At admission**, when the same wallet sends a passkey-signed order: its current
+  passkeys were just read (the cache only ever moves forward in time, so a key missing
+  from them was removed after it signed), and its live orders signed by any other key are
+  cancelled first, in their own transaction, before the W7 aggregate is computed (§7). A
+  removed passkey's orders thus never hold the allowance against the wallet's new ones.
+- **Before each settlement**, the worker reads the wallet of each passkey-signed order of
+  the match on-chain (never the cache). If the signing passkey is gone, or the wallet is
+  no longer a Niara wallet, nothing is sent: in one transaction the passkey's live orders
+  are cancelled, the match fails with that side at fault (spec §3.5: its quantity is
+  voided, the other side's released), and the failed side's own order, if the reversal
+  left it stale, is cancelled too. The removed passkey's orders leave the book before
+  the innocent side re-enters it, so it cannot match one of them again. An RPC error is
+  retried, never taken as a removal.
+
+A resting order of a removed passkey that neither path reaches stays in the book until a
+match with it reaches the worker (which then fails that match as above) or it expires.
 
 Stored with the order (migration `20261206120000_webauthn_signatures`):
 `orders.signature_scheme = 'webauthn'`, `orders.signer_public_key` (the signing passkey),

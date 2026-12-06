@@ -219,6 +219,7 @@ async function main(): Promise<void> {
       adapters,
       coverage,
       ...(niaraAllowances && { niaraAllowances }),
+      niaraWallets,
       failMatch: (failed) => service.failMatch(failed),
       clock: () => Math.floor(Date.now() / 1000),
       sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),

@@ -285,6 +285,39 @@ export async function findOrderByNonce(
   return row ? { id: row.id, status: row.status, signatureScheme: row.signature_scheme } : null;
 }
 
+/**
+ * The orders of (chain, wallet) signed by passkey `publicKey` that are still open,
+ * partially filled or stale: what its removal from the wallet cancels (W6;
+ * `orders_signer_idx`).
+ */
+export async function livePasskeyOrders(tx: Queryable, chain: ChainId, wallet: string, publicKey: Uint8Array): Promise<string[]> {
+  const r = await tx.query<{ id: string }>(
+    `select id::text from public.orders
+      where chain_id = $1 and wallet = $2 and signer_public_key = decode($3, 'hex')
+        and status in ('open', 'partially_filled', 'stale')
+      order by seq`,
+    [chain, wallet, Buffer.from(publicKey).toString("hex")],
+  );
+  return r.rows.map((row) => row.id);
+}
+
+/**
+ * The passkey-signed orders of (chain, wallet), still open, partially filled or stale,
+ * whose signer is none of `passkeys` (the wallet's current devices): their passkey was
+ * removed after they were signed (W6).
+ */
+export async function ordersOfRemovedPasskeys(tx: Queryable, chain: ChainId, wallet: string, passkeys: readonly Uint8Array[]): Promise<string[]> {
+  const r = await tx.query<{ id: string }>(
+    `select id::text from public.orders
+      where chain_id = $1 and wallet = $2 and signer_public_key is not null
+        and status in ('open', 'partially_filled', 'stale')
+        and not (encode(signer_public_key, 'hex') = any($3::text[]))
+      order by seq`,
+    [chain, wallet, passkeys.map((k) => Buffer.from(k).toString("hex"))],
+  );
+  return r.rows.map((row) => row.id);
+}
+
 /** Orders of (chain, wallet) that are not terminal and not past their expiry at `now`. */
 export async function countOpenOrders(tx: Queryable, chain: ChainId, wallet: string, now: number): Promise<number> {
   const r = await tx.query<{ n: string }>(

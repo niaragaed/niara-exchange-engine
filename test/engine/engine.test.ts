@@ -443,3 +443,22 @@ describe("restingOrdersOf (a wallet's open orders across markets, for W7)", () =
     expect(engine.restingOrdersOf(CHAIN, "nobody", NOW)).toEqual([]);
   });
 });
+
+describe("cancelUnsigned (W6: the signing passkey was removed)", () => {
+  it("cancels a live or stale order as passkey_removed, takes it out of the book, and is a no-op otherwise", () => {
+    const resting = order({ side: "sell", wallet: "alice", limitPrice: 1_000n });
+    const stale = order({ side: "sell", wallet: "alice", limitPrice: 1_100n });
+    engine.place(resting, NOW);
+    engine.place(stale, NOW);
+    engine.markStale(stale.id);
+    expect(engine.cancelUnsigned(resting.id, "passkey_removed")).toEqual([
+      { type: "order_cancelled", orderId: resting.id, reason: "passkey_removed", remaining: 10n * LOT },
+    ]);
+    expect(engine.cancelUnsigned(stale.id, "passkey_removed")).toHaveLength(1);
+    expect(engine.getOrder(resting.id)?.status).toBe("cancelled");
+    expect(engine.book(CHAIN, ASSET).asks).toEqual([]);
+    // Already cancelled, unknown: nothing happens.
+    expect(engine.cancelUnsigned(resting.id, "passkey_removed")).toEqual([]);
+    expect(engine.cancelUnsigned("TEST-UNKNOWN", "passkey_removed")).toEqual([]);
+  });
+});

@@ -2,7 +2,10 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { PublicKey } from "@solana/web3.js";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { addSettledQuantity, asServiceRole, loadOrder, loadWebAuthnAssertions } from "../../src/db/repository.ts";
-import { setMatchStatus } from "../../src/db/settlements.ts";
+import { loadSettlement, setMatchStatus } from "../../src/db/settlements.ts";
+import type { SettlementAdapter } from "../../src/adapters/settlement-adapter.ts";
+import type { Match } from "../../src/engine/types.ts";
+import { SettlementWorker } from "../../src/worker/worker.ts";
 import { randomMatchId } from "../../src/engine/random-id.ts";
 import { webauthnCancelChallenge } from "../../src/intents/cancel.ts";
 import { webauthnIntentChallenge } from "../../src/intents/solana.ts";
@@ -309,6 +312,17 @@ describe("trading allowance (W5, W7): aggregate per (wallet, mint) at admission"
     expect(await place(phone, sell())).toMatchObject({ status: 422, body: { error: "balance_too_low" } });
   });
 
+  it("orders of a removed passkey are cancelled before the aggregate is checked, freeing their share (W6 then W7)", async () => {
+    allow(asset, 5_000_000n);
+    const lost = sell();
+    expect((await place(laptop, lost)).status).toBe(201);
+    expect(await place(phone, sell())).toMatchObject({ status: 422, body: { error: "allowance_exceeded" } });
+    setWallet(rpc, wallet, [phone.publicKey]); // the laptop is removed
+    nowMs += 15_000; // past the cache TTL
+    expect((await place(phone, sell())).status).toBe(201);
+    expect(await loadOrder(t.db, (await orderIdOf(lost))!)).toMatchObject({ status: "cancelled", cancelReason: "passkey_removed" });
+  });
+
   it("answers 503 when the allowance cannot be read; ed25519 orders are not subject to it", async () => {
     allow(asset, 100_000_000n);
     expect((await place(phone, sell())).status).toBe(201); // the wallet's passkeys are now cached
@@ -318,6 +332,106 @@ describe("trading allowance (W5, W7): aggregate per (wallet, mint) at admission"
     expect((await call("/v1/orders", { intent: json(other), signature: await alice.sign(other) })).status).toBe(201);
   });
 });
+
+describe("a removed passkey (W6)", () => {
+  /** TEST adapter: settles nothing on any chain; records what it was asked to send. */
+  function testAdapter(): SettlementAdapter & { settleCalls: string[] } {
+    const a = {
+      chain: "solana-devnet" as const,
+      settleCalls: [] as string[],
+      findSettlement: async () => null,
+      settle: async (m: Match) => {
+        a.settleCalls.push(m.id);
+        return { txHash: `TEST-TX-${a.settleCalls.length}`, alreadySettled: false };
+      },
+      attemptState: async () => {
+        throw new Error("TEST adapter: no attempt was sent");
+      },
+      isListed: async () => true,
+    };
+    return a;
+  }
+  const settlementWorker = (adapter: SettlementAdapter) =>
+    new SettlementWorker({
+      db: t.db,
+      adapters: { "solana-devnet": adapter },
+      niaraWallets: niaraWalletDirectory(rpc, { ttlMs: 15_000, nowMs: () => nowMs }),
+      failMatch: (f) => service.failMatch(f),
+      clock,
+      sleep: async () => {},
+      maxAttempts: 3,
+      backoffBaseMs: 1,
+      backoffMaxMs: 1,
+      deadlineMarginSecs: 60,
+    });
+
+  it("before settlement: the match fails, every live order of that passkey is cancelled, the other device's stay, and the innocent side returns without meeting one of them", async () => {
+    const filled = intentOf({ side: "sell" }); // laptop, 5 lots at 25
+    const resting = intentOf({ side: "sell" }); // laptop, same price, later: would take the buyer back
+    const kept = intentOf({ side: "sell", limitPrice: 30_000_000n }); // phone
+    for (const [pk, i] of [[laptop, filled], [laptop, resting], [phone, kept]] as const) expect((await place(pk, i)).status).toBe(201);
+    const take = solanaIntent(alice.wallet, { version: 2, timeInForce: "GTC", side: "buy", nonce: nonce(), expiresAt: clock() + DAY });
+    const taken = await call("/v1/orders", { intent: json(take), signature: await alice.sign(take) });
+    expect(taken.body.matches).toHaveLength(1);
+    const matchId = taken.body.matches[0].id;
+
+    setWallet(rpc, wallet, [phone.publicKey]); // the laptop is removed on-chain
+    const adapter = testAdapter();
+    expect(await settlementWorker(adapter).drain()).toEqual(["failed"]);
+    expect(adapter.settleCalls).toEqual([]);
+    expect(await loadSettlement(t.db, matchId)).toMatchObject({ matchStatus: "failed", status: "failed" });
+
+    const row = async (i: OrderIntent) => (await loadOrder(t.db, (await orderIdOf(i))!))!;
+    expect(await row(filled)).toMatchObject({ status: "cancelled", cancelReason: "passkey_removed", voidedQuantity: 5_000_000n });
+    expect(await row(resting)).toMatchObject({ status: "cancelled", cancelReason: "passkey_removed" });
+    expect(await row(kept)).toMatchObject({ status: "open", cancelReason: null });
+    // Alice's quantity was released and rests again: it did not match the cancelled order.
+    expect((await loadOrder(t.db, taken.body.order.id))!).toMatchObject({ status: "open", releasedQuantity: 5_000_000n });
+    const live = new Set(service.state().orders.filter((o) => o.status === "open" || o.status === "partially_filled").map((o) => o.id));
+    expect(live).toEqual(new Set([taken.body.order.id, (await orderIdOf(kept))!]));
+    expect(fatal).toEqual([]);
+
+    // A restart rebuilds the same book from the database.
+    service = await restart({});
+    const rebuilt = new Set(service.state().orders.filter((o) => o.status === "open" || o.status === "partially_filled").map((o) => o.id));
+    expect(rebuilt).toEqual(live);
+  });
+
+  it("settles while the signing passkey is still a device, even if another one was removed", async () => {
+    const sell = intentOf({ side: "sell" });
+    expect((await place(phone, sell)).status).toBe(201);
+    const take = solanaIntent(alice.wallet, { version: 2, timeInForce: "GTC", side: "buy", nonce: nonce(), expiresAt: clock() + DAY });
+    expect((await call("/v1/orders", { intent: json(take), signature: await alice.sign(take) })).body.matches).toHaveLength(1);
+    setWallet(rpc, wallet, [phone.publicKey]);
+    const adapter = testAdapter();
+    expect(await settlementWorker(adapter).drain()).toEqual(["settled"]);
+    expect(adapter.settleCalls).toHaveLength(1);
+  });
+
+  it("at admission: the wallet's next passkey order cancels the resting orders of a removed passkey", async () => {
+    const lost = intentOf({ side: "sell", limitPrice: 30_000_000n });
+    expect((await place(laptop, lost)).status).toBe(201);
+    setWallet(rpc, wallet, [phone.publicKey]);
+    // Within the cache TTL the laptop still looks current: nothing is cancelled yet.
+    expect((await place(phone, intentOf())).status).toBe(201);
+    expect((await loadOrder(t.db, (await orderIdOf(lost))!))!.status).toBe("open");
+    nowMs += 15_000;
+    expect((await place(phone, intentOf())).status).toBe(201);
+    expect(await loadOrder(t.db, (await orderIdOf(lost))!)).toMatchObject({ status: "cancelled", cancelReason: "passkey_removed", cancelSignature: null });
+    expect(await place(laptop, intentOf())).toMatchObject({ status: 401, body: { error: "unknown_passkey" } });
+    expect(fatal).toEqual([]);
+  });
+});
+
+/** The stored order id of an intent (by its wallet and nonce). */
+async function orderIdOf(i: OrderIntent): Promise<string | undefined> {
+  const r = await t.pglite.query<{ id: string }>(`select id::text from public.orders where chain_id = $1 and wallet = $2 and nonce = $3`, [
+    i.chain,
+    i.wallet,
+    i.nonce,
+  ]);
+  return r.rows[0]?.id;
+}
 
 async function restart(over: Partial<OrderServiceDeps>, o: { withoutDirectory?: boolean } = {}): Promise<OrderService> {
   const d = deps(over);

@@ -7,6 +7,8 @@ import {
   countOpenOrders,
   findOrderByNonce,
   insertWebAuthnAssertion,
+  livePasskeyOrders,
+  ordersOfRemovedPasskeys,
   missingMigrations,
   loadChains,
   loadListings,
@@ -95,6 +97,20 @@ export interface OrderServiceDeps {
   /** Called once when the engine and the database may have diverged: stop the process. */
   onFatal: (err: unknown) => void;
   log?: (event: string, data?: Json) => void;
+}
+
+/** A match the settlement worker gives up on (OrderService.failMatch). */
+export interface FailedMatch {
+  match: Match;
+  fault: MatchFault;
+  reason: string;
+  attempts: number;
+  /**
+   * Decision W6: passkeys found removed from their wallets before settlement. Every
+   * order they signed that is still open, partially filled or stale is cancelled
+   * (`passkey_removed`) in the same transaction, this match's included.
+   */
+  passkeysRemoved?: readonly { wallet: string; publicKey: Uint8Array }[];
 }
 
 export class NotSingleInstanceError extends Error {
@@ -409,21 +425,40 @@ export class OrderService {
   /**
    * Decision W6, at admission: the passkey that signed must be one of the wallet's current
    * devices, read on-chain (a cache younger than its TTL may answer here; the settlement
-   * worker always reads the chain). Null when it is; else the reply.
+   * worker always reads the chain). The wallet's current passkeys when it is; else the
+   * reply.
    */
-  private async checkPasskey(wallet: string, key: Uint8Array): Promise<Reply | null> {
+  private async checkPasskey(wallet: string, key: Uint8Array): Promise<{ refused: Reply } | { passkeys: Uint8Array[] }> {
     const directory = this.deps.niaraWallets;
-    if (!directory) return error(422, "webauthn_not_enabled", "this service does not accept passkey signatures");
+    if (!directory) return { refused: error(422, "webauthn_not_enabled", "this service does not accept passkey signatures") };
     let passkeys: Uint8Array[] | null;
     try {
       passkeys = await directory.passkeys(wallet, { fresh: false });
     } catch (e) {
       this.deps.log?.("niara_wallet_read_failed", { error: e instanceof Error ? e.message : String(e) });
-      return error(503, "chain_unavailable", "could not read the Niara wallet on-chain; try again");
+      return { refused: error(503, "chain_unavailable", "could not read the Niara wallet on-chain; try again") };
     }
-    if (passkeys === null) return error(422, "not_a_niara_wallet", "a passkey signs only for a Niara wallet, and this wallet is not one");
-    if (!hasPasskey(passkeys, key)) return error(401, "unknown_passkey", "the signing passkey is not one of the wallet's current devices");
-    return null;
+    if (passkeys === null) {
+      return { refused: error(422, "not_a_niara_wallet", "a passkey signs only for a Niara wallet, and this wallet is not one") };
+    }
+    if (!hasPasskey(passkeys, key)) {
+      return { refused: error(401, "unknown_passkey", "the signing passkey is not one of the wallet's current devices") };
+    }
+    return { passkeys };
+  }
+
+  /**
+   * W6 at admission: cancels the wallet's live orders signed by a passkey that is not
+   * among `passkeys`, its current devices as just read (the directory's answers only move
+   * forward in time, so a key missing from them was removed after it signed). In the
+   * caller's transaction, under the mutex.
+   */
+  private async cancelRemovedPasskeyOrders(tx: Queryable, chain: ChainId, wallet: string, passkeys: readonly Uint8Array[]): Promise<void> {
+    const events = (await ordersOfRemovedPasskeys(tx, chain, wallet, passkeys)).flatMap((id) =>
+      this.engine.cancelUnsigned(id, "passkey_removed"),
+    );
+    await persistEvents(tx, this.engine, events);
+    if (events.length > 0) this.deps.log?.("passkey_removed_orders_cancelled", { wallet, orders: events.map((e) => e.orderId) });
   }
 
   /**
@@ -522,9 +557,11 @@ export class OrderService {
     });
     if (!admitted.ok) return error(admissionStatus(admitted.reason), admitted.reason, admitted.detail);
     const { order } = admitted;
+    let devices: Uint8Array[] | undefined;
     if (admitted.webauthn) {
-      const refused = await this.checkPasskey(order.wallet, admitted.webauthn.publicKey);
-      if (refused) return refused;
+      const checked = await this.checkPasskey(order.wallet, admitted.webauthn.publicKey);
+      if ("refused" in checked) return checked.refused;
+      devices = checked.passkeys;
     }
 
     // Spec §3.5: the new order must be covered on-chain before it can enter the book. A
@@ -544,6 +581,15 @@ export class OrderService {
 
     return this.mutex.run(async () => {
       const now = this.deps.clock();
+      // W6 first: orders of a removed passkey leave the book (and the W7 aggregate). Its
+      // own transaction: the cancellation stands whether or not this order is admitted.
+      if (devices) {
+        const swept = await this.inTransaction(async (tx) => {
+          await this.cancelRemovedPasskeyOrders(tx, order.chain, order.wallet, devices);
+          return { status: 200, body: {} };
+        });
+        if (swept.status !== 200) return swept;
+      }
       if (allowances) {
         const refused = await this.checkAllowance(order, now, allowances);
         if (refused) return refused;
@@ -619,8 +665,8 @@ export class OrderService {
     const assertion = admitted.webauthn;
     // Any current device of the wallet may cancel its orders.
     if (assertion) {
-      const refused = await this.checkPasskey(c.wallet, assertion.publicKey);
-      if (refused) return refused;
+      const checked = await this.checkPasskey(c.wallet, assertion.publicKey);
+      if ("refused" in checked) return checked.refused;
     }
 
     return this.exclusive(async (tx) => {
@@ -681,7 +727,7 @@ export class OrderService {
    * at-fault side's quantity is voided (order stale), the other side's released and
    * returned to the book (`MatchingEngine.reverse`), with one audit row per order.
    */
-  async failMatch(failed: { match: Match; fault: MatchFault; reason: string; attempts: number }): Promise<Reply> {
+  async failMatch(failed: FailedMatch): Promise<Reply> {
     return this.mutex.run(async () => {
       const { match } = failed;
       if (!this.engine.getOrder(match.buyOrderId) || !this.engine.getOrder(match.sellOrderId)) {
@@ -690,19 +736,38 @@ export class OrderService {
         return error(409, "unknown_orders", "the engine does not hold both orders of this match");
       }
       return this.inTransaction(async (tx) => {
+        const removed = failed.passkeysRemoved ?? [];
+        // W6: the removed passkeys' live orders leave the book first, so the reversal's
+        // innocent side cannot match one of them again.
+        const cancelled: Extract<EngineEvent, { type: "order_cancelled" }>[] = [];
+        for (const r of removed) {
+          for (const id of await livePasskeyOrders(tx, match.chain, r.wallet, r.publicKey)) {
+            cancelled.push(...this.engine.cancelUnsigned(id, "passkey_removed"));
+          }
+        }
+        await persistEvents(tx, this.engine, cancelled);
         const result = this.engine.reverse(match, failed.fault, this.deps.clock());
         await persistReversal(tx, this.engine, this.catalog, failed, result);
+        // An order of this match that the reversal left stale (it was filled): cancelled too.
+        const after = removed.flatMap((r) =>
+          [match.buyOrderId, match.sellOrderId]
+            .filter((id) => this.engine.getOrder(id)?.wallet === r.wallet)
+            .flatMap((id) => this.engine.cancelUnsigned(id, "passkey_removed")),
+        );
+        await persistEvents(tx, this.engine, after);
         this.deps.log?.("match_failed", {
           matchId: match.id,
           fault: failed.fault,
           reversals: result.reversals.map((r) => ({ orderId: r.orderId, kind: r.kind, quantity: r.quantity.toString() })),
           rematched: result.matches.map((m) => m.id),
+          ...(removed.length > 0 && { passkeyRemovedCancelled: [...cancelled, ...after].map((e) => e.orderId) }),
         });
         return {
           status: 200,
           body: {
             reversals: result.reversals.map((r) => ({ ...r, quantity: r.quantity.toString() })),
             matches: result.matches.map(matchJson),
+            ...(removed.length > 0 && { cancelled: [...cancelled, ...after].map((e) => e.orderId) }),
           },
         };
       });

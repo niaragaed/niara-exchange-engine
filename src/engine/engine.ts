@@ -66,7 +66,7 @@ export type CancelRejectReason = "unknown_order" | "not_owner" | "not_live";
 
 export type OrderStatus = "open" | "partially_filled" | "filled" | "cancelled" | "expired" | "stale";
 
-export type CancelReason = "by_wallet" | "self_trade_prevention" | "below_min_notional" | "ioc_unfilled";
+export type CancelReason = "by_wallet" | "self_trade_prevention" | "below_min_notional" | "ioc_unfilled" | "passkey_removed";
 
 export interface OrderView extends OrderInput {
   /** Arrival position in the engine, from 1: the time in price-time priority. */
@@ -512,6 +512,19 @@ export class MatchingEngine {
       order: view(o),
       events: [{ type: "order_cancelled", orderId, reason: "by_wallet", remaining: remainingOf(o) }],
     };
+  }
+
+  /**
+   * Cancels a live or stale order without a signature of its wallet, because the passkey
+   * that signed it is no longer one of the wallet's devices (decision W6,
+   * `passkey_removed`). The check itself happens outside the engine. Anything else: no-op.
+   */
+  cancelUnsigned(orderId: string, reason: "passkey_removed"): Extract<EngineEvent, { type: "order_cancelled" }>[] {
+    const o = this.orders.get(orderId);
+    if (!o || (o.status !== "open" && o.status !== "partially_filled" && o.status !== "stale")) return [];
+    this.removeFromBook(o);
+    o.status = "cancelled";
+    return [{ type: "order_cancelled", orderId, reason, remaining: remainingOf(o) }];
   }
 
   /**

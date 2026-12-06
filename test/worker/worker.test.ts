@@ -5,8 +5,9 @@ import { SolanaSettlementAdapter } from "../../src/adapters/solana-adapter.ts";
 import { asServiceRole, insertMatch, insertOrder, insertWebAuthnAssertion, loadOrder } from "../../src/db/repository.ts";
 import { toBase64url } from "../../src/intents/webauthn.ts";
 import { niaraAllowanceReader } from "../../src/solana/allowance.ts";
+import { niaraWalletDirectory } from "../../src/solana/niara-wallet.ts";
 import { testPasskey, type TestPasskey } from "../intents/passkey.ts";
-import { setAllowance } from "../solana/niara-wallet-data.ts";
+import { setAllowance, setWallet, testWallet } from "../solana/niara-wallet-data.ts";
 import { loadSettlement } from "../../src/db/settlements.ts";
 import type { Match } from "../../src/engine/types.ts";
 import type { CoverageChecker } from "../../src/solana/coverage.ts";
@@ -35,8 +36,9 @@ const now = () => Math.floor(Date.now() / 1000);
 
 /**
  * A filled buy and sell order and their match, stored as the order service would.
- * `passkeys`: those sides are passkey-signed orders (a TEST passkey's assertion, stored
- * as the service stores it; the worker does not verify it again).
+ * `passkeys`: those sides are passkey-signed orders of the Niara (test) wallet of that
+ * passkey, which holds it on the mocked chain (a TEST passkey's assertion, stored as the
+ * service stores it; the worker does not verify it again).
  */
 async function seedMatch(over: { expiresIn?: number; passkeys?: { buyer?: TestPasskey; seller?: TestPasskey } } = {}): Promise<Match> {
   const expiresAt = now() + (over.expiresIn ?? 3600);
@@ -63,9 +65,17 @@ async function seedMatch(over: { expiresIn?: number; passkeys?: { buyer?: TestPa
   };
   const s = signed(over.passkeys?.seller);
   const b = signed(over.passkeys?.buyer);
-  const sell = { ...base, ...s.order, id: randomUUID(), seq: ++seq, side: "sell" as const, wallet: w.seller.publicKey.toBase58(), nonce: seq.toString(16).padStart(32, "0") };
-  const buy = { ...base, ...b.order, id: randomUUID(), seq: ++seq, side: "buy" as const, wallet: w.buyer.publicKey.toBase58(), nonce: seq.toString(16).padStart(32, "0") };
-  const match = w.match({ id: randomUUID(), sequence: seq, buyOrderId: buy.id, sellOrderId: sell.id, makerOrderId: sell.id, expiresAt });
+  const walletOf = (key: TestPasskey | undefined, fallback: string) => {
+    if (!key) return fallback;
+    const nw = testWallet(key.publicKey);
+    setWallet(w.rpc, nw, [key.publicKey]);
+    return nw.address.toBase58();
+  };
+  const seller = walletOf(over.passkeys?.seller, w.seller.publicKey.toBase58());
+  const buyer = walletOf(over.passkeys?.buyer, w.buyer.publicKey.toBase58());
+  const sell = { ...base, ...s.order, id: randomUUID(), seq: ++seq, side: "sell" as const, wallet: seller, nonce: seq.toString(16).padStart(32, "0") };
+  const buy = { ...base, ...b.order, id: randomUUID(), seq: ++seq, side: "buy" as const, wallet: buyer, nonce: seq.toString(16).padStart(32, "0") };
+  const match = w.match({ id: randomUUID(), sequence: seq, buyOrderId: buy.id, sellOrderId: sell.id, makerOrderId: sell.id, expiresAt, seller, buyer });
   await asServiceRole(t.db, async (tx) => {
     await insertOrder(tx, sell);
     await insertOrder(tx, buy);
@@ -134,6 +144,7 @@ function worker(adapter: SettlementAdapter, over: Partial<WorkerOptions> = {}): 
   return new SettlementWorker({
     db: t.db,
     adapters: { "solana-devnet": adapter },
+    niaraWallets: niaraWalletDirectory(w.rpc, { ttlMs: 0, nowMs: Date.now }),
     failMatch: async (f) => {
       failures.push({ matchId: f.match.id, fault: f.fault, reason: f.reason });
       return { status: 200 };
@@ -581,10 +592,14 @@ describe("a match that fails after both orders were filled (real OrderService)",
 
 describe("passkey-signed orders: trading allowance re-checked before settlement (W5, W7)", () => {
   const allowances = () => niaraAllowanceReader(w.rpc, { exchangeProgramId: PROGRAM_ID });
-  /** The seller's allowance on the asset (the match pulls 10). */
+  let sellerKey: TestPasskey;
+  beforeEach(() => {
+    sellerKey = testPasskey();
+  });
+  /** The passkey seller's allowance on the asset (the match pulls 10). */
   const allowSeller = (over: { delegated?: bigint; expiresAt?: number; record?: boolean } = {}) =>
     setAllowance(w.rpc, {
-      wallet: w.seller.publicKey,
+      wallet: testWallet(sellerKey.publicKey).address,
       mint: w.asset,
       delegate: w.vault,
       balance: 900n,
@@ -595,7 +610,7 @@ describe("passkey-signed orders: trading allowance re-checked before settlement 
 
   it("settles when the passkey side's allowance is valid past the deadline margin and covers its leg", async () => {
     allowSeller();
-    await seedMatch({ passkeys: { seller: testPasskey() } });
+    await seedMatch({ passkeys: { seller: sellerKey } });
     const adapter = fakeAdapter();
     expect(await worker(adapter, { niaraAllowances: allowances() }).runOnce()).toBe("settled");
     expect(failures).toEqual([]);
@@ -606,7 +621,7 @@ describe("passkey-signed orders: trading allowance re-checked before settlement 
     ["expires before the transaction can land (deadline margin 90 s)", () => now() + 60, /allowance_expires_first/],
   ])("fails the match, passkey side at fault, when its allowance %s", async (_why, expiresAt, reason) => {
     allowSeller({ expiresAt: expiresAt() });
-    const m = await seedMatch({ passkeys: { seller: testPasskey() } });
+    const m = await seedMatch({ passkeys: { seller: sellerKey } });
     const adapter = fakeAdapter();
     expect(await worker(adapter, { niaraAllowances: allowances() }).runOnce()).toBe("failed");
     expect(adapter.settleCalls).toEqual([]);
@@ -618,29 +633,107 @@ describe("passkey-signed orders: trading allowance re-checked before settlement 
     ["the delegation record is gone", { record: false }, /no trading allowance/],
   ])("fails it when %s", async (_why, over, reason) => {
     allowSeller(over);
-    const m = await seedMatch({ passkeys: { seller: testPasskey() } });
+    const m = await seedMatch({ passkeys: { seller: sellerKey } });
     expect(await worker(fakeAdapter(), { niaraAllowances: allowances() }).runOnce()).toBe("failed");
     expect(failures).toEqual([{ matchId: m.id, fault: "seller", reason: expect.stringMatching(reason) }]);
   });
 
   it("checks only passkey-signed sides: an ed25519 buyer without a delegation record still settles", async () => {
     allowSeller();
-    await seedMatch({ passkeys: { seller: testPasskey() } }); // the buyer is an ed25519 order
+    await seedMatch({ passkeys: { seller: sellerKey } }); // the buyer is an ed25519 order
     expect(await worker(fakeAdapter(), { niaraAllowances: allowances() }).runOnce()).toBe("settled");
   });
 
   it("a passkey-signed buyer without a delegation record is at fault", async () => {
     allowSeller();
-    const m = await seedMatch({ passkeys: { buyer: testPasskey(), seller: testPasskey() } });
+    const buyerKey = testPasskey();
+    // Its USDT account delegates enough to the vault, but no delegation record backs it.
+    setAllowance(w.rpc, {
+      wallet: testWallet(buyerKey.publicKey).address,
+      mint: w.usdt,
+      delegate: w.vault,
+      balance: 10n ** 12n,
+      delegated: 10n ** 12n,
+      expiresAt: now() + 3600,
+      record: false,
+    });
+    const m = await seedMatch({ passkeys: { buyer: buyerKey, seller: sellerKey } });
     expect(await worker(fakeAdapter(), { niaraAllowances: allowances() }).runOnce()).toBe("failed");
     expect(failures).toEqual([{ matchId: m.id, fault: "buyer", reason: expect.stringMatching(/buyer: no trading allowance/) }]);
   });
 
   it("retries, without failing the match, while the allowance cannot be read", async () => {
     allowSeller();
+    await seedMatch({ passkeys: { seller: sellerKey } });
+    const reader = allowances();
+    let failOnce = true;
+    const flaky = {
+      read: (wallet: string, mint: string) => {
+        if (failOnce) {
+          failOnce = false;
+          return Promise.reject(new Error("RPC: 503 Service Unavailable"));
+        }
+        return reader.read(wallet, mint);
+      },
+    };
+    expect(await worker(fakeAdapter(), { niaraAllowances: flaky }).runOnce()).toBe("settled");
+    expect(sleeps).toHaveLength(1);
+    expect(failures).toEqual([]);
+  });
+});
+
+describe("passkey-signed orders: the signing passkey re-checked before settlement (W6)", () => {
+  /** What failMatch was asked to cancel, by side wallet. */
+  let asked: { wallet: string; publicKey: Uint8Array }[][];
+  const workerW6 = (adapter: SettlementAdapter) =>
+    worker(adapter, {
+      failMatch: async (f) => {
+        failures.push({ matchId: f.match.id, fault: f.fault, reason: f.reason });
+        asked.push([...(f.passkeysRemoved ?? [])]);
+        return { status: 200 };
+      },
+    });
+  beforeEach(() => {
+    asked = [];
+  });
+
+  it("settles while the signing passkey is still a device of the wallet, read on-chain every time", async () => {
+    const key = testPasskey();
+    await seedMatch({ passkeys: { seller: key } });
+    const before = w.rpc.calls.filter((c) => c === "getAccounts").length;
+    expect(await workerW6(fakeAdapter()).runOnce()).toBe("settled");
+    expect(w.rpc.calls.filter((c) => c === "getAccounts").length).toBeGreaterThan(before);
+    expect(failures).toEqual([]);
+  });
+
+  it("a removed passkey fails the match with its side at fault, asks to cancel its orders, and sends nothing", async () => {
+    const key = testPasskey();
+    const other = testPasskey();
+    const m = await seedMatch({ passkeys: { seller: key } });
+    // The wallet replaced the device: the signer is gone, another passkey remains.
+    setWallet(w.rpc, testWallet(key.publicKey), [other.publicKey]);
+    const adapter = fakeAdapter();
+    expect(await workerW6(adapter).runOnce()).toBe("failed");
+    expect(adapter.settleCalls).toEqual([]);
+    expect(failures).toEqual([{ matchId: m.id, fault: "seller", reason: expect.stringMatching(/seller order is no longer a device.*passkey_removed/) }]);
+    expect(asked).toEqual([[{ wallet: m.seller, publicKey: key.publicKey }]]);
+  });
+
+  it("both sides' passkeys removed: both at fault; a wallet that is no longer a Niara wallet counts as removed", async () => {
+    const buyerKey = testPasskey();
+    const sellerKey = testPasskey();
+    const m = await seedMatch({ passkeys: { buyer: buyerKey, seller: sellerKey } });
+    setWallet(w.rpc, testWallet(sellerKey.publicKey), [testPasskey().publicKey]);
+    w.rpc.accounts.delete(testWallet(buyerKey.publicKey).address.toBase58());
+    expect(await workerW6(fakeAdapter()).runOnce()).toBe("failed");
+    expect(failures).toEqual([{ matchId: m.id, fault: "both", reason: expect.stringMatching(/seller and the buyer order/) }]);
+    expect(asked[0]!.map((r) => r.wallet).sort()).toEqual([m.buyer, m.seller].sort());
+  });
+
+  it("an RPC error while reading the wallet is retried, never taken as a removal", async () => {
     await seedMatch({ passkeys: { seller: testPasskey() } });
     w.rpc.failNextRead = new Error("RPC: 503 Service Unavailable");
-    expect(await worker(fakeAdapter(), { niaraAllowances: allowances() }).runOnce()).toBe("settled");
+    expect(await workerW6(fakeAdapter()).runOnce()).toBe("settled");
     expect(sleeps).toHaveLength(1);
     expect(failures).toEqual([]);
   });
