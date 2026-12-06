@@ -4,7 +4,7 @@ import type { Database } from "../../src/db/database.ts";
 import { loadMatches, loadOrder } from "../../src/db/repository.ts";
 import { randomMatchId } from "../../src/engine/random-id.ts";
 import type { OrderIntent } from "../../src/intents/types.ts";
-import type { CoverageChecker } from "../../src/solana/coverage.ts";
+import type { CoverageChecker, DelegationReader } from "../../src/solana/coverage.ts";
 import { createApp } from "../../src/service/http.ts";
 import {
   NotSingleInstanceError,
@@ -463,11 +463,19 @@ describe("on-chain delegate check (spec §3.5), with a fake checker", () => {
         return fake.check(needs);
       },
     };
-    service = await OrderService.start({ ...deps(), coverage: { "solana-devnet": recording } });
+    // TEST reader: every wallet has approved exactly `approved` on every mint.
+    let approved = 5n * 25_250_000n - 1n;
+    const reader: DelegationReader = {
+      rpcCallsPerRead: 0,
+      read: async () => ({ ok: true, delegatedAmount: approved, balance: 10n ** 15n, expiresAt: null }),
+    };
+    service = await OrderService.start({ ...deps(), coverage: { "solana-devnet": recording }, delegations: { "solana-devnet": reader } });
     app = createApp(service, { maxBodyBytes: MAX_BODY });
-    const r = await submit(bob, sol(bob, { version: 2, timeInForce: "IOC", side: "buy", quantity: 5n * SOL_LOT, limitPrice: 25_250_000n }));
+    const ioc = () => sol(bob, { version: 2, timeInForce: "IOC", side: "buy", quantity: 5n * SOL_LOT, limitPrice: 25_250_000n });
+    expect(await submit(bob, ioc())).toMatchObject({ status: 422, body: { error: "allowance_exceeded" } });
+    approved += 1n;
+    const r = await submit(bob, ioc());
     expect(r.status).toBe(201);
-    expect(seen.find((n) => n.wallet === bob.wallet)?.amount).toBe(5n * 25_250_000n);
     // It paid 2 lots at 24 and its remainder was cancelled: it never rests, so it is never
     // checked again as a maker, and nothing counts its unused allowance for it.
     expect(r.body.order).toMatchObject({ status: "cancelled", cancelReason: "ioc_unfilled" });
@@ -478,11 +486,22 @@ describe("on-chain delegate check (spec §3.5), with a fake checker", () => {
     expect(seen.some((n) => n.wallet === bob.wallet)).toBe(false);
   });
 
-  it("refuses a new order its wallet has not delegated, and stores nothing", async () => {
-    uncovered.set(alice.wallet, "the token account does not delegate to the vault");
+  it("refuses a new order its wallet has not delegated, and stores nothing (the aggregate reader decides at admission)", async () => {
+    const reader: DelegationReader = {
+      rpcCallsPerRead: 0,
+      read: async (wallet) =>
+        wallet === alice.wallet
+          ? { ok: false, reason: "the token account does not delegate to the vault" }
+          : { ok: true, delegatedAmount: 10n ** 15n, balance: 10n ** 15n, expiresAt: null },
+    };
+    service = await OrderService.start({ ...deps(), coverage: { "solana-devnet": fake }, delegations: { "solana-devnet": reader } });
+    app = createApp(service, { maxBodyBytes: MAX_BODY });
     const r = await submit(alice, sol(alice, { side: "sell" }));
-    expect([r.status, r.body.error, r.body.detail]).toEqual([422, "delegate_not_covered", "the token account does not delegate to the vault"]);
+    expect([r.status, r.body.error, r.body.detail]).toEqual([422, "allowance_not_covered", "the token account does not delegate to the vault"]);
     expect((await t.pglite.query("select 1 from public.orders")).rows).toEqual([]);
+    // The per-order checker no longer runs at admission: it guards makers before matching.
+    uncovered.set(bob.wallet, "TEST: not consulted for the new order");
+    expect((await submit(bob, sol(bob, { side: "sell" }))).status).toBe(201);
   });
 
   it("marks a resting order stale when its delegation was revoked before matching, and does not match it", async () => {

@@ -120,17 +120,20 @@ export async function nextMatchToSettle(tx: Queryable, chains: readonly ChainId[
 /**
  * What `wallet`'s unsettled matches (`pending` or `settling`) on `chain` will still pull
  * from `mint`: its sell legs of that asset (quantity) and its buy legs paid in it
- * (payment amount, fee included). Part of the W7 aggregate (src/solana/allowance.ts).
+ * (payment amount, fee included). Part of the aggregate checked at admission
+ * (`aggregateShortfall`, src/solana/coverage.ts). `storedAsset`: the listing's stored
+ * spelling of `mint` (`matches.asset` keeps it; EVM addresses may differ in case from the
+ * engine's checksummed spelling); payment assets are stored in the engine's spelling.
  */
-export async function unsettledPulls(tx: Queryable, chain: ChainId, wallet: string, mint: string): Promise<bigint> {
+export async function unsettledPulls(tx: Queryable, chain: ChainId, wallet: string, mint: string, storedAsset: string = mint): Promise<bigint> {
   const r = await tx.query<{ total: string }>(
     `select (coalesce(sum(m.payment_amount) filter (where b.wallet = $2 and b.payment_asset = $3), 0)
-           + coalesce(sum(m.quantity) filter (where s.wallet = $2 and m.asset = $3), 0))::text as total
+           + coalesce(sum(m.quantity) filter (where s.wallet = $2 and m.asset = $4), 0))::text as total
        from public.matches m
        join public.orders b on b.id = m.buy_order
        join public.orders s on s.id = m.sell_order
       where m.chain_id = $1 and m.status in ('pending', 'settling') and (b.wallet = $2 or s.wallet = $2)`,
-    [chain, wallet, mint],
+    [chain, wallet, mint, storedAsset],
   );
   return BigInt(r.rows[0]!.total);
 }

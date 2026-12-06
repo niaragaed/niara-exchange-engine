@@ -263,6 +263,18 @@ describe("trading allowance (W5, W7): aggregate per (wallet, mint) at admission"
     expect((await place(phone, third)).status).toBe(201);
   });
 
+  it("an exact fit is admitted, and the balance must cover the open orders together too", async () => {
+    allow(asset, 10_000_000n, { balance: 10_000_000n });
+    expect((await place(phone, sell())).status).toBe(201);
+    expect((await place(laptop, sell())).status).toBe(201); // 10M of 10M
+    expect(await place(phone, sell({ quantity: SOL_LOT }))).toMatchObject({ status: 422, body: { error: "allowance_exceeded" } });
+    allow(asset, 100_000_000n, { balance: 10_000_000n });
+    expect(await place(phone, sell({ quantity: SOL_LOT }))).toMatchObject({
+      status: 422,
+      body: { error: "balance_too_low", detail: "open orders and unsettled matches need 11000000 base units of this mint in all; the balance is 10000000" },
+    });
+  });
+
   it("each mint has its own allowance: buys draw on the USDT one, not the asset's", async () => {
     allow(asset, 5_000_000n);
     allow(usdt, 150_000_000n);

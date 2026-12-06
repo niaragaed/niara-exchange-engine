@@ -5,7 +5,7 @@ import { EvmSettlementAdapter, decodeSettled, matchIdBytes16 } from "../../src/a
 import { SettlementFailure } from "../../src/adapters/failure.ts";
 import type { Match } from "../../src/engine/types.ts";
 import { WrongChainError, connectEvm, type EvmClient } from "../../src/evm/client.ts";
-import { evmCoverageChecker } from "../../src/evm/coverage.ts";
+import { evmCoverageChecker, evmDelegationReader } from "../../src/evm/coverage.ts";
 import type { DeployedEvmChain, EvmChainId, GasRules } from "../../src/evm/settings.ts";
 import { MockEvmChain, T } from "./mock-chain.ts";
 
@@ -292,6 +292,23 @@ describe("per-chain gas rules", () => {
 });
 
 describe("allowance check (spec §3.5 on EVM)", () => {
+  it("reads the allowance to NiaraSettlement and the balance for the aggregate check (no expiry)", async () => {
+    const reader = evmDelegationReader(client, getAddress(T.settlement));
+    expect(reader.rpcCallsPerRead).toBe(3);
+    expect(await reader.read(T.seller, T.equity)).toEqual({
+      ok: true,
+      delegatedAmount: 50n * SHARE,
+      balance: 100n * SHARE,
+      expiresAt: null,
+      label: "allowance to the settlement contract",
+    });
+    expect(await reader.read(T.issuer, T.equity)).toMatchObject({ ok: true, delegatedAmount: 0n, balance: 0n });
+    expect(await reader.read(T.seller, "0x0000000000000000000000000000000000000bad")).toEqual({
+      ok: false,
+      reason: expect.stringMatching(/^token 0x0+bad not found$/i),
+    });
+  });
+
   it("names what does not cover a need: allowance, balance, or an unknown token", async () => {
     const check = evmCoverageChecker(client, getAddress(T.settlement));
     const need = (mint: Address, wallet: Address, amount: bigint) => ({ mint, wallet, amount });

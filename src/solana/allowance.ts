@@ -34,6 +34,8 @@ export type AllowanceRead =
 export interface AllowanceReader {
   /** Reads the chain on every call (never cached). Throws on RPC trouble. */
   read(wallet: string, mint: string): Promise<AllowanceRead>;
+  /** RPC requests one `read` costs (the mint; then the token account and the record). */
+  readonly rpcCallsPerRead: number;
 }
 
 export function niaraAllowanceReader(
@@ -43,6 +45,7 @@ export function niaraAllowanceReader(
   const walletProgram = options.walletProgramId ?? NIARA_WALLET_PROGRAM_ID;
   const vault = pdas(options.exchangeProgramId).vaultAuthority();
   return {
+    rpcCallsPerRead: 2,
     async read(walletText, mintText) {
       const wallet = new PublicKey(walletText);
       const mint = new PublicKey(mintText);

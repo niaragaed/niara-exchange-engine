@@ -22,7 +22,7 @@ import { admitOrderIntent } from "../intents/verify.ts";
 import { PRODUCTION_WEBAUTHN_ORIGINS, parseWebAuthnSignature, type WebAuthnAssertion, type WebAuthnOrigin } from "../intents/webauthn.ts";
 import { hasPasskey, type NiaraWalletDirectory } from "../solana/niara-wallet.ts";
 import { loadSettlement, unsettledPulls } from "../db/settlements.ts";
-import { allowanceShortfall, type AllowanceReader } from "../solana/allowance.ts";
+import type { AllowanceReader } from "../solana/allowance.ts";
 import {
   listOrderMatches,
   listWalletMatches,
@@ -34,7 +34,7 @@ import {
   type StoredOrder,
 } from "../db/history.ts";
 import { isUuidV4 } from "../engine/ids.ts";
-import { orderNeed, type CoverageChecker } from "../solana/coverage.ts";
+import { aggregateShortfall, orderNeed, type CoverageChecker, type DelegationReader } from "../solana/coverage.ts";
 import { buildCatalog, canonicalAddress, type Catalog } from "./catalog.ts";
 import { persistEvents, persistPlacement, persistReversal } from "./persist.ts";
 import { rebuildEngine } from "./rebuild.ts";
@@ -70,8 +70,20 @@ export interface OrderServiceDeps {
   newMatchId: () => string;
   settlementMarginSecs: number;
   maxOpenOrdersPerWallet: number;
-  /** On-chain delegate checks per chain (spec §3.5); a chain without one is not checked. */
+  /**
+   * Per-order on-chain delegate checks per chain (spec §3.5), of the resting orders an
+   * incoming order would trade with, before matching. A chain without one is not checked.
+   */
   coverage?: Partial<Record<ChainId, CoverageChecker>>;
+  /**
+   * Aggregate coverage at admission (spec §3.5, E4a2) for orders not signed by a passkey:
+   * per chain, the reader of a wallet's approval on a mint (Solana: SPL delegation to the
+   * vault authority; EVM: ERC-20 allowance to NiaraSettlement). Present for the order's
+   * chain: the needs of the wallet's live orders on the order's mint, its unsettled match
+   * legs on it, and this order's need must fit min(delegated amount, balance) together.
+   * Absent: no admission check for that chain.
+   */
+  delegations?: Partial<Record<ChainId, DelegationReader>>;
   /**
    * Niara Wallet devices, read on-chain (Solana): a passkey-signed order or cancellation
    * is admitted only if its key is one of the wallet's current passkeys. Absent: passkey
@@ -79,12 +91,9 @@ export interface OrderServiceDeps {
    */
   niaraWallets?: NiaraWalletDirectory;
   /**
-   * Trading allowances of Niara wallets (decisions W5, W7), read on-chain. Present: a
-   * passkey-signed order is admitted only if the wallet's delegation record for the
-   * order's mint is not expired before the order, and the delegated amount covers all its
-   * open orders and unsettled matches on that mint together, this order included (this
-   * replaces the per-order delegate check for those orders). Absent: no allowance check
-   * (only the per-order `coverage` check, if any).
+   * Trading allowances of Niara wallets (decisions W5, W7), read on-chain: the aggregate
+   * reader for passkey-signed orders (as `delegations`, and the wallet's delegation record
+   * must not expire before the order). Absent: no admission check for those orders.
    */
   niaraAllowances?: AllowanceReader;
   /** Accepted WebAuthn origins (docs/webauthn-intent-spec.md §4); production ones by default. */
@@ -462,34 +471,41 @@ export class OrderService {
   }
 
   /**
-   * Decisions W7 and W5 for a passkey-signed order (docs/webauthn-intent-spec.md §7): its
-   * wallet's allowance on the order's mint must outlast the order and cover, together,
-   * the open orders (engine), the unsettled matches (database) and this order. The
-   * book and the database are read before the chain: a settlement landing in between
-   * is then counted twice (refused), never missed. Caller holds the mutex.
+   * What a wallet's live orders (engine: open and partially filled, still matchable at
+   * `now`) and unsettled match legs (database: `pending`, `settling`) on (chain, mint) may
+   * still pull, together. Caller holds the mutex.
    */
-  private async checkAllowance(order: OrderInput, now: number, reader: AllowanceReader): Promise<Reply | null> {
-    const own = orderNeed({ ...order, remaining: order.quantity });
+  private async committed(tx: Queryable, chain: ChainId, wallet: string, mint: string, now: number): Promise<bigint> {
     const resting = this.engine
-      .restingOrdersOf(order.chain, order.wallet, now)
+      .restingOrdersOf(chain, wallet, now)
       .map(orderNeed)
-      .filter((n) => n.mint === own.mint)
+      .filter((n) => n.mint === mint)
       .reduce((sum, n) => sum + n.amount, 0n);
+    return resting + (await unsettledPulls(tx, chain, wallet, mint, this.catalog.dbAsset(chain, mint) ?? mint));
+  }
+
+  /**
+   * Aggregate coverage at admission (spec §3.5; W5, W7 for Niara wallets; E4a2 for every
+   * scheme): the wallet's approval on the mint the order spends (a sell: the asset; a buy:
+   * the payment asset) must cover, together, its live orders (engine), its unsettled
+   * matches (database) and this order: `total <= min(delegated, balance)`; an expiring
+   * approval (Niara wallets) must also outlast the order. The book and the database are
+   * read before the chain: a settlement landing in between is then counted twice
+   * (refused), never missed. Caller holds the mutex.
+   */
+  private async checkAggregate(order: OrderInput, now: number, reader: DelegationReader): Promise<Reply | null> {
+    const own = orderNeed({ ...order, remaining: order.quantity });
+    let committed: bigint;
     let read;
     try {
-      const unsettled = await asServiceRole(this.deps.db, (tx) => unsettledPulls(tx, order.chain, order.wallet, own.mint));
-      read = { unsettled, allowance: await reader.read(order.wallet, own.mint) };
+      committed = await asServiceRole(this.deps.db, (tx) => this.committed(tx, order.chain, order.wallet, own.mint, now));
+      read = await reader.read(order.wallet, own.mint);
     } catch (e) {
-      this.deps.log?.("allowance_check_failed", { error: e instanceof Error ? e.message : String(e) });
-      return error(503, "chain_unavailable", "could not read the trading allowance on-chain; try again");
+      this.deps.log?.("aggregate_check_failed", { chain: order.chain, error: e instanceof Error ? e.message : String(e) });
+      return error(503, "chain_unavailable", "could not read the wallet's on-chain approval; try again");
     }
-    if (!read.allowance.ok) return error(422, "allowance_not_covered", read.allowance.reason);
-    const short = allowanceShortfall(read.allowance, {
-      now,
-      validUntil: order.expiresAt,
-      total: resting + read.unsettled + own.amount,
-      own: own.amount,
-    });
+    if (!read.ok) return error(422, "allowance_not_covered", read.reason);
+    const short = aggregateShortfall(read, { now, validUntil: order.expiresAt, total: committed + own.amount });
     return short ? error(422, short.code, short.detail) : null;
   }
 
@@ -564,20 +580,12 @@ export class OrderService {
       devices = checked.passkeys;
     }
 
-    // Spec §3.5: the new order must be covered on-chain before it can enter the book. A
-    // passkey-signed order is checked with its wallet's other orders instead (W7, below).
+    // Spec §3.5: the new order must be covered on-chain, together with its wallet's other
+    // orders and unsettled matches on the same mint, before it can enter the book (below,
+    // under the mutex). A passkey-signed order is read through its Niara wallet's
+    // allowance (W5, W7), any other through the chain's delegation reader.
     const checker = this.deps.coverage?.[order.chain];
-    const allowances = admitted.webauthn ? this.deps.niaraAllowances : undefined;
-    if (checker && !allowances) {
-      let reason: string | null | undefined;
-      try {
-        [reason] = await checker.check([orderNeed({ ...order, remaining: order.quantity })]);
-      } catch (e) {
-        this.deps.log?.("coverage_check_failed", { error: e instanceof Error ? e.message : String(e) });
-        return error(503, "chain_unavailable", "could not check the on-chain delegation; try again");
-      }
-      if (reason) return error(422, "delegate_not_covered", reason);
-    }
+    const aggregate = admitted.webauthn ? this.deps.niaraAllowances : this.deps.delegations?.[order.chain];
 
     return this.mutex.run(async () => {
       const now = this.deps.clock();
@@ -590,8 +598,8 @@ export class OrderService {
         });
         if (swept.status !== 200) return swept;
       }
-      if (allowances) {
-        const refused = await this.checkAllowance(order, now, allowances);
+      if (aggregate) {
+        const refused = await this.checkAggregate(order, now, aggregate);
         if (refused) return refused;
       }
       let stale: string[] = [];

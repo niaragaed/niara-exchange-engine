@@ -668,6 +668,7 @@ describe("passkey-signed orders: trading allowance re-checked before settlement 
     const reader = allowances();
     let failOnce = true;
     const flaky = {
+      rpcCallsPerRead: reader.rpcCallsPerRead,
       read: (wallet: string, mint: string) => {
         if (failOnce) {
           failOnce = false;

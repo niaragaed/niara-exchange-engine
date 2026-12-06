@@ -5,7 +5,7 @@ import { ConfigError, describeConfig, loadConfig, redactSecrets } from "../confi
 import { connectPg } from "../db/pg.ts";
 import { missingMigrations } from "../db/repository.ts";
 import { randomMatchId } from "../engine/random-id.ts";
-import { solanaCoverageChecker } from "../solana/coverage.ts";
+import { solanaCoverageChecker, splDelegationReader, type DelegationReader } from "../solana/coverage.ts";
 import { niaraAllowanceReader, type AllowanceReader } from "../solana/allowance.ts";
 import { niaraWalletDirectory } from "../solana/niara-wallet.ts";
 import { webauthnOrigins } from "../intents/webauthn.ts";
@@ -16,7 +16,7 @@ import { EvmSettlementAdapter } from "../adapters/evm-adapter.ts";
 import type { SettlementAdapter } from "../adapters/settlement-adapter.ts";
 import type { ChainId } from "../chains.ts";
 import { connectEvm, httpTransport, rpcUrlFor, type EvmClient } from "../evm/client.ts";
-import { evmCoverageChecker } from "../evm/coverage.ts";
+import { evmCoverageChecker, evmDelegationReader } from "../evm/coverage.ts";
 import { loadKeystoreSource } from "../evm/keystore.ts";
 import { deployedChain, loadEvmSettings, type DeployedEvmChain } from "../evm/settings.ts";
 import type { CoverageChecker } from "../solana/coverage.ts";
@@ -88,12 +88,19 @@ async function main(): Promise<void> {
   if (config.webauthnAllowLocalhost) log("webauthn_localhost_allowed", { notice: "passkey assertions from http://localhost:3000 are accepted (development only)" });
 
   const coverage: Partial<Record<ChainId, CoverageChecker>> = {};
-  // Niara wallets' trading allowances (W5, W7): checked with the delegate checks.
+  // Aggregate coverage at admission (spec §3.5): Niara wallets' trading allowances (W5,
+  // W7) for passkey orders, the SPL delegation to the vault (ed25519) or the ERC-20
+  // allowance to NiaraSettlement (EIP-712) for the others.
+  const delegations: Partial<Record<ChainId, DelegationReader>> = {};
   let niaraAllowances: AllowanceReader | undefined;
   if (config.delegateCheck) {
     coverage["solana-devnet"] = solanaCoverageChecker(solana, PROGRAM_ID);
+    delegations["solana-devnet"] = splDelegationReader(solana, PROGRAM_ID);
     niaraAllowances = niaraAllowanceReader(solana, { exchangeProgramId: PROGRAM_ID });
-    for (const e of evm) coverage[e.chain.chain] = evmCoverageChecker(e.client, e.chain.contracts.settlement);
+    for (const e of evm) {
+      coverage[e.chain.chain] = evmCoverageChecker(e.client, e.chain.contracts.settlement);
+      delegations[e.chain.chain] = evmDelegationReader(e.client, e.chain.contracts.settlement);
+    }
   } else {
     log("delegate_check_disabled", { notice: "orders are matched without on-chain delegate checks" });
   }
@@ -156,6 +163,7 @@ async function main(): Promise<void> {
           settlementMarginSecs: config.settlementMarginSecs,
           maxOpenOrdersPerWallet: config.maxOpenOrdersPerWallet,
           coverage,
+          delegations,
           ...(niaraAllowances && { niaraAllowances }),
           niaraWallets,
           webauthnOrigins: origins,

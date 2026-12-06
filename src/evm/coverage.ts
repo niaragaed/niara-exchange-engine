@@ -1,5 +1,5 @@
 import { getAddress, type Address } from "viem";
-import type { CoverageChecker } from "../solana/coverage.ts";
+import type { CoverageChecker, DelegationReader } from "../solana/coverage.ts";
 import { NATIVE_ASSET_TOKEN_ABI } from "./abi/NativeAssetToken.ts";
 import type { EvmClient } from "./client.ts";
 
@@ -11,9 +11,9 @@ import type { EvmClient } from "./client.ts";
  *   sell order  asset token  allowance(wallet, NiaraSettlement) >= remaining, balance >= remaining
  *   buy order   mock USDT    allowance(wallet, NiaraSettlement) >= payment,   balance >= payment
  *
- * `CoverageNeed.mint` is the token address here. As on Solana the check is per order: one
- * allowance per (wallet, token, spender), so several open orders of one wallet on one
- * token need an aggregate approval, which this does not sum. Read-only.
+ * `CoverageNeed.mint` is the token address here. As on Solana this checker is per order
+ * (makers before matching, legs before settlement); admission sums the wallet's orders
+ * on a token against its one allowance (`evmDelegationReader`). Read-only.
  */
 export function evmCoverageChecker(client: EvmClient, settlement: Address): CoverageChecker {
   return {
@@ -33,6 +33,28 @@ export function evmCoverageChecker(client: EvmClient, settlement: Address): Cove
           return null;
         }),
       );
+    },
+  };
+}
+
+/**
+ * The ERC-20 approval of `wallet` on `token` to NiaraSettlement, for the aggregate check at
+ * admission (spec §3.5): `allowance(wallet, settlement)` and `balanceOf(wallet)`; an
+ * ERC-20 allowance does not expire. Three requests (eth_getCode, two eth_call).
+ */
+export function evmDelegationReader(client: EvmClient, settlement: Address): DelegationReader {
+  return {
+    rpcCallsPerRead: 3,
+    async read(walletText, tokenText) {
+      const token = getAddress(tokenText);
+      const wallet = getAddress(walletText);
+      const code = await client.getCode({ address: token });
+      if (!code || code === "0x") return { ok: false, reason: `token ${token} not found` };
+      const [allowance, balance] = await Promise.all([
+        client.readContract({ address: token, abi: NATIVE_ASSET_TOKEN_ABI, functionName: "allowance", args: [wallet, settlement] }),
+        client.readContract({ address: token, abi: NATIVE_ASSET_TOKEN_ABI, functionName: "balanceOf", args: [wallet] }),
+      ]);
+      return { ok: true, delegatedAmount: allowance, balance, expiresAt: null, label: "allowance to the settlement contract" };
     },
   };
 }

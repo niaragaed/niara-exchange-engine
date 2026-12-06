@@ -1,6 +1,7 @@
 import { Keypair } from "@solana/web3.js";
 import { describe, expect, it } from "vitest";
-import { matchNeeds, orderNeed, solanaCoverageChecker } from "../../src/solana/coverage.ts";
+import { aggregateShortfall, matchNeeds, orderNeed, solanaCoverageChecker, splDelegationReader } from "../../src/solana/coverage.ts";
+import { pdas } from "../../src/solana/accounts.ts";
 import { PROGRAM_ID } from "../../src/solana/idl.ts";
 import { world } from "./world.ts";
 
@@ -67,5 +68,58 @@ describe("on-chain delegate check (spec §3.5)", () => {
     await expect(
       solanaCoverageChecker(w.rpc, PROGRAM_ID).check([{ wallet: w.seller.publicKey.toBase58(), mint: w.asset.toBase58(), amount: 1n }]),
     ).rejects.toThrow(/429/);
+  });
+});
+
+describe("aggregate coverage at admission (spec §3.5, E4a2)", () => {
+  it("the devnet program's vault authority is 84kn8YgJXxTVSRkBuNXLtxmeHDUiBMSSVzfgqzGmuu8U", () => {
+    expect(pdas(PROGRAM_ID).vaultAuthority().toBase58()).toBe("84kn8YgJXxTVSRkBuNXLtxmeHDUiBMSSVzfgqzGmuu8U");
+  });
+
+  it("reads an SPL delegation to the vault authority: delegated amount and balance, no expiry", async () => {
+    const w = world();
+    const reader = splDelegationReader(w.rpc, PROGRAM_ID);
+    expect(reader.rpcCallsPerRead).toBe(2);
+    w.setTokens(w.asset, w.seller.publicKey, 30n, 20n);
+    w.rpc.calls.length = 0;
+    expect(await reader.read(w.seller.publicKey.toBase58(), w.asset.toBase58())).toEqual({
+      ok: true,
+      delegatedAmount: 20n,
+      balance: 30n,
+      expiresAt: null,
+      label: "delegation to the vault",
+    });
+    expect(w.rpc.calls.filter((c) => c === "getAccounts")).toHaveLength(2);
+  });
+
+  it("refuses another delegate, a revoked one, a missing token account and an unknown mint", async () => {
+    const w = world();
+    const reader = splDelegationReader(w.rpc, PROGRAM_ID);
+    const seller = w.seller.publicKey.toBase58();
+    w.setTokens(w.asset, w.seller.publicKey, 30n, 20n, Keypair.generate().publicKey);
+    expect(await reader.read(seller, w.asset.toBase58())).toEqual({
+      ok: false,
+      reason: `the token account does not delegate to the vault authority ${w.vault.toBase58()}`,
+    });
+    w.setTokens(w.asset, w.seller.publicKey, 30n, 0n, null);
+    expect((await reader.read(seller, w.asset.toBase58())).ok).toBe(false);
+    expect(await reader.read(Keypair.generate().publicKey.toBase58(), w.asset.toBase58())).toEqual({
+      ok: false,
+      reason: "the wallet has no token account for this mint",
+    });
+    const unknown = Keypair.generate().publicKey.toBase58();
+    expect(await reader.read(seller, unknown)).toEqual({ ok: false, reason: `mint ${unknown} not found` });
+  });
+
+  it("total <= min(delegated, balance); expiry only for expiring approvals; the order of refusals", () => {
+    const a = { ok: true as const, delegatedAmount: 10n, balance: 8n, expiresAt: null };
+    const need = (total: bigint) => ({ now: 100, validUntil: 200, total });
+    expect(aggregateShortfall(a, need(8n))).toBeNull();
+    expect(aggregateShortfall(a, need(9n))?.code).toBe("balance_too_low");
+    expect(aggregateShortfall(a, need(11n))?.code).toBe("allowance_exceeded");
+    expect(aggregateShortfall({ ...a, balance: 10n }, need(10n))).toBeNull();
+    expect(aggregateShortfall({ ...a, expiresAt: 100 }, need(1n))?.code).toBe("allowance_expired");
+    expect(aggregateShortfall({ ...a, expiresAt: 199 }, need(1n))?.code).toBe("allowance_expires_first");
+    expect(aggregateShortfall({ ...a, expiresAt: 200 }, need(1n))).toBeNull();
   });
 });
