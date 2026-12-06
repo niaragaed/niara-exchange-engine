@@ -3,6 +3,7 @@ import { base58 } from "@scure/base";
 import { CHAINS } from "../chains.ts";
 import { ICEBERG_INTENT_VERSION, IntentError, type OrderIntent, type TimeInForce } from "./types.ts";
 import { validateIntent } from "./validate.ts";
+import { WEBAUTHN_INTENT_DOMAIN, webauthnChallenge } from "./webauthn.ts";
 
 /**
  * The exact text a Solana wallet signs with `signMessage`: UTF-8, lines joined by
@@ -73,4 +74,13 @@ export async function verifySolanaIntent(intent: OrderIntent, signature: string)
   } catch {
     return false;
   }
+}
+
+/**
+ * The 32 bytes a Niara Wallet passkey signs for `intent` (decision W8,
+ * docs/webauthn-intent-spec.md): SHA-256 of the intent domain, the text's length
+ * (u32 little-endian) and the same text `signMessage` signs.
+ */
+export function webauthnIntentChallenge(intent: OrderIntent): Uint8Array {
+  return webauthnChallenge(WEBAUTHN_INTENT_DOMAIN, solanaIntentMessage(intent));
 }

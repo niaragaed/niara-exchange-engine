@@ -7,6 +7,16 @@ import { decodeSolanaSignature } from "./solana.ts";
 import { IntentError, type IntentErrorCode } from "./types.ts";
 import { NONCE_PATTERN, checkAddress } from "./validate.ts";
 import type { ChainConfig } from "./verify.ts";
+import {
+  PRODUCTION_WEBAUTHN_ORIGINS,
+  WEBAUTHN_CANCEL_DOMAIN,
+  checkWebAuthnAssertion,
+  toBase64url,
+  webauthnChallenge,
+  type WebAuthnAssertion,
+  type WebAuthnOrigin,
+  type WebAuthnRule,
+} from "./webauthn.ts";
 
 /**
  * What a wallet signs to cancel one of its orders. It names the order by its chain and
@@ -96,6 +106,15 @@ export function solanaCancelMessage(cancel: CancelIntent): Uint8Array {
   return new TextEncoder().encode(lines.join("\n"));
 }
 
+/**
+ * The 32 bytes a Niara Wallet passkey signs to cancel (decision W8,
+ * docs/webauthn-intent-spec.md): SHA-256 of the cancel domain, the text's length (u32
+ * little-endian) and the same text `signMessage` signs.
+ */
+export function webauthnCancelChallenge(cancel: CancelIntent): Uint8Array {
+  return webauthnChallenge(WEBAUTHN_CANCEL_DOMAIN, solanaCancelMessage(cancel));
+}
+
 export async function verifySolanaCancel(cancel: CancelIntent, signature: string): Promise<boolean> {
   const message = solanaCancelMessage(cancel);
   const sig = decodeSolanaSignature(signature);
@@ -176,11 +195,20 @@ export type CancelAdmissionRejectReason =
   | "wrong_chain"
   | "chain_not_ready"
   | "wrong_settlement"
-  | "bad_signature";
+  | "bad_signature"
+  | "webauthn_not_supported"
+  | "webauthn_rejected";
 
 export type CancelAdmissionResult =
-  | { ok: true; cancel: CancelIntent }
-  | { ok: false; reason: CancelAdmissionRejectReason; detail: string };
+  | {
+      ok: true;
+      cancel: CancelIntent;
+      /** The signature as stored (`orders.cancel_signature`): a WebAuthn one as base64url r || s. */
+      signature: string;
+      /** A passkey's assertion, whose key the caller must find among the wallet's devices. */
+      webauthn?: WebAuthnAssertion;
+    }
+  | { ok: false; reason: CancelAdmissionRejectReason; detail: string; rule?: WebAuthnRule };
 
 /**
  * The server-side gate for cancellations: the chain's configuration, then the wallet's
@@ -189,8 +217,11 @@ export type CancelAdmissionResult =
  */
 export async function admitCancelIntent(args: {
   cancel: CancelIntent;
-  signature: string;
+  /** A wallet signature (base58 ed25519, 0x EIP-712), or a Niara Wallet passkey's assertion. */
+  signature: string | WebAuthnAssertion;
   chain: ChainConfig;
+  /** Accepted WebAuthn origins (production ones by default). */
+  webauthnOrigins?: readonly WebAuthnOrigin[];
 }): Promise<CancelAdmissionResult> {
   const reject = (reason: CancelAdmissionRejectReason, detail: string): CancelAdmissionResult => ({
     ok: false,
@@ -209,6 +240,14 @@ export async function admitCancelIntent(args: {
   if (chain.settlementProgram === null) return reject("chain_not_ready", `${chain.chain} has no settlement program`);
   const same = CHAINS[chain.chain].kind === "evm" ? getAddress(cancel.settlement) === getAddress(chain.settlementProgram) : cancel.settlement === chain.settlementProgram;
   if (!same) return reject("wrong_settlement", "cancel is signed for another program or contract");
+  if (typeof args.signature !== "string") {
+    if (CHAINS[cancel.chain].kind !== "solana") {
+      return reject("webauthn_not_supported", "passkey (WebAuthn) signatures are accepted on Solana only");
+    }
+    const rule = checkWebAuthnAssertion(args.signature, webauthnCancelChallenge(cancel), args.webauthnOrigins ?? PRODUCTION_WEBAUTHN_ORIGINS);
+    if (rule !== null) return { ok: false, reason: "webauthn_rejected", detail: `passkey assertion refused: ${rule}`, rule };
+    return { ok: true, cancel, signature: toBase64url(args.signature.signature), webauthn: args.signature };
+  }
   let valid: boolean;
   try {
     valid = await verifyCancelSignature(cancel, args.signature);
@@ -217,5 +256,5 @@ export async function admitCancelIntent(args: {
     throw e;
   }
   if (!valid) return reject("bad_signature", "signature does not match the wallet and cancellation");
-  return { ok: true, cancel };
+  return { ok: true, cancel, signature: args.signature };
 }

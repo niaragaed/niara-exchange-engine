@@ -1,0 +1,788 @@
+{
+  "title": "Niara Exchange: passkey (WebAuthn) signed order intents and cancellations, test vectors",
+  "notice": "TESTNET ONLY: no real assets, no real money. Test data: the passkey is a software key generated for these vectors and discarded; the wallet is the address that key's first-passkey derivation gives, not a deployed wallet; asset and paymentAsset are patterned placeholders, not deployed mints. settlement is the devnet niara_exchange program id.",
+  "spec": "docs/webauthn-intent-spec.md",
+  "generator": "scripts/gen-webauthn-vectors.ts",
+  "domains": {
+    "intent": "niara-exchange:intent:v1",
+    "cancel": "niara-exchange:cancel:v1"
+  },
+  "origins": {
+    "production": [
+      {
+        "origin": "https://wallet.niaraglobal.com",
+        "rpIds": [
+          "niaraglobal.com",
+          "wallet.niaraglobal.com"
+        ]
+      }
+    ],
+    "development": [
+      {
+        "origin": "https://wallet.niaraglobal.com",
+        "rpIds": [
+          "niaraglobal.com",
+          "wallet.niaraglobal.com"
+        ]
+      },
+      {
+        "origin": "http://localhost:3000",
+        "rpIds": [
+          "localhost"
+        ]
+      }
+    ]
+  },
+  "passkey": {
+    "publicKeyHex": "0326a037a38bea796d04c0e0770ba0b1d01f84bb049317e21a65a9ca2a7b0761bb",
+    "walletProgram": "62hYjowYhyhzWNTxMeoNi4fzABn6LaS3qvGeCfitXYSA",
+    "wallet": "DN1Tye4XkDWqCzpyKHh2LgNj94j3J1zDvHaSU9J59Pvv"
+  },
+  "intent": {
+    "version": 2,
+    "chain": "solana-devnet",
+    "settlement": "B311xH3PcEx86gdRbuinrGrh1r9G2qzjDCji8uc6eD9v",
+    "wallet": "DN1Tye4XkDWqCzpyKHh2LgNj94j3J1zDvHaSU9J59Pvv",
+    "side": "buy",
+    "asset": "8qbHbw2BbbTHBW1sbeqakYXVKRQM8Ne7pLK7m6CVfeR",
+    "quantity": "10000000",
+    "lotSize": "1000000",
+    "limitPrice": "25000000",
+    "paymentAsset": "CktRuQ2mttgRGkXJtyksdKHjUdc2C4TgDzyB98oEzy8",
+    "nonce": "0123456789abcdef0123456789abcdef",
+    "expiresAt": 1800000000,
+    "timeInForce": "GTC"
+  },
+  "cancel": {
+    "version": 1,
+    "chain": "solana-devnet",
+    "settlement": "B311xH3PcEx86gdRbuinrGrh1r9G2qzjDCji8uc6eD9v",
+    "wallet": "DN1Tye4XkDWqCzpyKHh2LgNj94j3J1zDvHaSU9J59Pvv",
+    "nonce": "0123456789abcdef0123456789abcdef"
+  },
+  "challenges": [
+    {
+      "name": "intent",
+      "intent": {
+        "version": 2,
+        "chain": "solana-devnet",
+        "settlement": "B311xH3PcEx86gdRbuinrGrh1r9G2qzjDCji8uc6eD9v",
+        "wallet": "DN1Tye4XkDWqCzpyKHh2LgNj94j3J1zDvHaSU9J59Pvv",
+        "side": "buy",
+        "asset": "8qbHbw2BbbTHBW1sbeqakYXVKRQM8Ne7pLK7m6CVfeR",
+        "quantity": "10000000",
+        "lotSize": "1000000",
+        "limitPrice": "25000000",
+        "paymentAsset": "CktRuQ2mttgRGkXJtyksdKHjUdc2C4TgDzyB98oEzy8",
+        "nonce": "0123456789abcdef0123456789abcdef",
+        "expiresAt": 1800000000,
+        "timeInForce": "GTC"
+      },
+      "domain": "niara-exchange:intent:v1",
+      "textUtf8": "Niara Exchange order intent v2\nTESTNET ONLY: no real assets, no real money.\n\nChain: solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1\nProgram: B311xH3PcEx86gdRbuinrGrh1r9G2qzjDCji8uc6eD9v\nWallet: DN1Tye4XkDWqCzpyKHh2LgNj94j3J1zDvHaSU9J59Pvv\nSide: buy\nAsset: 8qbHbw2BbbTHBW1sbeqakYXVKRQM8Ne7pLK7m6CVfeR\nQuantity: 10000000 (asset base units)\nLot size: 1000000 (asset base units)\nLimit price: 25000000 (payment base units per lot)\nTime in force: GTC (rests in the book until filled, cancelled or expired)\nPayment asset: CktRuQ2mttgRGkXJtyksdKHjUdc2C4TgDzyB98oEzy8\nNonce: 0123456789abcdef0123456789abcdef\nExpires at: 1800000000 (unix seconds)",
+      "textLength": 628,
+      "preimageHex": "6e696172612d65786368616e67653a696e74656e743a7631740200004e696172612045786368616e6765206f7264657220696e74656e742076320a544553544e4554204f4e4c593a206e6f207265616c206173736574732c206e6f207265616c206d6f6e65792e0a0a436861696e3a20736f6c616e613a457457545241425a61597136694d6665594b6f755275313636565532787161310a50726f6772616d3a20423331317848335063457838366764526275696e724772683172394732717a6a44436a6938756336654439760a57616c6c65743a20444e3154796534586b445771437a70794b4868324c674e6a39346a334a317a447648615355394a35395076760a536964653a206275790a41737365743a2038716248627732426262544842573173626571616b5958564b52514d384e6537704c4b376d3643566665520a5175616e746974793a20313030303030303020286173736574206261736520756e697473290a4c6f742073697a653a203130303030303020286173736574206261736520756e697473290a4c696d69742070726963653a20323530303030303020287061796d656e74206261736520756e69747320706572206c6f74290a54696d6520696e20666f7263653a204754432028726573747320696e2074686520626f6f6b20756e74696c2066696c6c65642c2063616e63656c6c6564206f722065787069726564290a5061796d656e742061737365743a20436b74527551326d74746752476b584a74796b73644b486a5564633243345467447a794239386f457a79380a4e6f6e63653a2030313233343536373839616263646566303132333435363738396162636465660a457870697265732061743a20313830303030303030302028756e6978207365636f6e647329",
+      "challengeHex": "272f72facf54451f730d450de3352eb9553c84e6f78eb5edcf6938e3162a7492",
+      "challengeBase64url": "Jy9y-s9URR9zDUUN4zUuuVU8hOb3jrXtz2k44xYqdJI"
+    },
+    {
+      "name": "cancel",
+      "cancel": {
+        "version": 1,
+        "chain": "solana-devnet",
+        "settlement": "B311xH3PcEx86gdRbuinrGrh1r9G2qzjDCji8uc6eD9v",
+        "wallet": "DN1Tye4XkDWqCzpyKHh2LgNj94j3J1zDvHaSU9J59Pvv",
+        "nonce": "0123456789abcdef0123456789abcdef"
+      },
+      "domain": "niara-exchange:cancel:v1",
+      "textUtf8": "Niara Exchange cancel order v1\nTESTNET ONLY: no real assets, no real money.\n\nChain: solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1\nProgram: B311xH3PcEx86gdRbuinrGrh1r9G2qzjDCji8uc6eD9v\nWallet: DN1Tye4XkDWqCzpyKHh2LgNj94j3J1zDvHaSU9J59Pvv\nOrder nonce: 0123456789abcdef0123456789abcdef",
+      "textLength": 276,
+      "preimageHex": "6e696172612d65786368616e67653a63616e63656c3a7631140100004e696172612045786368616e67652063616e63656c206f726465722076310a544553544e4554204f4e4c593a206e6f207265616c206173736574732c206e6f207265616c206d6f6e65792e0a0a436861696e3a20736f6c616e613a457457545241425a61597136694d6665594b6f755275313636565532787161310a50726f6772616d3a20423331317848335063457838366764526275696e724772683172394732717a6a44436a6938756336654439760a57616c6c65743a20444e3154796534586b445771437a70794b4868324c674e6a39346a334a317a447648615355394a35395076760a4f72646572206e6f6e63653a203031323334353637383961626364656630313233343536373839616263646566",
+      "challengeHex": "cc9a6c87f13c86bf5a460ef1d5cfbbc52bf536a2ddcefb703f4abf72fda99f95",
+      "challengeBase64url": "zJpsh_E8hr9aRg7x1c-7xSv1NqLdzvtwP0q_cv2pn5U"
+    },
+    {
+      "name": "intent-other-price",
+      "intent": {
+        "version": 2,
+        "chain": "solana-devnet",
+        "settlement": "B311xH3PcEx86gdRbuinrGrh1r9G2qzjDCji8uc6eD9v",
+        "wallet": "DN1Tye4XkDWqCzpyKHh2LgNj94j3J1zDvHaSU9J59Pvv",
+        "side": "buy",
+        "asset": "8qbHbw2BbbTHBW1sbeqakYXVKRQM8Ne7pLK7m6CVfeR",
+        "quantity": "10000000",
+        "lotSize": "1000000",
+        "limitPrice": "26000000",
+        "paymentAsset": "CktRuQ2mttgRGkXJtyksdKHjUdc2C4TgDzyB98oEzy8",
+        "nonce": "0123456789abcdef0123456789abcdef",
+        "expiresAt": 1800000000,
+        "timeInForce": "GTC"
+      },
+      "domain": "niara-exchange:intent:v1",
+      "textUtf8": "Niara Exchange order intent v2\nTESTNET ONLY: no real assets, no real money.\n\nChain: solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1\nProgram: B311xH3PcEx86gdRbuinrGrh1r9G2qzjDCji8uc6eD9v\nWallet: DN1Tye4XkDWqCzpyKHh2LgNj94j3J1zDvHaSU9J59Pvv\nSide: buy\nAsset: 8qbHbw2BbbTHBW1sbeqakYXVKRQM8Ne7pLK7m6CVfeR\nQuantity: 10000000 (asset base units)\nLot size: 1000000 (asset base units)\nLimit price: 26000000 (payment base units per lot)\nTime in force: GTC (rests in the book until filled, cancelled or expired)\nPayment asset: CktRuQ2mttgRGkXJtyksdKHjUdc2C4TgDzyB98oEzy8\nNonce: 0123456789abcdef0123456789abcdef\nExpires at: 1800000000 (unix seconds)",
+      "textLength": 628,
+      "preimageHex": "6e696172612d65786368616e67653a696e74656e743a7631740200004e696172612045786368616e6765206f7264657220696e74656e742076320a544553544e4554204f4e4c593a206e6f207265616c206173736574732c206e6f207265616c206d6f6e65792e0a0a436861696e3a20736f6c616e613a457457545241425a61597136694d6665594b6f755275313636565532787161310a50726f6772616d3a20423331317848335063457838366764526275696e724772683172394732717a6a44436a6938756336654439760a57616c6c65743a20444e3154796534586b445771437a70794b4868324c674e6a39346a334a317a447648615355394a35395076760a536964653a206275790a41737365743a2038716248627732426262544842573173626571616b5958564b52514d384e6537704c4b376d3643566665520a5175616e746974793a20313030303030303020286173736574206261736520756e697473290a4c6f742073697a653a203130303030303020286173736574206261736520756e697473290a4c696d69742070726963653a20323630303030303020287061796d656e74206261736520756e69747320706572206c6f74290a54696d6520696e20666f7263653a204754432028726573747320696e2074686520626f6f6b20756e74696c2066696c6c65642c2063616e63656c6c6564206f722065787069726564290a5061796d656e742061737365743a20436b74527551326d74746752476b584a74796b73644b486a5564633243345467447a794239386f457a79380a4e6f6e63653a2030313233343536373839616263646566303132333435363738396162636465660a457870697265732061743a20313830303030303030302028756e6978207365636f6e647329",
+      "challengeHex": "a2537706d61fd4e20500ee86fd15188bfdaff8b12d617ec2e9e3d0a0ae5ef5bf",
+      "challengeBase64url": "olN3BtYf1OIFAO6G_RUYi_2v-LEtYX7C6ePQoK5e9b8"
+    }
+  ],
+  "assertions": [
+    {
+      "name": "valid-intent-rpid-niaraglobal",
+      "description": "An order intent signed on the wallet origin by a passkey of rpId niaraglobal.com (existing devnet wallets).",
+      "mode": "production",
+      "kind": "intent",
+      "signature": {
+        "scheme": "webauthn",
+        "publicKey": "AyagN6OL6nltBMDgdwugsdAfhLsEkxfiGmWpyip7B2G7",
+        "authenticatorData": "Yl2f57ROqf4R47bIudUSEToHuuOMXYFkDLXZ0UPsMToFAAAAAQ",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiSnk5eS1zOVVSUjl6RFVVTjR6VXV1VlU4aE9iM2pyWHR6Mms0NHhZcWRKSSIsIm9yaWdpbiI6Imh0dHBzOi8vd2FsbGV0Lm5pYXJhZ2xvYmFsLmNvbSIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+        "signature": "lSIWeSq__ZB9iodRB09MRFDoOo5hrrk4hdDE-aWILqAC-YItxKSHV6R8vNmH5lOaj11LfoSGlB48D-4jfXov0A"
+      },
+      "clientDataJSONText": "{\"type\":\"webauthn.get\",\"challenge\":\"Jy9y-s9URR9zDUUN4zUuuVU8hOb3jrXtz2k44xYqdJI\",\"origin\":\"https://wallet.niaraglobal.com\",\"crossOrigin\":false}",
+      "authenticatorDataHex": "625d9fe7b44ea9fe11e3b6c8b9d512113a07bae38c5d81640cb5d9d143ec313a0500000001",
+      "expected": "valid"
+    },
+    {
+      "name": "valid-intent-rpid-wallet-subdomain",
+      "description": "The same, by a passkey of rpId wallet.niaraglobal.com (new wallets).",
+      "mode": "production",
+      "kind": "intent",
+      "signature": {
+        "scheme": "webauthn",
+        "publicKey": "AyagN6OL6nltBMDgdwugsdAfhLsEkxfiGmWpyip7B2G7",
+        "authenticatorData": "hn_e9-jVAGnY6mAKnwWw1CE1cD7TGi7_fFj4X0_-ZQcFAAAAAQ",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiSnk5eS1zOVVSUjl6RFVVTjR6VXV1VlU4aE9iM2pyWHR6Mms0NHhZcWRKSSIsIm9yaWdpbiI6Imh0dHBzOi8vd2FsbGV0Lm5pYXJhZ2xvYmFsLmNvbSIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+        "signature": "1DXrHel4sVAioziI3F_COmDfqQLhuUOtPZmbUuHF6NoMKaODbAURcP2A4U3pJJJoHKGC7gsCgYtXPlBlRK7NVg"
+      },
+      "clientDataJSONText": "{\"type\":\"webauthn.get\",\"challenge\":\"Jy9y-s9URR9zDUUN4zUuuVU8hOb3jrXtz2k44xYqdJI\",\"origin\":\"https://wallet.niaraglobal.com\",\"crossOrigin\":false}",
+      "authenticatorDataHex": "867fdef7e8d50069d8ea600a9f05b0d42135703ed31a2eff7c58f85f4ffe65070500000001",
+      "expected": "valid"
+    },
+    {
+      "name": "valid-cancel",
+      "description": "A cancellation of the order, signed on the wallet origin.",
+      "mode": "production",
+      "kind": "cancel",
+      "signature": {
+        "scheme": "webauthn",
+        "publicKey": "AyagN6OL6nltBMDgdwugsdAfhLsEkxfiGmWpyip7B2G7",
+        "authenticatorData": "Yl2f57ROqf4R47bIudUSEToHuuOMXYFkDLXZ0UPsMToFAAAAAQ",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiekpwc2hfRThocjlhUmc3eDFjLTd4U3YxTnFMZHp2dHdQMHFfY3YycG41VSIsIm9yaWdpbiI6Imh0dHBzOi8vd2FsbGV0Lm5pYXJhZ2xvYmFsLmNvbSIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+        "signature": "19RDHxtN501O45qqeVdFRqakzklELNZ7hcOVEZhCescpHVq7Dw7vVV6Sg2bzw5j5t1PR2nZ3orF-kdJVf2aYWA"
+      },
+      "clientDataJSONText": "{\"type\":\"webauthn.get\",\"challenge\":\"zJpsh_E8hr9aRg7x1c-7xSv1NqLdzvtwP0q_cv2pn5U\",\"origin\":\"https://wallet.niaraglobal.com\",\"crossOrigin\":false}",
+      "authenticatorDataHex": "625d9fe7b44ea9fe11e3b6c8b9d512113a07bae38c5d81640cb5d9d143ec313a0500000001",
+      "expected": "valid"
+    },
+    {
+      "name": "valid-intent-extra-members",
+      "description": "Browsers may add members to clientDataJSON (Chrome's other_keys_can_be_added_here); they are ignored.",
+      "mode": "production",
+      "kind": "intent",
+      "signature": {
+        "scheme": "webauthn",
+        "publicKey": "AyagN6OL6nltBMDgdwugsdAfhLsEkxfiGmWpyip7B2G7",
+        "authenticatorData": "Yl2f57ROqf4R47bIudUSEToHuuOMXYFkDLXZ0UPsMToFAAAAAQ",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiSnk5eS1zOVVSUjl6RFVVTjR6VXV1VlU4aE9iM2pyWHR6Mms0NHhZcWRKSSIsIm9yaWdpbiI6Imh0dHBzOi8vd2FsbGV0Lm5pYXJhZ2xvYmFsLmNvbSIsImNyb3NzT3JpZ2luIjpmYWxzZSwib3RoZXJfa2V5c19jYW5fYmVfYWRkZWRfaGVyZSI6ImRvIG5vdCBjb21wYXJlIGNsaWVudERhdGFKU09OIGFnYWluc3QgYSB0ZW1wbGF0ZS4gU2VlIGh0dHBzOi8vZ29vLmdsL3lhYlBleCJ9",
+        "signature": "t0uLLEzQQDulX9Sy53CGaYWjO2OY0FOlm1zrMcWPBKZkMnThYZoLLrx7CXUiTQXXl7GIgfh_KxPZYwytcwfgfw"
+      },
+      "clientDataJSONText": "{\"type\":\"webauthn.get\",\"challenge\":\"Jy9y-s9URR9zDUUN4zUuuVU8hOb3jrXtz2k44xYqdJI\",\"origin\":\"https://wallet.niaraglobal.com\",\"crossOrigin\":false,\"other_keys_can_be_added_here\":\"do not compare clientDataJSON against a template. See https://goo.gl/yabPex\"}",
+      "authenticatorDataHex": "625d9fe7b44ea9fe11e3b6c8b9d512113a07bae38c5d81640cb5d9d143ec313a0500000001",
+      "expected": "valid"
+    },
+    {
+      "name": "valid-intent-no-crossorigin",
+      "description": "crossOrigin may be absent (it then means false).",
+      "mode": "production",
+      "kind": "intent",
+      "signature": {
+        "scheme": "webauthn",
+        "publicKey": "AyagN6OL6nltBMDgdwugsdAfhLsEkxfiGmWpyip7B2G7",
+        "authenticatorData": "Yl2f57ROqf4R47bIudUSEToHuuOMXYFkDLXZ0UPsMToFAAAAAQ",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiSnk5eS1zOVVSUjl6RFVVTjR6VXV1VlU4aE9iM2pyWHR6Mms0NHhZcWRKSSIsIm9yaWdpbiI6Imh0dHBzOi8vd2FsbGV0Lm5pYXJhZ2xvYmFsLmNvbSJ9",
+        "signature": "hHjf_uWtswP6taPfGt10uorKgW0m9XewdJITJ689tmdhQZASi-33u39KVdqCNt3ZiPch6lRHmI23MKhBJ7fHmw"
+      },
+      "clientDataJSONText": "{\"type\":\"webauthn.get\",\"challenge\":\"Jy9y-s9URR9zDUUN4zUuuVU8hOb3jrXtz2k44xYqdJI\",\"origin\":\"https://wallet.niaraglobal.com\"}",
+      "authenticatorDataHex": "625d9fe7b44ea9fe11e3b6c8b9d512113a07bae38c5d81640cb5d9d143ec313a0500000001",
+      "expected": "valid"
+    },
+    {
+      "name": "valid-intent-extensions",
+      "description": "authenticatorData longer than 37 bytes (ED flag, extensions) is accepted.",
+      "mode": "production",
+      "kind": "intent",
+      "signature": {
+        "scheme": "webauthn",
+        "publicKey": "AyagN6OL6nltBMDgdwugsdAfhLsEkxfiGmWpyip7B2G7",
+        "authenticatorData": "Yl2f57ROqf4R47bIudUSEToHuuOMXYFkDLXZ0UPsMTqFAAAAAaA",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiSnk5eS1zOVVSUjl6RFVVTjR6VXV1VlU4aE9iM2pyWHR6Mms0NHhZcWRKSSIsIm9yaWdpbiI6Imh0dHBzOi8vd2FsbGV0Lm5pYXJhZ2xvYmFsLmNvbSIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+        "signature": "3LTvCGfs9k_Acbj-kTR2_YqEa8bGx4wKT4Vx2bSwr0geDfjQQLFLQGBocfGbCH1kwJ7eXpy3n80FzPqE0OQQew"
+      },
+      "clientDataJSONText": "{\"type\":\"webauthn.get\",\"challenge\":\"Jy9y-s9URR9zDUUN4zUuuVU8hOb3jrXtz2k44xYqdJI\",\"origin\":\"https://wallet.niaraglobal.com\",\"crossOrigin\":false}",
+      "authenticatorDataHex": "625d9fe7b44ea9fe11e3b6c8b9d512113a07bae38c5d81640cb5d9d143ec313a8500000001a0",
+      "expected": "valid"
+    },
+    {
+      "name": "valid-localhost-development",
+      "description": "The wallet app on localhost (rpId localhost): accepted outside production only.",
+      "mode": "development",
+      "kind": "intent",
+      "signature": {
+        "scheme": "webauthn",
+        "publicKey": "AyagN6OL6nltBMDgdwugsdAfhLsEkxfiGmWpyip7B2G7",
+        "authenticatorData": "SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2MFAAAAAQ",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiSnk5eS1zOVVSUjl6RFVVTjR6VXV1VlU4aE9iM2pyWHR6Mms0NHhZcWRKSSIsIm9yaWdpbiI6Imh0dHA6Ly9sb2NhbGhvc3Q6MzAwMCIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+        "signature": "jKuDuuWHnnL53n9Yg16EdX0_MRpS2Uxag_dxJmPjYNotE4kNn4kVk3VkVln_c9b9jCFaDzWkQ6pyE5UIKZw0OQ"
+      },
+      "clientDataJSONText": "{\"type\":\"webauthn.get\",\"challenge\":\"Jy9y-s9URR9zDUUN4zUuuVU8hOb3jrXtz2k44xYqdJI\",\"origin\":\"http://localhost:3000\",\"crossOrigin\":false}",
+      "authenticatorDataHex": "49960de5880e8c687434170f6476605b8fe4aeb9a28632c7995cf3ba831d97630500000001",
+      "expected": "valid"
+    },
+    {
+      "name": "localhost-in-production",
+      "description": "The same assertion in production.",
+      "mode": "production",
+      "kind": "intent",
+      "signature": {
+        "scheme": "webauthn",
+        "publicKey": "AyagN6OL6nltBMDgdwugsdAfhLsEkxfiGmWpyip7B2G7",
+        "authenticatorData": "SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2MFAAAAAQ",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiSnk5eS1zOVVSUjl6RFVVTjR6VXV1VlU4aE9iM2pyWHR6Mms0NHhZcWRKSSIsIm9yaWdpbiI6Imh0dHA6Ly9sb2NhbGhvc3Q6MzAwMCIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+        "signature": "KKhg74arX7qEl6A3pdOmGY6DTovVhQwwZ3dsEgyaCKJV2wJOOouYMcCiLsqve53wdXg9pd9DcGV0Sv65DOAeqQ"
+      },
+      "clientDataJSONText": "{\"type\":\"webauthn.get\",\"challenge\":\"Jy9y-s9URR9zDUUN4zUuuVU8hOb3jrXtz2k44xYqdJI\",\"origin\":\"http://localhost:3000\",\"crossOrigin\":false}",
+      "authenticatorDataHex": "49960de5880e8c687434170f6476605b8fe4aeb9a28632c7995cf3ba831d97630500000001",
+      "expected": "origin_not_allowed"
+    },
+    {
+      "name": "wrong-type",
+      "description": "clientDataJSON type \"webauthn.create\".",
+      "mode": "production",
+      "kind": "intent",
+      "signature": {
+        "scheme": "webauthn",
+        "publicKey": "AyagN6OL6nltBMDgdwugsdAfhLsEkxfiGmWpyip7B2G7",
+        "authenticatorData": "Yl2f57ROqf4R47bIudUSEToHuuOMXYFkDLXZ0UPsMToFAAAAAQ",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIiwiY2hhbGxlbmdlIjoiSnk5eS1zOVVSUjl6RFVVTjR6VXV1VlU4aE9iM2pyWHR6Mms0NHhZcWRKSSIsIm9yaWdpbiI6Imh0dHBzOi8vd2FsbGV0Lm5pYXJhZ2xvYmFsLmNvbSIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+        "signature": "NvKMnxVmIgzLzbyyRgzy6dsoLeSTSKNFBgJDkymhxWBELZ14Q0FUlEmTqbOGoGsd1RRjsF1gZ8qWzi8aLvYdpw"
+      },
+      "clientDataJSONText": "{\"type\":\"webauthn.create\",\"challenge\":\"Jy9y-s9URR9zDUUN4zUuuVU8hOb3jrXtz2k44xYqdJI\",\"origin\":\"https://wallet.niaraglobal.com\",\"crossOrigin\":false}",
+      "authenticatorDataHex": "625d9fe7b44ea9fe11e3b6c8b9d512113a07bae38c5d81640cb5d9d143ec313a0500000001",
+      "expected": "wrong_type"
+    },
+    {
+      "name": "challenge-other-intent",
+      "description": "Signed for another intent (a different limit price): the challenge does not match.",
+      "mode": "production",
+      "kind": "intent",
+      "signature": {
+        "scheme": "webauthn",
+        "publicKey": "AyagN6OL6nltBMDgdwugsdAfhLsEkxfiGmWpyip7B2G7",
+        "authenticatorData": "Yl2f57ROqf4R47bIudUSEToHuuOMXYFkDLXZ0UPsMToFAAAAAQ",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoib2xOM0J0WWYxT0lGQU82R19SVVlpXzJ2LUxFdFlYN0M2ZVBRb0s1ZTliOCIsIm9yaWdpbiI6Imh0dHBzOi8vd2FsbGV0Lm5pYXJhZ2xvYmFsLmNvbSIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+        "signature": "8Bkc8auGlxjPZyYU2QeXGWjl1aDi-QD9bL3pidkiiE9skAOyuUcPuVQHkyb1gJ76c1h4DOhsAH_1XKBAzC7jVA"
+      },
+      "clientDataJSONText": "{\"type\":\"webauthn.get\",\"challenge\":\"olN3BtYf1OIFAO6G_RUYi_2v-LEtYX7C6ePQoK5e9b8\",\"origin\":\"https://wallet.niaraglobal.com\",\"crossOrigin\":false}",
+      "authenticatorDataHex": "625d9fe7b44ea9fe11e3b6c8b9d512113a07bae38c5d81640cb5d9d143ec313a0500000001",
+      "expected": "challenge_mismatch"
+    },
+    {
+      "name": "challenge-cancel-domain",
+      "description": "A cancellation's assertion presented as the order intent: the domains differ, so it never verifies.",
+      "mode": "production",
+      "kind": "intent",
+      "signature": {
+        "scheme": "webauthn",
+        "publicKey": "AyagN6OL6nltBMDgdwugsdAfhLsEkxfiGmWpyip7B2G7",
+        "authenticatorData": "Yl2f57ROqf4R47bIudUSEToHuuOMXYFkDLXZ0UPsMToFAAAAAQ",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiekpwc2hfRThocjlhUmc3eDFjLTd4U3YxTnFMZHp2dHdQMHFfY3YycG41VSIsIm9yaWdpbiI6Imh0dHBzOi8vd2FsbGV0Lm5pYXJhZ2xvYmFsLmNvbSIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+        "signature": "2_TzVRfNGJfXNAwCffwDUqCiC2vJ1cR8150hlMPD_dRp7hVgpq0NntvMT3f4W2nyp-nDDjSJ2z0sOLMA_dxftQ"
+      },
+      "clientDataJSONText": "{\"type\":\"webauthn.get\",\"challenge\":\"zJpsh_E8hr9aRg7x1c-7xSv1NqLdzvtwP0q_cv2pn5U\",\"origin\":\"https://wallet.niaraglobal.com\",\"crossOrigin\":false}",
+      "authenticatorDataHex": "625d9fe7b44ea9fe11e3b6c8b9d512113a07bae38c5d81640cb5d9d143ec313a0500000001",
+      "expected": "challenge_mismatch"
+    },
+    {
+      "name": "challenge-intent-as-cancel",
+      "description": "The order intent's assertion presented as the cancellation.",
+      "mode": "production",
+      "kind": "cancel",
+      "signature": {
+        "scheme": "webauthn",
+        "publicKey": "AyagN6OL6nltBMDgdwugsdAfhLsEkxfiGmWpyip7B2G7",
+        "authenticatorData": "Yl2f57ROqf4R47bIudUSEToHuuOMXYFkDLXZ0UPsMToFAAAAAQ",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiSnk5eS1zOVVSUjl6RFVVTjR6VXV1VlU4aE9iM2pyWHR6Mms0NHhZcWRKSSIsIm9yaWdpbiI6Imh0dHBzOi8vd2FsbGV0Lm5pYXJhZ2xvYmFsLmNvbSIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+        "signature": "NzjxAsFm95Y1tUJafHgOSVhkuesDUzN7iCbij-BpsqYknrLclzBaEhn-SOE10znA96YjN4iNJwMJcoTmod3ZzA"
+      },
+      "clientDataJSONText": "{\"type\":\"webauthn.get\",\"challenge\":\"Jy9y-s9URR9zDUUN4zUuuVU8hOb3jrXtz2k44xYqdJI\",\"origin\":\"https://wallet.niaraglobal.com\",\"crossOrigin\":false}",
+      "authenticatorDataHex": "625d9fe7b44ea9fe11e3b6c8b9d512113a07bae38c5d81640cb5d9d143ec313a0500000001",
+      "expected": "challenge_mismatch"
+    },
+    {
+      "name": "challenge-padded",
+      "description": "The challenge with base64 padding: only unpadded base64url matches.",
+      "mode": "production",
+      "kind": "intent",
+      "signature": {
+        "scheme": "webauthn",
+        "publicKey": "AyagN6OL6nltBMDgdwugsdAfhLsEkxfiGmWpyip7B2G7",
+        "authenticatorData": "Yl2f57ROqf4R47bIudUSEToHuuOMXYFkDLXZ0UPsMToFAAAAAQ",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiSnk5eS1zOVVSUjl6RFVVTjR6VXV1VlU4aE9iM2pyWHR6Mms0NHhZcWRKST0iLCJvcmlnaW4iOiJodHRwczovL3dhbGxldC5uaWFyYWdsb2JhbC5jb20iLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+        "signature": "LglSBxu-e0RSw2BPG0l6iR-Nn2-bkWpPGz_YJaUW3iFohZ3jnUKrMVAujHNyzDO3tNAJvJMXZ99WMpzH82m-dw"
+      },
+      "clientDataJSONText": "{\"type\":\"webauthn.get\",\"challenge\":\"Jy9y-s9URR9zDUUN4zUuuVU8hOb3jrXtz2k44xYqdJI=\",\"origin\":\"https://wallet.niaraglobal.com\",\"crossOrigin\":false}",
+      "authenticatorDataHex": "625d9fe7b44ea9fe11e3b6c8b9d512113a07bae38c5d81640cb5d9d143ec313a0500000001",
+      "expected": "challenge_mismatch"
+    },
+    {
+      "name": "challenge-raw-text",
+      "description": "The challenge computed without the domain (SHA-256 of the text alone).",
+      "mode": "production",
+      "kind": "intent",
+      "signature": {
+        "scheme": "webauthn",
+        "publicKey": "AyagN6OL6nltBMDgdwugsdAfhLsEkxfiGmWpyip7B2G7",
+        "authenticatorData": "Yl2f57ROqf4R47bIudUSEToHuuOMXYFkDLXZ0UPsMToFAAAAAQ",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoidzRxX1pZTC1iMGtQS2tMNnZqT0F1LUJQX3cybl9veExsblNnbDZEWkUxZyIsIm9yaWdpbiI6Imh0dHBzOi8vd2FsbGV0Lm5pYXJhZ2xvYmFsLmNvbSIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+        "signature": "K4_pLTS-rnUejeHDpFBEwEmpLGDTb4rsRuI4bQNrnzsjPbh-rHp128bgVVpZ01JgtErrQT5KHotCQ0g5Ca1iUg"
+      },
+      "clientDataJSONText": "{\"type\":\"webauthn.get\",\"challenge\":\"w4q_ZYL-b0kPKkL6vjOAu-BP_w2n_oxLlnSgl6DZE1g\",\"origin\":\"https://wallet.niaraglobal.com\",\"crossOrigin\":false}",
+      "authenticatorDataHex": "625d9fe7b44ea9fe11e3b6c8b9d512113a07bae38c5d81640cb5d9d143ec313a0500000001",
+      "expected": "challenge_mismatch"
+    },
+    {
+      "name": "cross-origin",
+      "description": "crossOrigin true.",
+      "mode": "production",
+      "kind": "intent",
+      "signature": {
+        "scheme": "webauthn",
+        "publicKey": "AyagN6OL6nltBMDgdwugsdAfhLsEkxfiGmWpyip7B2G7",
+        "authenticatorData": "Yl2f57ROqf4R47bIudUSEToHuuOMXYFkDLXZ0UPsMToFAAAAAQ",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiSnk5eS1zOVVSUjl6RFVVTjR6VXV1VlU4aE9iM2pyWHR6Mms0NHhZcWRKSSIsIm9yaWdpbiI6Imh0dHBzOi8vd2FsbGV0Lm5pYXJhZ2xvYmFsLmNvbSIsImNyb3NzT3JpZ2luIjp0cnVlfQ",
+        "signature": "og4fhTk0hYC-ioPk89UnBs04PcoTXmf7tINqXzdTm8dE4GDaFAmeSFjh_2bJRdaM6I4-H7aO0rHLV9y0lB56Wg"
+      },
+      "clientDataJSONText": "{\"type\":\"webauthn.get\",\"challenge\":\"Jy9y-s9URR9zDUUN4zUuuVU8hOb3jrXtz2k44xYqdJI\",\"origin\":\"https://wallet.niaraglobal.com\",\"crossOrigin\":true}",
+      "authenticatorDataHex": "625d9fe7b44ea9fe11e3b6c8b9d512113a07bae38c5d81640cb5d9d143ec313a0500000001",
+      "expected": "cross_origin"
+    },
+    {
+      "name": "top-origin",
+      "description": "A topOrigin member (a cross-origin iframe), even with crossOrigin false.",
+      "mode": "production",
+      "kind": "intent",
+      "signature": {
+        "scheme": "webauthn",
+        "publicKey": "AyagN6OL6nltBMDgdwugsdAfhLsEkxfiGmWpyip7B2G7",
+        "authenticatorData": "Yl2f57ROqf4R47bIudUSEToHuuOMXYFkDLXZ0UPsMToFAAAAAQ",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiSnk5eS1zOVVSUjl6RFVVTjR6VXV1VlU4aE9iM2pyWHR6Mms0NHhZcWRKSSIsIm9yaWdpbiI6Imh0dHBzOi8vd2FsbGV0Lm5pYXJhZ2xvYmFsLmNvbSIsImNyb3NzT3JpZ2luIjpmYWxzZSwidG9wT3JpZ2luIjoiaHR0cHM6Ly9uaWFyYWdsb2JhbC5jb20ifQ",
+        "signature": "5AeS9dV4UkEAGdoHh0LDYzM1YJoo0slM0rRGD_66zL9NoOtKY2KNw0qYDEsyVGIDJhpoA57dVaGsyBDhQvWhfg"
+      },
+      "clientDataJSONText": "{\"type\":\"webauthn.get\",\"challenge\":\"Jy9y-s9URR9zDUUN4zUuuVU8hOb3jrXtz2k44xYqdJI\",\"origin\":\"https://wallet.niaraglobal.com\",\"crossOrigin\":false,\"topOrigin\":\"https://niaraglobal.com\"}",
+      "authenticatorDataHex": "625d9fe7b44ea9fe11e3b6c8b9d512113a07bae38c5d81640cb5d9d143ec313a0500000001",
+      "expected": "top_origin"
+    },
+    {
+      "name": "origin-site",
+      "description": "Signed on https://niaraglobal.com (the site is not a signing origin).",
+      "mode": "production",
+      "kind": "intent",
+      "signature": {
+        "scheme": "webauthn",
+        "publicKey": "AyagN6OL6nltBMDgdwugsdAfhLsEkxfiGmWpyip7B2G7",
+        "authenticatorData": "Yl2f57ROqf4R47bIudUSEToHuuOMXYFkDLXZ0UPsMToFAAAAAQ",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiSnk5eS1zOVVSUjl6RFVVTjR6VXV1VlU4aE9iM2pyWHR6Mms0NHhZcWRKSSIsIm9yaWdpbiI6Imh0dHBzOi8vbmlhcmFnbG9iYWwuY29tIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ",
+        "signature": "IDXbJbjT8Xo6z23s8OjZ8KfyW9rCTGQ0owLiktVGiSMk3hs8ExVifbCgZf3ve76sWxg_Ls_4VO6iYLJspzJTCg"
+      },
+      "clientDataJSONText": "{\"type\":\"webauthn.get\",\"challenge\":\"Jy9y-s9URR9zDUUN4zUuuVU8hOb3jrXtz2k44xYqdJI\",\"origin\":\"https://niaraglobal.com\",\"crossOrigin\":false}",
+      "authenticatorDataHex": "625d9fe7b44ea9fe11e3b6c8b9d512113a07bae38c5d81640cb5d9d143ec313a0500000001",
+      "expected": "origin_not_allowed"
+    },
+    {
+      "name": "origin-trailing-slash",
+      "description": "Origin with a trailing slash: origins compare exactly.",
+      "mode": "production",
+      "kind": "intent",
+      "signature": {
+        "scheme": "webauthn",
+        "publicKey": "AyagN6OL6nltBMDgdwugsdAfhLsEkxfiGmWpyip7B2G7",
+        "authenticatorData": "Yl2f57ROqf4R47bIudUSEToHuuOMXYFkDLXZ0UPsMToFAAAAAQ",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiSnk5eS1zOVVSUjl6RFVVTjR6VXV1VlU4aE9iM2pyWHR6Mms0NHhZcWRKSSIsIm9yaWdpbiI6Imh0dHBzOi8vd2FsbGV0Lm5pYXJhZ2xvYmFsLmNvbS8iLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+        "signature": "HUAEPpkZKqSlmqcWCN1Tjh9yl8YDW6S-BPC2HPKLiGcvnIIuoaJG4j3sYiPTWFAoA7UBA7_qIEUpEoo1svXNJA"
+      },
+      "clientDataJSONText": "{\"type\":\"webauthn.get\",\"challenge\":\"Jy9y-s9URR9zDUUN4zUuuVU8hOb3jrXtz2k44xYqdJI\",\"origin\":\"https://wallet.niaraglobal.com/\",\"crossOrigin\":false}",
+      "authenticatorDataHex": "625d9fe7b44ea9fe11e3b6c8b9d512113a07bae38c5d81640cb5d9d143ec313a0500000001",
+      "expected": "origin_not_allowed"
+    },
+    {
+      "name": "origin-http",
+      "description": "Origin over http.",
+      "mode": "production",
+      "kind": "intent",
+      "signature": {
+        "scheme": "webauthn",
+        "publicKey": "AyagN6OL6nltBMDgdwugsdAfhLsEkxfiGmWpyip7B2G7",
+        "authenticatorData": "Yl2f57ROqf4R47bIudUSEToHuuOMXYFkDLXZ0UPsMToFAAAAAQ",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiSnk5eS1zOVVSUjl6RFVVTjR6VXV1VlU4aE9iM2pyWHR6Mms0NHhZcWRKSSIsIm9yaWdpbiI6Imh0dHA6Ly93YWxsZXQubmlhcmFnbG9iYWwuY29tIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ",
+        "signature": "-lU1AA025fMD-DfViTs1PpSqrg8-YNtu7jQWdLclw8spw0rZjWjbnAw9xm72Hxy8ldGYiUPgIX4PssubyFFubA"
+      },
+      "clientDataJSONText": "{\"type\":\"webauthn.get\",\"challenge\":\"Jy9y-s9URR9zDUUN4zUuuVU8hOb3jrXtz2k44xYqdJI\",\"origin\":\"http://wallet.niaraglobal.com\",\"crossOrigin\":false}",
+      "authenticatorDataHex": "625d9fe7b44ea9fe11e3b6c8b9d512113a07bae38c5d81640cb5d9d143ec313a0500000001",
+      "expected": "origin_not_allowed"
+    },
+    {
+      "name": "rpid-localhost-on-wallet-origin",
+      "description": "Wallet origin with rpIdHash = SHA-256(\"localhost\").",
+      "mode": "production",
+      "kind": "intent",
+      "signature": {
+        "scheme": "webauthn",
+        "publicKey": "AyagN6OL6nltBMDgdwugsdAfhLsEkxfiGmWpyip7B2G7",
+        "authenticatorData": "SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2MFAAAAAQ",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiSnk5eS1zOVVSUjl6RFVVTjR6VXV1VlU4aE9iM2pyWHR6Mms0NHhZcWRKSSIsIm9yaWdpbiI6Imh0dHBzOi8vd2FsbGV0Lm5pYXJhZ2xvYmFsLmNvbSIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+        "signature": "QwCXLVVASKpQEguyhsHXfWb2g4Um_l8gxJP1mX350FVPUItIuLHJ78xzxVrTpbp3TzFJS4A_nXPjjUdE35o8vA"
+      },
+      "clientDataJSONText": "{\"type\":\"webauthn.get\",\"challenge\":\"Jy9y-s9URR9zDUUN4zUuuVU8hOb3jrXtz2k44xYqdJI\",\"origin\":\"https://wallet.niaraglobal.com\",\"crossOrigin\":false}",
+      "authenticatorDataHex": "49960de5880e8c687434170f6476605b8fe4aeb9a28632c7995cf3ba831d97630500000001",
+      "expected": "rp_id_mismatch"
+    },
+    {
+      "name": "rpid-other-domain",
+      "description": "Wallet origin with rpIdHash = SHA-256(\"example.com\").",
+      "mode": "production",
+      "kind": "intent",
+      "signature": {
+        "scheme": "webauthn",
+        "publicKey": "AyagN6OL6nltBMDgdwugsdAfhLsEkxfiGmWpyip7B2G7",
+        "authenticatorData": "o3mm9u6vuaVeN4wRgDTidR5oL6ufLTCrE9ISVYbOGUcFAAAAAQ",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiSnk5eS1zOVVSUjl6RFVVTjR6VXV1VlU4aE9iM2pyWHR6Mms0NHhZcWRKSSIsIm9yaWdpbiI6Imh0dHBzOi8vd2FsbGV0Lm5pYXJhZ2xvYmFsLmNvbSIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+        "signature": "5dhFkCu2i77fTvoRKMs_cSEYyvJFWuOzxF3bGagXwokJEZOAQgv1e6hvQg98oSKAiJXhQivNGyIIOtGtOnDqpQ"
+      },
+      "clientDataJSONText": "{\"type\":\"webauthn.get\",\"challenge\":\"Jy9y-s9URR9zDUUN4zUuuVU8hOb3jrXtz2k44xYqdJI\",\"origin\":\"https://wallet.niaraglobal.com\",\"crossOrigin\":false}",
+      "authenticatorDataHex": "a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19470500000001",
+      "expected": "rp_id_mismatch"
+    },
+    {
+      "name": "rpid-site-in-development",
+      "description": "Localhost origin with rpIdHash = SHA-256(\"niaraglobal.com\"): each origin has its own rpIds.",
+      "mode": "development",
+      "kind": "intent",
+      "signature": {
+        "scheme": "webauthn",
+        "publicKey": "AyagN6OL6nltBMDgdwugsdAfhLsEkxfiGmWpyip7B2G7",
+        "authenticatorData": "Yl2f57ROqf4R47bIudUSEToHuuOMXYFkDLXZ0UPsMToFAAAAAQ",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiSnk5eS1zOVVSUjl6RFVVTjR6VXV1VlU4aE9iM2pyWHR6Mms0NHhZcWRKSSIsIm9yaWdpbiI6Imh0dHA6Ly9sb2NhbGhvc3Q6MzAwMCIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+        "signature": "8x0xjitNVPeFsQHvKIZC_EEj_hlZ3BAwEsjMCn6ZvOU4HKCojEzyRvlolXC1KQbHqFNmdmYUEh1oLq_G1cQfag"
+      },
+      "clientDataJSONText": "{\"type\":\"webauthn.get\",\"challenge\":\"Jy9y-s9URR9zDUUN4zUuuVU8hOb3jrXtz2k44xYqdJI\",\"origin\":\"http://localhost:3000\",\"crossOrigin\":false}",
+      "authenticatorDataHex": "625d9fe7b44ea9fe11e3b6c8b9d512113a07bae38c5d81640cb5d9d143ec313a0500000001",
+      "expected": "rp_id_mismatch"
+    },
+    {
+      "name": "no-user-presence",
+      "description": "Flags UV without UP.",
+      "mode": "production",
+      "kind": "intent",
+      "signature": {
+        "scheme": "webauthn",
+        "publicKey": "AyagN6OL6nltBMDgdwugsdAfhLsEkxfiGmWpyip7B2G7",
+        "authenticatorData": "Yl2f57ROqf4R47bIudUSEToHuuOMXYFkDLXZ0UPsMToEAAAAAQ",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiSnk5eS1zOVVSUjl6RFVVTjR6VXV1VlU4aE9iM2pyWHR6Mms0NHhZcWRKSSIsIm9yaWdpbiI6Imh0dHBzOi8vd2FsbGV0Lm5pYXJhZ2xvYmFsLmNvbSIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+        "signature": "Zx3sC8bi_mDRnwSSTwV6D0emnakWNR-UwKwQ5tzQvlZ9yBIwTzSyWB9APjgTjYGs8DN33Wzwkem5KUqIJGZB1w"
+      },
+      "clientDataJSONText": "{\"type\":\"webauthn.get\",\"challenge\":\"Jy9y-s9URR9zDUUN4zUuuVU8hOb3jrXtz2k44xYqdJI\",\"origin\":\"https://wallet.niaraglobal.com\",\"crossOrigin\":false}",
+      "authenticatorDataHex": "625d9fe7b44ea9fe11e3b6c8b9d512113a07bae38c5d81640cb5d9d143ec313a0400000001",
+      "expected": "user_not_present"
+    },
+    {
+      "name": "no-user-verification",
+      "description": "Flags UP without UV (decision W4: UV is required).",
+      "mode": "production",
+      "kind": "intent",
+      "signature": {
+        "scheme": "webauthn",
+        "publicKey": "AyagN6OL6nltBMDgdwugsdAfhLsEkxfiGmWpyip7B2G7",
+        "authenticatorData": "Yl2f57ROqf4R47bIudUSEToHuuOMXYFkDLXZ0UPsMToBAAAAAQ",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiSnk5eS1zOVVSUjl6RFVVTjR6VXV1VlU4aE9iM2pyWHR6Mms0NHhZcWRKSSIsIm9yaWdpbiI6Imh0dHBzOi8vd2FsbGV0Lm5pYXJhZ2xvYmFsLmNvbSIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+        "signature": "IBQS8MFWkzsdq33ZqQBVrE-RmiERuhKRewPV0-xrjCkRYxllR4kWbEAhk1xvare0032z2g_b-GDMCQ4Pi7qpQg"
+      },
+      "clientDataJSONText": "{\"type\":\"webauthn.get\",\"challenge\":\"Jy9y-s9URR9zDUUN4zUuuVU8hOb3jrXtz2k44xYqdJI\",\"origin\":\"https://wallet.niaraglobal.com\",\"crossOrigin\":false}",
+      "authenticatorDataHex": "625d9fe7b44ea9fe11e3b6c8b9d512113a07bae38c5d81640cb5d9d143ec313a0100000001",
+      "expected": "user_not_verified"
+    },
+    {
+      "name": "high-s",
+      "description": "A valid ECDSA signature with S above n/2 (the precompile accepts low S only).",
+      "mode": "production",
+      "kind": "intent",
+      "signature": {
+        "scheme": "webauthn",
+        "publicKey": "AyagN6OL6nltBMDgdwugsdAfhLsEkxfiGmWpyip7B2G7",
+        "authenticatorData": "Yl2f57ROqf4R47bIudUSEToHuuOMXYFkDLXZ0UPsMToFAAAAAQ",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiSnk5eS1zOVVSUjl6RFVVTjR6VXV1VlU4aE9iM2pyWHR6Mms0NHhZcWRKSSIsIm9yaWdpbiI6Imh0dHBzOi8vd2FsbGV0Lm5pYXJhZ2xvYmFsLmNvbSIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+        "signature": "lSIWeSq__ZB9iodRB09MRFDoOo5hrrk4hdDE-aWILqD9Bn3RO1t4qVuDQyZ4GaxlLYmvLyKRCma3qdyffuj1gQ"
+      },
+      "clientDataJSONText": "{\"type\":\"webauthn.get\",\"challenge\":\"Jy9y-s9URR9zDUUN4zUuuVU8hOb3jrXtz2k44xYqdJI\",\"origin\":\"https://wallet.niaraglobal.com\",\"crossOrigin\":false}",
+      "authenticatorDataHex": "625d9fe7b44ea9fe11e3b6c8b9d512113a07bae38c5d81640cb5d9d143ec313a0500000001",
+      "expected": "high_s"
+    },
+    {
+      "name": "other-key",
+      "description": "Signed by another key than the one named.",
+      "mode": "production",
+      "kind": "intent",
+      "signature": {
+        "scheme": "webauthn",
+        "publicKey": "A_UHthqxUczyKnK8MSQczxNgLOaV_nD9I8kQWaW06YFy",
+        "authenticatorData": "Yl2f57ROqf4R47bIudUSEToHuuOMXYFkDLXZ0UPsMToFAAAAAQ",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiSnk5eS1zOVVSUjl6RFVVTjR6VXV1VlU4aE9iM2pyWHR6Mms0NHhZcWRKSSIsIm9yaWdpbiI6Imh0dHBzOi8vd2FsbGV0Lm5pYXJhZ2xvYmFsLmNvbSIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+        "signature": "lSIWeSq__ZB9iodRB09MRFDoOo5hrrk4hdDE-aWILqAC-YItxKSHV6R8vNmH5lOaj11LfoSGlB48D-4jfXov0A"
+      },
+      "clientDataJSONText": "{\"type\":\"webauthn.get\",\"challenge\":\"Jy9y-s9URR9zDUUN4zUuuVU8hOb3jrXtz2k44xYqdJI\",\"origin\":\"https://wallet.niaraglobal.com\",\"crossOrigin\":false}",
+      "authenticatorDataHex": "625d9fe7b44ea9fe11e3b6c8b9d512113a07bae38c5d81640cb5d9d143ec313a0500000001",
+      "expected": "bad_signature"
+    },
+    {
+      "name": "tampered-authenticator-data",
+      "description": "authenticatorData changed after signing (signCount).",
+      "mode": "production",
+      "kind": "intent",
+      "signature": {
+        "scheme": "webauthn",
+        "publicKey": "AyagN6OL6nltBMDgdwugsdAfhLsEkxfiGmWpyip7B2G7",
+        "authenticatorData": "Yl2f57ROqf4R47bIudUSEToHuuOMXYFkDLXZ0UPsMToFAAAAAA",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiSnk5eS1zOVVSUjl6RFVVTjR6VXV1VlU4aE9iM2pyWHR6Mms0NHhZcWRKSSIsIm9yaWdpbiI6Imh0dHBzOi8vd2FsbGV0Lm5pYXJhZ2xvYmFsLmNvbSIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+        "signature": "lSIWeSq__ZB9iodRB09MRFDoOo5hrrk4hdDE-aWILqAC-YItxKSHV6R8vNmH5lOaj11LfoSGlB48D-4jfXov0A"
+      },
+      "clientDataJSONText": "{\"type\":\"webauthn.get\",\"challenge\":\"Jy9y-s9URR9zDUUN4zUuuVU8hOb3jrXtz2k44xYqdJI\",\"origin\":\"https://wallet.niaraglobal.com\",\"crossOrigin\":false}",
+      "authenticatorDataHex": "625d9fe7b44ea9fe11e3b6c8b9d512113a07bae38c5d81640cb5d9d143ec313a0500000000",
+      "expected": "bad_signature"
+    },
+    {
+      "name": "tampered-signature",
+      "description": "One bit of r flipped.",
+      "mode": "production",
+      "kind": "intent",
+      "signature": {
+        "scheme": "webauthn",
+        "publicKey": "AyagN6OL6nltBMDgdwugsdAfhLsEkxfiGmWpyip7B2G7",
+        "authenticatorData": "Yl2f57ROqf4R47bIudUSEToHuuOMXYFkDLXZ0UPsMToFAAAAAQ",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiSnk5eS1zOVVSUjl6RFVVTjR6VXV1VlU4aE9iM2pyWHR6Mms0NHhZcWRKSSIsIm9yaWdpbiI6Imh0dHBzOi8vd2FsbGV0Lm5pYXJhZ2xvYmFsLmNvbSIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+        "signature": "lCIWeSq__ZB9iodRB09MRFDoOo5hrrk4hdDE-aWILqAC-YItxKSHV6R8vNmH5lOaj11LfoSGlB48D-4jfXov0A"
+      },
+      "clientDataJSONText": "{\"type\":\"webauthn.get\",\"challenge\":\"Jy9y-s9URR9zDUUN4zUuuVU8hOb3jrXtz2k44xYqdJI\",\"origin\":\"https://wallet.niaraglobal.com\",\"crossOrigin\":false}",
+      "authenticatorDataHex": "625d9fe7b44ea9fe11e3b6c8b9d512113a07bae38c5d81640cb5d9d143ec313a0500000001",
+      "expected": "bad_signature"
+    },
+    {
+      "name": "off-curve-key",
+      "description": "A compressed key whose X is not on P-256.",
+      "mode": "production",
+      "kind": "intent",
+      "signature": {
+        "scheme": "webauthn",
+        "publicKey": "AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB",
+        "authenticatorData": "Yl2f57ROqf4R47bIudUSEToHuuOMXYFkDLXZ0UPsMToFAAAAAQ",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiSnk5eS1zOVVSUjl6RFVVTjR6VXV1VlU4aE9iM2pyWHR6Mms0NHhZcWRKSSIsIm9yaWdpbiI6Imh0dHBzOi8vd2FsbGV0Lm5pYXJhZ2xvYmFsLmNvbSIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+        "signature": "lSIWeSq__ZB9iodRB09MRFDoOo5hrrk4hdDE-aWILqAC-YItxKSHV6R8vNmH5lOaj11LfoSGlB48D-4jfXov0A"
+      },
+      "clientDataJSONText": "{\"type\":\"webauthn.get\",\"challenge\":\"Jy9y-s9URR9zDUUN4zUuuVU8hOb3jrXtz2k44xYqdJI\",\"origin\":\"https://wallet.niaraglobal.com\",\"crossOrigin\":false}",
+      "authenticatorDataHex": "625d9fe7b44ea9fe11e3b6c8b9d512113a07bae38c5d81640cb5d9d143ec313a0500000001",
+      "expected": "invalid_public_key"
+    },
+    {
+      "name": "short-authenticator-data",
+      "description": "authenticatorData of 36 bytes.",
+      "mode": "production",
+      "kind": "intent",
+      "signature": {
+        "scheme": "webauthn",
+        "publicKey": "AyagN6OL6nltBMDgdwugsdAfhLsEkxfiGmWpyip7B2G7",
+        "authenticatorData": "Yl2f57ROqf4R47bIudUSEToHuuOMXYFkDLXZ0UPsMToFAAAA",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiSnk5eS1zOVVSUjl6RFVVTjR6VXV1VlU4aE9iM2pyWHR6Mms0NHhZcWRKSSIsIm9yaWdpbiI6Imh0dHBzOi8vd2FsbGV0Lm5pYXJhZ2xvYmFsLmNvbSIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+        "signature": "vD4hw_T7UQ1kl2nYhxCiFHfiJDVkBWNtuXVq4Qcclf4rbx2F941HUcoXd4XAB0gW04LqfVOgM5DMRzPE2tOvUQ"
+      },
+      "clientDataJSONText": "{\"type\":\"webauthn.get\",\"challenge\":\"Jy9y-s9URR9zDUUN4zUuuVU8hOb3jrXtz2k44xYqdJI\",\"origin\":\"https://wallet.niaraglobal.com\",\"crossOrigin\":false}",
+      "authenticatorDataHex": "625d9fe7b44ea9fe11e3b6c8b9d512113a07bae38c5d81640cb5d9d143ec313a05000000",
+      "expected": "authenticator_data_too_short"
+    },
+    {
+      "name": "client-data-duplicate-challenge",
+      "description": "challenge twice (a JSON parser keeps the last, the wallet program refuses).",
+      "mode": "production",
+      "kind": "intent",
+      "signature": {
+        "scheme": "webauthn",
+        "publicKey": "AyagN6OL6nltBMDgdwugsdAfhLsEkxfiGmWpyip7B2G7",
+        "authenticatorData": "Yl2f57ROqf4R47bIudUSEToHuuOMXYFkDLXZ0UPsMToFAAAAAQ",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiQUFBQSIsImNoYWxsZW5nZSI6Ikp5OXktczlVUlI5ekRVVU40elV1dVZVOGhPYjNqclh0ejJrNDR4WXFkSkkiLCJvcmlnaW4iOiJodHRwczovL3dhbGxldC5uaWFyYWdsb2JhbC5jb20iLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+        "signature": "MBp3f9lkQwVUo6L4KGRC7TV-DhGQ2XHyCJNU6vuNVLJxYmXUUU4Mz9ewHZUeFl3gm5pWHayxNVWmlv6m81Xcmg"
+      },
+      "clientDataJSONText": "{\"type\":\"webauthn.get\",\"challenge\":\"AAAA\",\"challenge\":\"Jy9y-s9URR9zDUUN4zUuuVU8hOb3jrXtz2k44xYqdJI\",\"origin\":\"https://wallet.niaraglobal.com\",\"crossOrigin\":false}",
+      "authenticatorDataHex": "625d9fe7b44ea9fe11e3b6c8b9d512113a07bae38c5d81640cb5d9d143ec313a0500000001",
+      "expected": "client_data_malformed"
+    },
+    {
+      "name": "client-data-escaped-origin",
+      "description": "An escape in the origin string.",
+      "mode": "production",
+      "kind": "intent",
+      "signature": {
+        "scheme": "webauthn",
+        "publicKey": "AyagN6OL6nltBMDgdwugsdAfhLsEkxfiGmWpyip7B2G7",
+        "authenticatorData": "Yl2f57ROqf4R47bIudUSEToHuuOMXYFkDLXZ0UPsMToFAAAAAQ",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiSnk5eS1zOVVSUjl6RFVVTjR6VXV1VlU4aE9iM2pyWHR6Mms0NHhZcWRKSSIsIm9yaWdpbiI6Imh0dHBzOlwvXC93YWxsZXQubmlhcmFnbG9iYWwuY29tIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ",
+        "signature": "EVRsX4HPz71y_KU2VyuJJ66CINjst12QkV2qgGenRIYmTa9dY8HH3OkVSqr0G6ie5IyA8Kpq3TpYbDtftzgghQ"
+      },
+      "clientDataJSONText": "{\"type\":\"webauthn.get\",\"challenge\":\"Jy9y-s9URR9zDUUN4zUuuVU8hOb3jrXtz2k44xYqdJI\",\"origin\":\"https:\\/\\/wallet.niaraglobal.com\",\"crossOrigin\":false}",
+      "authenticatorDataHex": "625d9fe7b44ea9fe11e3b6c8b9d512113a07bae38c5d81640cb5d9d143ec313a0500000001",
+      "expected": "client_data_malformed"
+    },
+    {
+      "name": "client-data-escaped-member-name",
+      "description": "A member name written with an escape (\"typ\\u0065\").",
+      "mode": "production",
+      "kind": "intent",
+      "signature": {
+        "scheme": "webauthn",
+        "publicKey": "AyagN6OL6nltBMDgdwugsdAfhLsEkxfiGmWpyip7B2G7",
+        "authenticatorData": "Yl2f57ROqf4R47bIudUSEToHuuOMXYFkDLXZ0UPsMToFAAAAAQ",
+        "clientDataJSON": "eyJ0eXBcdTAwNjUiOiJ3ZWJhdXRobi5nZXQiLCJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiSnk5eS1zOVVSUjl6RFVVTjR6VXV1VlU4aE9iM2pyWHR6Mms0NHhZcWRKSSIsIm9yaWdpbiI6Imh0dHBzOi8vd2FsbGV0Lm5pYXJhZ2xvYmFsLmNvbSIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+        "signature": "PmBx9A-Qz9p6LPAyrN4I1LaDEXp2QrSJtKIv5haXf_ZZNl4HtDZ4W5QGfWkBwynimkarGHqYAUU8z_Q1xD5vRw"
+      },
+      "clientDataJSONText": "{\"typ\\u0065\":\"webauthn.get\",\"type\":\"webauthn.get\",\"challenge\":\"Jy9y-s9URR9zDUUN4zUuuVU8hOb3jrXtz2k44xYqdJI\",\"origin\":\"https://wallet.niaraglobal.com\",\"crossOrigin\":false}",
+      "authenticatorDataHex": "625d9fe7b44ea9fe11e3b6c8b9d512113a07bae38c5d81640cb5d9d143ec313a0500000001",
+      "expected": "client_data_malformed"
+    },
+    {
+      "name": "client-data-trailing-bytes",
+      "description": "Bytes after the object.",
+      "mode": "production",
+      "kind": "intent",
+      "signature": {
+        "scheme": "webauthn",
+        "publicKey": "AyagN6OL6nltBMDgdwugsdAfhLsEkxfiGmWpyip7B2G7",
+        "authenticatorData": "Yl2f57ROqf4R47bIudUSEToHuuOMXYFkDLXZ0UPsMToFAAAAAQ",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiSnk5eS1zOVVSUjl6RFVVTjR6VXV1VlU4aE9iM2pyWHR6Mms0NHhZcWRKSSIsIm9yaWdpbiI6Imh0dHBzOi8vd2FsbGV0Lm5pYXJhZ2xvYmFsLmNvbSIsImNyb3NzT3JpZ2luIjpmYWxzZX0geA",
+        "signature": "pDVIrXHOGxsdJEU4EWL7EsIaPZnPEzeJuL-Y4UNLhPhPxQvCPzwNXs-LSpxLcyjTfd_9Pj7NplPtX2_TpD8Ojg"
+      },
+      "clientDataJSONText": "{\"type\":\"webauthn.get\",\"challenge\":\"Jy9y-s9URR9zDUUN4zUuuVU8hOb3jrXtz2k44xYqdJI\",\"origin\":\"https://wallet.niaraglobal.com\",\"crossOrigin\":false} x",
+      "authenticatorDataHex": "625d9fe7b44ea9fe11e3b6c8b9d512113a07bae38c5d81640cb5d9d143ec313a0500000001",
+      "expected": "client_data_malformed"
+    },
+    {
+      "name": "client-data-crossorigin-string",
+      "description": "crossOrigin as a string (\"false\").",
+      "mode": "production",
+      "kind": "intent",
+      "signature": {
+        "scheme": "webauthn",
+        "publicKey": "AyagN6OL6nltBMDgdwugsdAfhLsEkxfiGmWpyip7B2G7",
+        "authenticatorData": "Yl2f57ROqf4R47bIudUSEToHuuOMXYFkDLXZ0UPsMToFAAAAAQ",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiSnk5eS1zOVVSUjl6RFVVTjR6VXV1VlU4aE9iM2pyWHR6Mms0NHhZcWRKSSIsIm9yaWdpbiI6Imh0dHBzOi8vd2FsbGV0Lm5pYXJhZ2xvYmFsLmNvbSIsImNyb3NzT3JpZ2luIjoiZmFsc2UifQ",
+        "signature": "Jn7e-b_hYg9496Z40JlCXWyTf1yBAS_3tySaeI9rSUlbGwNxagdDmPtiSDNpevITtoLLgX9061-nQdZfkKOMXg"
+      },
+      "clientDataJSONText": "{\"type\":\"webauthn.get\",\"challenge\":\"Jy9y-s9URR9zDUUN4zUuuVU8hOb3jrXtz2k44xYqdJI\",\"origin\":\"https://wallet.niaraglobal.com\",\"crossOrigin\":\"false\"}",
+      "authenticatorDataHex": "625d9fe7b44ea9fe11e3b6c8b9d512113a07bae38c5d81640cb5d9d143ec313a0500000001",
+      "expected": "client_data_malformed"
+    },
+    {
+      "name": "client-data-not-utf8",
+      "description": "An invalid UTF-8 byte in a skipped member.",
+      "mode": "production",
+      "kind": "intent",
+      "signature": {
+        "scheme": "webauthn",
+        "publicKey": "AyagN6OL6nltBMDgdwugsdAfhLsEkxfiGmWpyip7B2G7",
+        "authenticatorData": "Yl2f57ROqf4R47bIudUSEToHuuOMXYFkDLXZ0UPsMToFAAAAAQ",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiSnk5eS1zOVVSUjl6RFVVTjR6VXV1VlU4aE9iM2pyWHR6Mms0NHhZcWRKSSIsIm9yaWdpbiI6Imh0dHBzOi8vd2FsbGV0Lm5pYXJhZ2xvYmFsLmNvbSIsIngiOiL_In0",
+        "signature": "lp6HbcpqHRxLbqubuylKpdWAq7jaiF1ObBDqxJRcegx2dN5W8qrCEorI-8OwXT44eRSfwCk6S9M1ueGpcofROw"
+      },
+      "clientDataJSONText": null,
+      "authenticatorDataHex": "625d9fe7b44ea9fe11e3b6c8b9d512113a07bae38c5d81640cb5d9d143ec313a0500000001",
+      "expected": "client_data_malformed"
+    },
+    {
+      "name": "client-data-no-origin",
+      "description": "No origin member.",
+      "mode": "production",
+      "kind": "intent",
+      "signature": {
+        "scheme": "webauthn",
+        "publicKey": "AyagN6OL6nltBMDgdwugsdAfhLsEkxfiGmWpyip7B2G7",
+        "authenticatorData": "Yl2f57ROqf4R47bIudUSEToHuuOMXYFkDLXZ0UPsMToFAAAAAQ",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiSnk5eS1zOVVSUjl6RFVVTjR6VXV1VlU4aE9iM2pyWHR6Mms0NHhZcWRKSSJ9",
+        "signature": "bDjDrK33ynfF_AgWxyz0S-XcxRMEvO-6tqa9Khmkhb0PcJGa7pUG7hKGQcOWKsRiqoJIcKB5JNubPOKC1H0agQ"
+      },
+      "clientDataJSONText": "{\"type\":\"webauthn.get\",\"challenge\":\"Jy9y-s9URR9zDUUN4zUuuVU8hOb3jrXtz2k44xYqdJI\"}",
+      "authenticatorDataHex": "625d9fe7b44ea9fe11e3b6c8b9d512113a07bae38c5d81640cb5d9d143ec313a0500000001",
+      "expected": "client_data_malformed"
+    },
+    {
+      "name": "format-uncompressed-key",
+      "description": "A 65-byte uncompressed key: keys are compressed (33 bytes), as the wallet stores them.",
+      "mode": "production",
+      "kind": "intent",
+      "signature": {
+        "scheme": "webauthn",
+        "publicKey": "BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "authenticatorData": "Yl2f57ROqf4R47bIudUSEToHuuOMXYFkDLXZ0UPsMToFAAAAAQ",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiSnk5eS1zOVVSUjl6RFVVTjR6VXV1VlU4aE9iM2pyWHR6Mms0NHhZcWRKSSIsIm9yaWdpbiI6Imh0dHBzOi8vd2FsbGV0Lm5pYXJhZ2xvYmFsLmNvbSIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+        "signature": "lSIWeSq__ZB9iodRB09MRFDoOo5hrrk4hdDE-aWILqAC-YItxKSHV6R8vNmH5lOaj11LfoSGlB48D-4jfXov0A"
+      },
+      "clientDataJSONText": "{\"type\":\"webauthn.get\",\"challenge\":\"Jy9y-s9URR9zDUUN4zUuuVU8hOb3jrXtz2k44xYqdJI\",\"origin\":\"https://wallet.niaraglobal.com\",\"crossOrigin\":false}",
+      "authenticatorDataHex": "625d9fe7b44ea9fe11e3b6c8b9d512113a07bae38c5d81640cb5d9d143ec313a0500000001",
+      "expected": "invalid_signature_format"
+    },
+    {
+      "name": "format-der-signature",
+      "description": "A DER signature as the authenticator returns it: the client sends raw r || s (64 bytes).",
+      "mode": "production",
+      "kind": "intent",
+      "signature": {
+        "scheme": "webauthn",
+        "publicKey": "AyagN6OL6nltBMDgdwugsdAfhLsEkxfiGmWpyip7B2G7",
+        "authenticatorData": "Yl2f57ROqf4R47bIudUSEToHuuOMXYFkDLXZ0UPsMToFAAAAAQ",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiSnk5eS1zOVVSUjl6RFVVTjR6VXV1VlU4aE9iM2pyWHR6Mms0NHhZcWRKSSIsIm9yaWdpbiI6Imh0dHBzOi8vd2FsbGV0Lm5pYXJhZ2xvYmFsLmNvbSIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+        "signature": "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA"
+      },
+      "clientDataJSONText": "{\"type\":\"webauthn.get\",\"challenge\":\"Jy9y-s9URR9zDUUN4zUuuVU8hOb3jrXtz2k44xYqdJI\",\"origin\":\"https://wallet.niaraglobal.com\",\"crossOrigin\":false}",
+      "authenticatorDataHex": "625d9fe7b44ea9fe11e3b6c8b9d512113a07bae38c5d81640cb5d9d143ec313a0500000001",
+      "expected": "invalid_signature_format"
+    },
+    {
+      "name": "format-padded-base64url",
+      "description": "Padded base64url.",
+      "mode": "production",
+      "kind": "intent",
+      "signature": {
+        "scheme": "webauthn",
+        "publicKey": "AyagN6OL6nltBMDgdwugsdAfhLsEkxfiGmWpyip7B2G7",
+        "authenticatorData": "Yl2f57ROqf4R47bIudUSEToHuuOMXYFkDLXZ0UPsMToFAAAAAQ",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiSnk5eS1zOVVSUjl6RFVVTjR6VXV1VlU4aE9iM2pyWHR6Mms0NHhZcWRKSSIsIm9yaWdpbiI6Imh0dHBzOi8vd2FsbGV0Lm5pYXJhZ2xvYmFsLmNvbSIsImNyb3NzT3JpZ2luIjpmYWxzZX0=",
+        "signature": "lSIWeSq__ZB9iodRB09MRFDoOo5hrrk4hdDE-aWILqAC-YItxKSHV6R8vNmH5lOaj11LfoSGlB48D-4jfXov0A"
+      },
+      "clientDataJSONText": "{\"type\":\"webauthn.get\",\"challenge\":\"Jy9y-s9URR9zDUUN4zUuuVU8hOb3jrXtz2k44xYqdJI\",\"origin\":\"https://wallet.niaraglobal.com\",\"crossOrigin\":false}",
+      "authenticatorDataHex": "625d9fe7b44ea9fe11e3b6c8b9d512113a07bae38c5d81640cb5d9d143ec313a0500000001",
+      "expected": "invalid_signature_format"
+    },
+    {
+      "name": "format-unknown-member",
+      "description": "An unknown member in the signature object.",
+      "mode": "production",
+      "kind": "intent",
+      "signature": {
+        "scheme": "webauthn",
+        "publicKey": "AyagN6OL6nltBMDgdwugsdAfhLsEkxfiGmWpyip7B2G7",
+        "authenticatorData": "Yl2f57ROqf4R47bIudUSEToHuuOMXYFkDLXZ0UPsMToFAAAAAQ",
+        "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiSnk5eS1zOVVSUjl6RFVVTjR6VXV1VlU4aE9iM2pyWHR6Mms0NHhZcWRKSSIsIm9yaWdpbiI6Imh0dHBzOi8vd2FsbGV0Lm5pYXJhZ2xvYmFsLmNvbSIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+        "signature": "lSIWeSq__ZB9iodRB09MRFDoOo5hrrk4hdDE-aWILqAC-YItxKSHV6R8vNmH5lOaj11LfoSGlB48D-4jfXov0A",
+        "credentialId": "AAAA"
+      },
+      "clientDataJSONText": "{\"type\":\"webauthn.get\",\"challenge\":\"Jy9y-s9URR9zDUUN4zUuuVU8hOb3jrXtz2k44xYqdJI\",\"origin\":\"https://wallet.niaraglobal.com\",\"crossOrigin\":false}",
+      "authenticatorDataHex": "625d9fe7b44ea9fe11e3b6c8b9d512113a07bae38c5d81640cb5d9d143ec313a0500000001",
+      "expected": "invalid_signature_format"
+    }
+  ]
+}

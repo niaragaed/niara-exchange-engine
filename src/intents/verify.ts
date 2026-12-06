@@ -5,6 +5,15 @@ import { verifyEvmIntent } from "./evm.ts";
 import { verifySolanaIntent } from "./solana.ts";
 import { IntentError, displayQuantityOf, timeInForceOf, type IntentErrorCode, type OrderIntent } from "./types.ts";
 import { validateIntent } from "./validate.ts";
+import { webauthnIntentChallenge } from "./solana.ts";
+import {
+  PRODUCTION_WEBAUTHN_ORIGINS,
+  checkWebAuthnAssertion,
+  toBase64url,
+  type WebAuthnAssertion,
+  type WebAuthnOrigin,
+  type WebAuthnRule,
+} from "./webauthn.ts";
 
 /** Verifies `signature` over `intent` with the scheme of the intent's chain. */
 export async function verifyIntentSignature(intent: OrderIntent, signature: string): Promise<boolean> {
@@ -32,11 +41,25 @@ export type AdmissionRejectReason =
   | "wrong_payment_asset"
   | "expired"
   | "expiry_too_far"
-  | "bad_signature";
+  | "bad_signature"
+  | "webauthn_not_supported"
+  | "webauthn_rejected";
+
+/** How an order intent was signed (`orders.signature_scheme`). */
+export type SignatureScheme = "ed25519" | "eip712" | "webauthn";
 
 export type AdmissionResult =
-  | { ok: true; intent: OrderIntent; signature: string; order: OrderInput }
-  | { ok: false; reason: AdmissionRejectReason; detail: string };
+  | {
+      ok: true;
+      intent: OrderIntent;
+      /** The signature as stored (`orders.intent_signature`): a WebAuthn one as base64url r || s. */
+      signature: string;
+      scheme: SignatureScheme;
+      /** A passkey's assertion, whose key the caller must find among the wallet's devices. */
+      webauthn?: WebAuthnAssertion;
+      order: OrderInput;
+    }
+  | { ok: false; reason: AdmissionRejectReason; detail: string; rule?: WebAuthnRule };
 
 /**
  * The server-side gate in front of `orders` (the only way an order enters): checks the
@@ -47,10 +70,13 @@ export type AdmissionResult =
  */
 export async function admitOrderIntent(args: {
   intent: OrderIntent;
-  signature: string;
+  /** A wallet signature (base58 ed25519, 0x EIP-712), or a Niara Wallet passkey's assertion. */
+  signature: string | WebAuthnAssertion;
   orderId: string;
   now: number;
   chain: ChainConfig;
+  /** Accepted WebAuthn origins (production ones by default). */
+  webauthnOrigins?: readonly WebAuthnOrigin[];
 }): Promise<AdmissionResult> {
   const reject = (reason: AdmissionRejectReason, detail: string): AdmissionResult => ({ ok: false, reason, detail });
   let intent: OrderIntent;
@@ -76,18 +102,28 @@ export async function admitOrderIntent(args: {
   if (intent.expiresAt > now + chain.maxIntentValiditySecs) {
     return reject("expiry_too_far", `expiresAt is more than ${chain.maxIntentValiditySecs} s ahead`);
   }
-  let valid: boolean;
-  try {
-    valid = await verifyIntentSignature(intent, args.signature);
-  } catch (e) {
-    if (e instanceof IntentError) return reject(e.code, e.message);
-    throw e;
+  const kind = CHAINS[intent.chain].kind;
+  let signed: { signature: string; scheme: SignatureScheme; webauthn?: WebAuthnAssertion };
+  if (typeof args.signature !== "string") {
+    if (kind !== "solana") return reject("webauthn_not_supported", "passkey (WebAuthn) signatures are accepted on Solana only");
+    const rule = checkWebAuthnAssertion(args.signature, webauthnIntentChallenge(intent), args.webauthnOrigins ?? PRODUCTION_WEBAUTHN_ORIGINS);
+    if (rule !== null) return { ok: false, reason: "webauthn_rejected", detail: `passkey assertion refused: ${rule}`, rule };
+    signed = { signature: toBase64url(args.signature.signature), scheme: "webauthn", webauthn: args.signature };
+  } else {
+    let valid: boolean;
+    try {
+      valid = await verifyIntentSignature(intent, args.signature);
+    } catch (e) {
+      if (e instanceof IntentError) return reject(e.code, e.message);
+      throw e;
+    }
+    if (!valid) return reject("bad_signature", "signature does not match the wallet and intent");
+    signed = { signature: args.signature, scheme: kind === "solana" ? "ed25519" : "eip712" };
   }
-  if (!valid) return reject("bad_signature", "signature does not match the wallet and intent");
   return {
     ok: true,
     intent,
-    signature: args.signature,
+    ...signed,
     order: {
       id: args.orderId,
       chain: intent.chain,

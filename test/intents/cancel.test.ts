@@ -166,10 +166,9 @@ describe("cancellation parsing", () => {
 describe("admitCancelIntent", () => {
   it("admits a valid Solana and a valid EVM cancellation", async () => {
     const s = cancelOf(solanaIntent(alice.wallet));
-    expect(await admitCancelIntent({ cancel: s, signature: await alice.signCancel(s), chain: SOLANA })).toEqual({
-      ok: true,
-      cancel: s,
-    });
+    const signature = await alice.signCancel(s);
+    // The stored signature is exactly what the wallet sent.
+    expect(await admitCancelIntent({ cancel: s, signature, chain: SOLANA })).toEqual({ ok: true, cancel: s, signature });
     const e = cancelOf(evmIntent(evm.wallet));
     const r = await admitCancelIntent({ cancel: e, signature: await evm.signCancel(e), chain: BASE });
     expect(r.ok).toBe(true);
