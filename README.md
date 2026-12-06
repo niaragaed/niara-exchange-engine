@@ -62,6 +62,7 @@ The order service refuses to start while a migration it writes through is missin
 | `GET /v1/trades/:chain/:asset` | | Settled trades of a market (no wallets), for history and candles |
 | `GET /v1/markets` | | Chains (orders accepted? settlement enabled?) and their approved equity markets |
 | `GET /v1/books/:chain/:asset` | | Public book: price levels only |
+| `POST /v1/wallets/:wallet/passkeys/recheck` | (none) | Cancel a Niara wallet's live orders signed by a passkey no longer on it, read on-chain now; `{ cancelled: [ids] }`. No auth; 6/min per wallet, 30/min per IP; CORS also allows `https://wallet.niaraglobal.com` on this route only |
 | `GET /health` | | Liveness, with the testnet notice |
 
 **Order types.** Plain orders sign intent v2 (v1 is still accepted, as GTC),
@@ -84,6 +85,17 @@ which carries a `timeInForce`; icebergs sign v3 (below):
   hidden quantity: an iceberg's `quantity` and `remaining` are `null` there,
   with `displayQuantity` and `visibleQuantity` instead. The on-chain approval
   still covers, and shows, the whole remainder (see `docs/decisions.md`).
+
+**Coverage.** With `DELEGATE_CHECK` (on by default), an order is admitted only
+if its wallet's live orders, unsettled match legs and the new order on the
+mint it spends fit min(approved amount, balance) together: the SPL delegation
+to the vault authority (Solana), the Niara wallet's trading allowance
+(passkey orders) or the ERC-20 allowance to NiaraSettlement (EVM). A client
+approves the running total, not each order's amount alone. Every
+`SWEEP_SECS` (30) a sweep re-reads the chain: orders whose aggregate no
+longer fits become `stale`, newest first, and orders of a passkey removed
+from its wallet are cancelled (`passkey_removed`); at most
+`SWEEP_MAX_RPC_CALLS` (200) RPC requests per run.
 
 Lists page with `limit` and `before` (the `next` cursor of the previous page).
 Browsers may call the API only from the exact origins in `CORS_ORIGINS`.
@@ -323,7 +335,9 @@ EVM entry point checks the node's chain id; ABIs are vendored in
   node's estimate times the chain's multiplier (Base 1.3, Robinhood 2, Tempo
   2 with the fee paid in pathUSD as a Tempo `0x76` transaction; HyperEVM
   legacy pricing). `matchId` is the match UUID's 16 bytes.
-- **Allowance check** (the EVM delegate check): before matching and before
+- **Allowance check** (the EVM delegate check): at admission the wallet's
+  orders and unsettled legs on a token must fit its allowance to
+  NiaraSettlement and its balance together; before matching and before
   settling, each side must have approved NiaraSettlement for, and hold, its
   leg (sellers the asset, buyers mockUSDT). An uncovered resting order is
   marked `stale`.

@@ -399,15 +399,19 @@ optional peer chain; `vite` and `@types/node` are pinned directly instead.
 - **Delegate check (spec §3.5), both legs.** `settle` moves both legs
   through the vault PDA, so a sell order is covered by its asset account
   (delegate = vault, delegated and balance ≥ remaining) and a buy order by
-  its USDT account (≥ remaining / lot × limit price). Before matching: the
-  new order is refused if uncovered (422 `delegate_not_covered`); the resting
+  its USDT account (≥ remaining / lot × limit price). At admission (E4a2):
+  the new order, its wallet's live orders and unsettled match legs on the
+  same mint must fit min(delegated, balance) together (422
+  `allowance_not_covered` / `allowance_exceeded` / `balance_too_low`; this
+  replaced the per-order `delegate_not_covered`). Before matching: the resting
   orders it would cross are checked best first until enough covered quantity
   is found, and uncovered ones are marked `stale` in the same transaction as
   the placement. If the chain cannot be read the order is refused (503), not
   matched unchecked. Before settling: the worker checks the match's two
-  needs; an uncovered order is marked stale and the match fails. The check is
-  per order: aggregate approvals across several orders of one wallet are not
-  summed.
+  needs; an uncovered order is marked stale and the match fails. The checks
+  before matching and settling are per order (one maker, one leg); the
+  aggregate is checked at admission and by the sweep (`SWEEP_SECS`: newest
+  orders stale first until the rest fits).
 - **Worker.** In the order service process (the advisory lock makes it the
   only one). Oldest match first (`pending`, or `settling` after a crash). Per
   match: (1) already settled on-chain? confirm, send nothing (this comes
@@ -795,8 +799,6 @@ wallet's own orders belongs with the mainnet sign-in above.
   automatically (an operator or the wallets decide).
 - A stale order never returns to the book (spec §5 allows
   `stale → open`); its wallet can cancel it and place a new one.
-- Aggregate delegations: several open orders of one wallet on one mint are
-  each checked against the whole delegation, not against their sum.
 - The engine keeps every order it has seen since start in memory (terminal
   ones too); fine for testnet volumes, to prune before real traffic.
 - The match ids made before a restart are not reloaded into the engine's

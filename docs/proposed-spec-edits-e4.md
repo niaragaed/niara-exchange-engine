@@ -1,11 +1,17 @@
-# Proposed spec edits: passkey-signed orders (E4a)
+# Proposed spec edits: passkey-signed orders (E4a) and aggregate coverage (E4a2)
 
 For `niara-exchange-solana/EXCHANGE-MULTICHAIN-DESIGN.md`, which is edited only in that
 repo. Founder decisions W1-W9 of 2026-12-06 (`docs/wallet-settlement-design.md` §6.4, §7).
-The engine side is built in `niara-exchange-engine` (commits bfd33fe, 16c190e, 3ce6a48,
-f48c0d9, e5ef485). The exact bytes and rules are in `docs/webauthn-intent-spec.md`, with
-the vectors in `docs/webauthn-intent-vectors.json`. Line numbers refer to the spec as of
-2026-12-06. Each edit gives the text to add or replace. TESTNET ONLY throughout.
+The engine side is built in `niara-exchange-engine` (E4a: commits bfd33fe, 16c190e,
+3ce6a48, f48c0d9, e5ef485; E4a2: 4b94835 aggregate coverage for every scheme, 159e216
+passkey re-check endpoint, a717e72 periodic sweep). The exact bytes and rules are in
+`docs/webauthn-intent-spec.md`, with the vectors in `docs/webauthn-intent-vectors.json`.
+Line numbers refer to the spec as of 2026-12-06. Each edit gives the text to add or
+replace. TESTNET ONLY throughout.
+
+E4a2 closes the "aggregate delegations are not summed" gap for every scheme (Edits 1, 2,
+10, 11, 12) and adds two ways to take a removed passkey's orders out of the book (Edit 6)
+and a sweep for coverage that drifts after admission (Edit 12).
 
 ---
 
@@ -29,17 +35,81 @@ Add a bullet:
 >   `balance_too_low`. Before settling, the worker reads the record and the token account
 >   again (never cached). The record must still be valid `SETTLE_DEADLINE_MARGIN_SECS`
 >   from now, and the leg must be covered; otherwise the match fails with that side at
->   fault. Orders signed by browser wallets (ed25519, EIP-712) keep the per-order check
->   above, because the site approves each order's exact amount.
+>   fault. The sum is the same for every scheme (the aggregate coverage bullet above,
+>   Edit 2); what Niara wallets add is the record and its expiry.
 
-### Edit 2: "Aggregate delegations are not summed (known gap)" (line ~424)
+### Edit 2: "Aggregate delegations are not summed (known gap)" (line ~422)
 
-Replace the bullet's first sentence with:
+Replace the whole bullet (the gap is closed) with:
 
-> - **Aggregate delegations are not summed for browser wallets (known gap).** The check
->   is per order for ed25519 and EIP-712 orders: ...
+> - **Aggregate coverage at admission (all schemes).** One token account has one
+>   delegate and one ERC-20 allowance has one spender, so all of a wallet's orders on a
+>   mint draw on the same approval. A new order is admitted only if, for its chain, its
+>   wallet and the mint it spends (a sell: the asset; a buy: the payment asset), the
+>   needs of the wallet's live orders (open, partially filled) on that mint, plus its
+>   unsettled match legs on it (`pending`, `settling`), plus the new order's need, are at
+>   most **min(delegated amount, balance)**. The approval read on-chain is, for Solana
+>   ed25519 orders, the SPL delegation of the wallet's associated token account to the
+>   vault authority (`84kn8YgJXxTVSRkBuNXLtxmeHDUiBMSSVzfgqzGmuu8U` for the devnet
+>   program; classic `approve` has no expiry); for Solana `webauthn` orders, the Niara
+>   wallet's trading allowance (Edit 1, with expiry); for EVM `eip712` orders,
+>   `allowance(wallet, NiaraSettlement)` and `balanceOf(wallet)`. The book and the
+>   database are read before the chain, under the service's single mutex, so a settlement
+>   landing in between is counted twice (refused), never missed. Refusals (422):
+>   `allowance_not_covered` (no token account, frozen, another delegate or none, unknown
+>   mint or token, or for Niara wallets no valid delegation record), `allowance_exceeded`
+>   (the sum is above the delegated amount or allowance), `balance_too_low` (the sum is
+>   above the balance), `allowance_expired` and `allowance_expires_first` (Niara wallets
+>   only); 503 `chain_unavailable` when the chain cannot be read. Behind
+>   `DELEGATE_CHECK`. Orders already resting when this ships are not cancelled; new
+>   admissions count them, and the sweep (Edit 12) stales the newest of an over-committed
+>   wallet. Without it, a wallet could open N orders each covered alone but not together:
+>   the book showed liquidity that could not settle, and each failed match reversed an
+>   innocent counterparty.
 
-(The rest of the bullet is unchanged. Niara wallets are summed, as in Edit 1.)
+### Edit 10: "When the service checks" bullet (line ~413)
+
+Replace "Before matching, it checks the new order (refused with `delegate_not_covered` if
+uncovered)" with:
+
+> At admission, it checks the new order together with its wallet's other orders and
+> unsettled matches on the same mint (aggregate coverage, below; refusals
+> `allowance_not_covered`, `allowance_exceeded`, `balance_too_low`, ...). Before
+> matching, it checks
+
+(The rest of the bullet is unchanged: the resting orders it would cross are still
+checked one by one, and the worker still checks both legs before settling.)
+
+### Edit 11: "IOC and market orders approve their cap" bullet (line ~399)
+
+Replace "The unused allowance is **not reused**: each order approves exactly its own
+amount, and an approval **replaces** the previous one (SPL `approve`, ERC-20 `approve`),
+so what an IOC left unused (...) is overwritten by the next order's approval instead of
+carried over." with:
+
+> An approval **replaces** the previous one (SPL `approve`, ERC-20 `approve`), and all of
+> a wallet's orders on a mint share it, so a client approves the **running total**: the
+> needs of the wallet's live orders on the mint, plus its unsettled match legs on it,
+> plus the new order's need (aggregate coverage, below). Approving only the new order's
+> amount would uncover the others, and the new order is then refused
+> (`allowance_exceeded`). What an IOC left unused is released when it ends, because it
+> no longer counts in the total.
+
+### Edit 12: new bullet after the Niara wallets bullet (Edit 1)
+
+> - **Coverage drift and removed passkeys: the sweep.** Every `SWEEP_SECS` (30 by
+>   default, 10 to 300) the service re-reads the chain. (a) For each (chain, wallet,
+>   mint) with resting orders it recomputes the aggregate above; if it no longer fits
+>   (delegation revoked, allowance expired, balance moved), orders become `stale`
+>   (reason `stale`) **from the newest to the oldest** (highest order sequence first)
+>   until the rest fits; a revoked or expired approval stales them all. Unsettled matches
+>   are not touched: the worker's re-check before settlement handles them. (b) The
+>   wallets with live passkey-signed orders are read in batches of at most 100 (one
+>   `getMultipleAccounts` each), and the orders of a passkey that is no longer a device
+>   are cancelled (`passkey_removed`, §3.6). A chain read that fails changes nothing for
+>   that wallet. One run makes at most `SWEEP_MAX_RPC_CALLS` (200 by default) RPC
+>   requests; at the cap it stops and logs it, and the next run carries on where it
+>   stopped.
 
 ---
 
@@ -118,6 +188,21 @@ Append:
 > settlement it reads the wallet on-chain and never trusts a cached answer; if the key is
 > gone, nothing is sent and the match fails with that side at fault.
 >
+> Two more paths keep a removed passkey's orders out of the book. **On request:** after
+> removing a passkey, the Niara Wallet app calls `POST
+> /v1/wallets/:wallet/passkeys/recheck` (no body, no auth: the engine trusts only the
+> chain). If the wallet has no live passkey-signed orders the answer is `200
+> {"cancelled": []}` without any chain read. Otherwise the engine reads the wallet's
+> devices now (commitment `confirmed`, bypassing and then dropping its admission cache
+> for the wallet), cancels every live order whose signer is no longer a device, and
+> answers `200 {"cancelled": [order ids]}`; `503 chain_unavailable` if the read fails
+> (nothing cancelled), `400 invalid_wallet` for a non-base58 address. Limits: 6 per
+> minute per wallet and 30 per minute per client IP, `429` with `Retry-After`. Only this
+> route allows the origin `https://wallet.niaraglobal.com` (CORS). **Periodically:** the
+> sweep (§3.5) does the same for every wallet with live passkey orders. In both, the
+> orders are read before the chain, so an order signed by a passkey added in between is
+> never cancelled.
+>
 > The wire form, the verifier's rule codes and test vectors (a worked example included)
 > are in `niara-exchange-engine/docs/webauthn-intent-spec.md` and
 > `docs/webauthn-intent-vectors.json`.
@@ -169,3 +254,11 @@ Replace it with:
 >   raise or renew it when an order is refused with `allowance_exceeded`,
 >   `allowance_expires_first` or `allowance_expired`. It never sends an order that expires
 >   after the allowance on its mint.
+>
+> - Browser wallets (Phantom etc., EVM wallets): before signing an order, the site
+>   approves the wallet's **running total** on the mint the order spends (its live
+>   orders' needs, its unsettled match legs and the new order's need; §3.5), not the new
+>   order's amount alone. It reads the live orders from `GET /v1/orders` and the
+>   unsettled matches from `GET /v1/matches`. A refusal `allowance_exceeded` means
+>   "approve more"; `balance_too_low` means the wallet holds less than its open orders
+>   need together.

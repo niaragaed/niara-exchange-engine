@@ -256,8 +256,22 @@ partially filled or stale, with reason `passkey_removed` (no wallet signature:
   the innocent side re-enters it, so it cannot match one of them again. An RPC error is
   retried, never taken as a removal.
 
-A resting order of a removed passkey that neither path reaches stays in the book until a
-match with it reaches the worker (which then fails that match as above) or it expires.
+Two more paths reach a removed passkey's resting orders without waiting for a match:
+
+- **On request** (`POST /v1/wallets/:wallet/passkeys/recheck`, no body, no auth): the
+  wallet app calls it after removing a passkey. No live passkey orders: `200
+  {"cancelled": []}` without reading the chain. Otherwise the wallet is read on-chain now
+  (`confirmed`; the admission cache is bypassed, then dropped for the wallet) and its live
+  orders signed by a passkey that is no longer a device are cancelled: `200 {"cancelled":
+  [order ids]}`. `503 chain_unavailable` if the read fails (nothing cancelled). At most 6
+  per minute per wallet and 30 per minute per client IP (429 with Retry-After). CORS
+  allows `https://wallet.niaraglobal.com` on this route only.
+- **The sweep** (every `SWEEP_SECS`, 30 by default): every wallet with live passkey
+  orders is read (up to 100 per `getMultipleAccounts`), and the same orders are cancelled.
+  A failed read changes nothing.
+
+In both, the orders are read from the database before the chain, so an order signed by a
+passkey added in between is never cancelled.
 
 Stored with the order (migration `20261206120000_webauthn_signatures`):
 `orders.signature_scheme = 'webauthn'`, `orders.signer_public_key` (the signing passkey),
@@ -284,7 +298,7 @@ payment asset):
 | `expires_at > now` | 422 `allowance_expired` |
 | `expires_at >= order.expiresAt`: a resting order never outlives its allowance | 422 `allowance_expires_first` |
 | W7: the needs of the wallet's open orders on this mint (engine) + its unsettled match legs on it (`pending` or `settling`) + this order's need `<=` the token account's delegated amount | 422 `allowance_exceeded` |
-| This order's need `<=` the token account's balance | 422 `balance_too_low` |
+| The same sum `<=` the token account's balance | 422 `balance_too_low` |
 | The chain cannot be read | 503 `chain_unavailable` |
 
 An order's need is what `settle` may still pull for it: a sell, its remaining quantity;
@@ -295,9 +309,8 @@ settled match is no longer counted, and an unsettled one is. The book and the da
 read before the chain, so a settlement landing in between is counted twice (refused), never
 missed. A wallet's orders on other mints are not counted against this one.
 
-The balance is checked per order, not in aggregate: a balance short of all open orders
-together is the per-order delegate check's case (spec §3.5), handled when a match is made
-and before it settles.
+The balance is checked in aggregate too (E4a2): the sum must fit min(delegated amount,
+balance).
 
 **Before each settlement** (`SettlementWorker`), for each side whose order is
 passkey-signed, the record and token account are read again (never cached): the record
@@ -305,9 +318,13 @@ must still be valid `SETTLE_DEADLINE_MARGIN_SECS` from now, and the delegated am
 balance must cover that leg. Otherwise the match fails with that side at fault (spec §3.5;
 the innocent side's quantity returns to the book); an RPC error is retried.
 
-Orders signed with ed25519 (browser wallets) keep the per-order delegate check: the site
-approves the exact amount of each order, so an aggregate check would refuse their second
-open order.
+Orders signed with ed25519 and EIP-712 are summed the same way (E4a2), against the SPL
+delegation to the vault authority or the ERC-20 allowance to NiaraSettlement, which have
+no expiry. The site must therefore approve the running total of a wallet's orders on a
+mint, not each order's amount alone (an approval replaces the previous one).
+
+**After admission** the sweep (every `SWEEP_SECS`) recomputes each (chain, wallet, mint)
+aggregate; when it no longer fits, the newest orders become `stale` until the rest fits.
 
 **What the wallet app and the site must do (E4b, E4c):** approve, per mint, enough for all
 the open orders the user means to keep, and renew before `expires_at`; sign each order
