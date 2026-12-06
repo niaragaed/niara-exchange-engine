@@ -3,9 +3,10 @@ import { CHAINS, type ChainId } from "../chains.ts";
 import type { Database } from "../db/database.ts";
 import { addSettledQuantity, asServiceRole } from "../db/repository.ts";
 import { nextMatchToSettle, setMatchStatus, writeSettlement, type MatchToSettle } from "../db/settlements.ts";
+import { allowanceShortfall, type AllowanceReader } from "../solana/allowance.ts";
 import type { MatchFault } from "../engine/engine.ts";
 import type { Match } from "../engine/types.ts";
-import { matchNeeds, type CoverageChecker } from "../solana/coverage.ts";
+import { matchNeeds, type CoverageChecker, type CoverageNeed } from "../solana/coverage.ts";
 import { SettlementFailure } from "../adapters/failure.ts";
 import { EVM_COVERAGE_ERRORS } from "../evm/errors.ts";
 
@@ -26,7 +27,9 @@ import { EVM_COVERAGE_ERRORS } from "../evm/errors.ts";
  * 2. fails it if `expires_at` has passed, or is too close to land a transaction before
  *    it (spec §2: a match never settles after `expiresAt`);
  * 3. checks both legs' on-chain delegations (Solana) or allowances (EVM) and balances
- *    (spec §3.5): if one does not cover the match, the match fails with that side at fault;
+ *    (spec §3.5), and for a passkey-signed order its wallet's trading allowance (W5, W7:
+ *    the delegation record must not expire before the transaction can land): if one does
+ *    not cover the match, the match fails with that side at fault;
  * 4. sets `settling`, records the attempt, and calls the chain adapter, which reports the
  *    tx hash as soon as it is sent (stored at once with the `submitted` row);
  * 5. records the outcome: `settled` + `confirmed` with the tx hash (and the match's
@@ -48,6 +51,12 @@ export interface WorkerOptions {
   db: Database;
   adapters: Partial<Record<ChainId, SettlementAdapter>>;
   coverage?: Partial<Record<ChainId, CoverageChecker>>;
+  /**
+   * Niara wallets' trading allowances (Solana), re-read before every settlement of a
+   * passkey-signed order's leg: the delegation record must still be valid
+   * `deadlineMarginSecs` from now, and the delegated amount and balance must cover the leg.
+   */
+  niaraAllowances?: AllowanceReader;
   /** OrderService.failMatch: fails the match and returns the innocent side's quantity. */
   failMatch: (failed: { match: Match; fault: MatchFault; reason: string; attempts: number }) => Promise<{ status: number }>;
   /** Unix seconds. */
@@ -194,7 +203,7 @@ export class SettlementWorker {
         }
 
         // 4. Both legs still delegated and funded (spec §3.5).
-        const uncovered = await this.uncovered(match);
+        const uncovered = await this.uncovered(next);
         if (uncovered) {
           return this.fail(match, attempts, `delegation no longer covers the match (${uncovered.why})`, uncovered.fault, "coverage");
         }
@@ -238,7 +247,7 @@ export class SettlementWorker {
               failure.errorName === "InsufficientDelegation" ||
               (failure.errorName !== undefined && EVM_COVERAGE_ERRORS.has(failure.errorName)) ||
               /insufficient funds/i.test(lastError);
-            const uncovered = aboutCoverage ? await this.uncovered(match).catch(() => null) : null;
+            const uncovered = aboutCoverage ? await this.uncovered(next).catch(() => null) : null;
             const failedHash = previous?.txHash ?? null;
             previous = null; // it landed and failed, or was never sent: final
             return this.fail(match, attempts, lastError, uncovered?.fault ?? "none", failure.kind, failedHash);
@@ -347,12 +356,29 @@ export class SettlementWorker {
     return this.fail(match, attempts, `gave up after ${attempts} attempts: ${lastError}`, "none", "transient");
   }
 
-  /** The side(s) whose on-chain delegation or balance does not cover the match, if any. */
-  private async uncovered(match: Match): Promise<{ fault: "seller" | "buyer" | "both"; why: string } | null> {
+  /**
+   * The side(s) whose on-chain delegation, trading allowance (passkey-signed orders) or
+   * balance does not cover the match, if any. Throws on RPC trouble (retried).
+   */
+  private async uncovered({ match, signers }: MatchToSettle): Promise<{ fault: "seller" | "buyer" | "both"; why: string } | null> {
     const checker = this.o.coverage?.[match.chain];
-    if (!checker) return null;
     const needs = matchNeeds(match);
-    const [seller, buyer] = await checker.check([needs.seller, needs.buyer]);
+    let [seller, buyer] = checker ? await checker.check([needs.seller, needs.buyer]) : [null, null];
+    // W5/W7 at settlement: the leg is what this transaction pulls; the allowance must stay
+    // valid until it lands. (The other open orders' aggregate is not this match's concern:
+    // it was checked when each order was admitted.)
+    const allowances = this.o.niaraAllowances;
+    if (allowances) {
+      const now = this.o.clock();
+      const check = async (n: CoverageNeed): Promise<string | null> => {
+        const a = await allowances.read(n.wallet, n.mint);
+        if (!a.ok) return a.reason;
+        const short = allowanceShortfall(a, { now, validUntil: now + this.o.deadlineMarginSecs, total: n.amount, own: n.amount });
+        return short && `${short.code}: ${short.detail}`;
+      };
+      if (!seller && signers.seller.scheme === "webauthn") seller = await check(needs.seller);
+      if (!buyer && signers.buyer.scheme === "webauthn") buyer = await check(needs.buyer);
+    }
     if (!seller && !buyer) return null;
     const why = [seller && `seller: ${seller}`, buyer && `buyer: ${buyer}`].filter(Boolean).join("; ");
     return { fault: seller && buyer ? "both" : seller ? "seller" : "buyer", why };

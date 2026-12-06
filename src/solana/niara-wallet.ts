@@ -121,6 +121,61 @@ export function niaraWalletDirectory(
   };
 }
 
+// ---------------------------------------------------------------------------
+// Delegation records (D3): the trading allowance of a wallet's token account
+// ---------------------------------------------------------------------------
+
+/**
+ * sha256("account:Delegation")[0..8] (niara-wallet `app/src/lib/accounts.ts`; the IDL at
+ * 0045946 does not list the Delegation account yet). Layout (state.rs `Delegation`, 194
+ * bytes): version u8, wallet, token_account, mint, delegate (32 each), amount u64,
+ * expires_at i64, approved_at i64, rent_payer [32], bump u8.
+ */
+export const DELEGATION_DISCRIMINATOR = Uint8Array.from([0xed, 0x5a, 0x8c, 0x9f, 0x7c, 0xff, 0xf3, 0x50]);
+export const DELEGATION_SIZE = 194;
+
+export interface DelegationRecord {
+  version: number;
+  wallet: PublicKey;
+  tokenAccount: PublicKey;
+  mint: PublicKey;
+  delegate: PublicKey;
+  /** Approved amount (base units); the token account's delegated amount goes down as it is spent. */
+  amount: bigint;
+  /** Unix seconds: after it, anyone may revoke the delegate (`expire_delegation`). */
+  expiresAt: number;
+  approvedAt: number;
+  bump: number;
+}
+
+export function decodeDelegationRecord(data: Uint8Array): DelegationRecord {
+  if (data.length !== DELEGATION_SIZE) throw new RangeError("not a Delegation account: size");
+  if (!equalBytes(data.subarray(0, 8), DELEGATION_DISCRIMINATOR)) throw new RangeError("not a Delegation account: discriminator");
+  const dv = new DataView(data.buffer, data.byteOffset, data.length);
+  const key = (at: number) => new PublicKey(data.subarray(at, at + 32));
+  return {
+    version: data[8]!,
+    wallet: key(9),
+    tokenAccount: key(41),
+    mint: key(73),
+    delegate: key(105),
+    amount: dv.getBigUint64(137, true),
+    expiresAt: Number(dv.getBigInt64(145, true)),
+    approvedAt: Number(dv.getBigInt64(153, true)),
+    bump: data[193]!,
+  };
+}
+
+/** The delegation record PDA: ["delegation", wallet, mint, delegate] under niara_wallet. */
+export function delegationRecordAddress(
+  wallet: PublicKey,
+  mint: PublicKey,
+  delegate: PublicKey,
+  programId: PublicKey = NIARA_WALLET_PROGRAM_ID,
+): PublicKey {
+  return PublicKey.findProgramAddressSync([new TextEncoder().encode("delegation"), wallet.toBytes(), mint.toBytes(), delegate.toBytes()], programId)[0];
+}
+
 /** True when `key` is one of `passkeys`. */
 export function hasPasskey(passkeys: readonly Uint8Array[], key: Uint8Array): boolean {
   return passkeys.some((p) => equalBytes(p, key));

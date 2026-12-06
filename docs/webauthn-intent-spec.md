@@ -243,3 +243,53 @@ Stored with the order (migration `20261206120000_webauthn_signatures`):
 `orders.intent_signature` = base64url of `r || s`, and the whole assertion in
 `webauthn_assertions` (purpose `intent`; a cancellation's under purpose `cancel`, with
 `orders.cancel_signature`), enough to verify each signature again.
+
+## 7. The trading allowance (W5, W7)
+
+A Niara wallet does not approve one order at a time: it grants one standing SPL
+delegation per mint to the exchange's vault authority (`ApproveDelegation`, decision D3),
+and the wallet program keeps a delegation record of it (`["delegation", wallet, mint,
+delegate]` under `niara_wallet`: amount, `expires_at`; 7 days by default, 30 at most,
+W5). Every passkey-signed order of the wallet on that mint draws on the same delegation.
+
+**At admission** (`src/solana/allowance.ts`, `OrderService.checkAllowance`), with the
+delegate checks on (`DELEGATE_CHECK`), for the order's mint (a sell: the asset; a buy: the
+payment asset):
+
+| Check | Refusal |
+|---|---|
+| The mint exists; the wallet's associated token account for it exists, is initialized and not frozen, and delegates to the vault authority (`84kn8YgJXxTVSRkBuNXLtxmeHDUiBMSSVzfgqzGmuu8U` for the devnet program) | 422 `allowance_not_covered` |
+| The delegation record exists, is owned by `niara_wallet`, has the `Delegation` discriminator and size (194 bytes), and names this wallet, mint, vault authority and token account | 422 `allowance_not_covered` |
+| `expires_at > now` | 422 `allowance_expired` |
+| `expires_at >= order.expiresAt`: a resting order never outlives its allowance | 422 `allowance_expires_first` |
+| W7: the needs of the wallet's open orders on this mint (engine) + its unsettled match legs on it (`pending` or `settling`) + this order's need `<=` the token account's delegated amount | 422 `allowance_exceeded` |
+| This order's need `<=` the token account's balance | 422 `balance_too_low` |
+| The chain cannot be read | 503 `chain_unavailable` |
+
+An order's need is what `settle` may still pull for it: a sell, its remaining quantity;
+a buy, `remaining / lotSize * limitPrice` (the most it can pay, fee included). A match leg's
+is its quantity (seller) or payment amount (buyer). The delegated amount is the token
+account's current `delegated_amount`, which goes down as settlements pull from it: so a
+settled match is no longer counted, and an unsettled one is. The book and the database are
+read before the chain, so a settlement landing in between is counted twice (refused), never
+missed. A wallet's orders on other mints are not counted against this one.
+
+The balance is checked per order, not in aggregate: a balance short of all open orders
+together is the per-order delegate check's case (spec §3.5), handled when a match is made
+and before it settles.
+
+**Before each settlement** (`SettlementWorker`), for each side whose order is
+passkey-signed, the record and token account are read again (never cached): the record
+must still be valid `SETTLE_DEADLINE_MARGIN_SECS` from now, and the delegated amount and
+balance must cover that leg. Otherwise the match fails with that side at fault (spec §3.5;
+the innocent side's quantity returns to the book); an RPC error is retried.
+
+Orders signed with ed25519 (browser wallets) keep the per-order delegate check: the site
+approves the exact amount of each order, so an aggregate check would refuse their second
+open order.
+
+**What the wallet app and the site must do (E4b, E4c):** approve, per mint, enough for all
+the open orders the user means to keep, and renew before `expires_at`; sign each order
+with `expiresAt <= expires_at` of the allowance on its mint (the app should cap the order's
+expiry to it); show `allowance_exceeded` as "raise the trading allowance" and
+`allowance_expires_first` / `allowance_expired` as "renew the trading allowance".

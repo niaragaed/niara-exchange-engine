@@ -1,19 +1,23 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import { PublicKey } from "@solana/web3.js";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { loadOrder, loadWebAuthnAssertions } from "../../src/db/repository.ts";
+import { addSettledQuantity, asServiceRole, loadOrder, loadWebAuthnAssertions } from "../../src/db/repository.ts";
+import { setMatchStatus } from "../../src/db/settlements.ts";
 import { randomMatchId } from "../../src/engine/random-id.ts";
 import { webauthnCancelChallenge } from "../../src/intents/cancel.ts";
 import { webauthnIntentChallenge } from "../../src/intents/solana.ts";
 import type { OrderIntent } from "../../src/intents/types.ts";
 import { toBase64url, webauthnOrigins, webauthnSignatureJson } from "../../src/intents/webauthn.ts";
+import { TOKEN_2022_PROGRAM_ID, pdas } from "../../src/solana/accounts.ts";
+import { niaraAllowanceReader } from "../../src/solana/allowance.ts";
 import { niaraWalletDirectory } from "../../src/solana/niara-wallet.ts";
 import { createApp } from "../../src/service/http.ts";
 import { OrderService, type OrderServiceDeps } from "../../src/service/order-service.ts";
 import { resetData, startPglite, type TestDb } from "../db/pglite.ts";
 import { DAY, SOL_ASSET, SOL_PROGRAM, SOL_USDT, cancelOf, solanaIntent, solanaSigner, type SolanaSigner } from "../intents/fixtures.ts";
 import { testPasskey, type AssertOptions, type TestPasskey } from "../intents/passkey.ts";
-import { mockRpc, type MockRpc } from "../solana/mock-rpc.ts";
-import { setWallet, testWallet, type TestWallet } from "../solana/niara-wallet-data.ts";
+import { mintData, mockRpc, type MockRpc } from "../solana/mock-rpc.ts";
+import { setAllowance, setWallet, testWallet, type TestWallet } from "../solana/niara-wallet-data.ts";
 
 /**
  * Orders and cancellations of Niara Wallet users, signed by a passkey, through the order
@@ -215,6 +219,103 @@ describe("passkey-signed cancellations", () => {
       signature: webauthnSignatureJson(phone.assert(webauthnIntentChallenge(intent))),
     });
     expect(replay).toMatchObject({ status: 401, body: { error: "webauthn_rejected" } });
+  });
+});
+
+describe("trading allowance (W5, W7): aggregate per (wallet, mint) at admission", () => {
+  const program = new PublicKey(SOL_PROGRAM);
+  const asset = new PublicKey(SOL_ASSET);
+  const usdt = new PublicKey(SOL_USDT);
+  /** The wallet's allowance on `mint` to the vault of the (patterned, test) program. */
+  const allow = (mint: PublicKey, delegated: bigint, over: { expiresAt?: number; record?: boolean; balance?: bigint } = {}) =>
+    setAllowance(rpc, {
+      wallet: wallet.address,
+      mint,
+      delegate: pdas(program).vaultAuthority(),
+      balance: over.balance ?? 10n ** 12n,
+      delegated,
+      expiresAt: over.expiresAt ?? clock() + 7 * DAY,
+      ...(over.record !== undefined && { record: over.record }),
+    });
+  const sell = (over: Partial<OrderIntent> = {}) => intentOf({ side: "sell", ...over }); // needs 5_000_000 of the asset
+  const buy = (over: Partial<OrderIntent> = {}) => intentOf({ side: "buy", limitPrice: 20_000_000n, ...over }); // needs 100_000_000 USDT
+
+  beforeEach(async () => {
+    rpc.set(asset, { owner: TOKEN_2022_PROGRAM_ID, lamports: 1, data: mintData(6) });
+    rpc.set(usdt, { owner: TOKEN_2022_PROGRAM_ID, lamports: 1, data: mintData(6) });
+    service = await restart({ niaraAllowances: niaraAllowanceReader(rpc, { exchangeProgramId: program }) });
+  });
+
+  it("the open orders on one mint must fit the delegated amount together; a cancellation frees room", async () => {
+    allow(asset, 12_000_000n);
+    const first = sell();
+    expect((await place(phone, first)).status).toBe(201);
+    expect((await place(laptop, sell())).status).toBe(201);
+    const third = sell();
+    expect(await place(phone, third)).toMatchObject({
+      status: 422,
+      body: { error: "allowance_exceeded", detail: "open orders and unsettled matches need 15000000 base units of this mint in all; the allowance has 12000000 left" },
+    });
+    expect((await cancel(phone, first)).status).toBe(200);
+    expect((await place(phone, third)).status).toBe(201);
+  });
+
+  it("each mint has its own allowance: buys draw on the USDT one, not the asset's", async () => {
+    allow(asset, 5_000_000n);
+    allow(usdt, 150_000_000n);
+    expect((await place(phone, sell())).status).toBe(201);
+    expect((await place(phone, buy())).status).toBe(201);
+    expect(await place(phone, buy())).toMatchObject({ status: 422, body: { error: "allowance_exceeded" } });
+    expect(await place(phone, sell())).toMatchObject({ status: 422, body: { error: "allowance_exceeded" } });
+  });
+
+  it("unsettled matches count until they settle: a filled order's legs still draw on the allowance", async () => {
+    allow(asset, 12_000_000n);
+    expect((await place(phone, sell())).status).toBe(201);
+    // Alice (ed25519) takes it: the order is filled, its match pending settlement.
+    const take = solanaIntent(alice.wallet, { version: 2, timeInForce: "GTC", side: "buy", nonce: nonce(), expiresAt: clock() + DAY });
+    const taken = await call("/v1/orders", { intent: json(take), signature: await alice.sign(take) });
+    expect(taken.body.matches).toHaveLength(1);
+    expect((await place(phone, sell())).status).toBe(201); // 5M pending + 5M
+    expect(await place(phone, sell())).toMatchObject({ status: 422, body: { error: "allowance_exceeded" } }); // 15M
+    // Once the match settled on-chain the token account's delegated amount went down by
+    // the same 5M, and the leg is no longer counted.
+    const m = taken.body.matches[0];
+    await asServiceRole(t.db, async (tx) => {
+      await setMatchStatus(tx, m.id, "settled");
+      await addSettledQuantity(tx, [m.buyOrderId, m.sellOrderId], BigInt(m.quantity));
+    });
+    allow(asset, 7_000_000n);
+    expect((await place(phone, sell({ quantity: 2_000_000n }))).status).toBe(201); // 5M + 2M
+  });
+
+  it("refuses an expired allowance, and one that expires before the order (a shorter expiry is admitted)", async () => {
+    allow(asset, 100_000_000n, { expiresAt: clock() });
+    expect(await place(phone, sell())).toMatchObject({ status: 422, body: { error: "allowance_expired" } });
+    allow(asset, 100_000_000n, { expiresAt: clock() + DAY - 1 });
+    expect(await place(phone, sell({ expiresAt: clock() + DAY }))).toMatchObject({ status: 422, body: { error: "allowance_expires_first" } });
+    expect((await place(phone, sell({ expiresAt: clock() + DAY - 1 }))).status).toBe(201);
+  });
+
+  it("refuses a wallet without a delegation record or with its delegate revoked, and a short balance", async () => {
+    allow(asset, 100_000_000n, { record: false });
+    expect(await place(phone, sell())).toMatchObject({
+      status: 422,
+      body: { error: "allowance_not_covered", detail: "no trading allowance (delegation record) for this mint" },
+    });
+    allow(asset, 0n);
+    expect(await place(phone, sell())).toMatchObject({ status: 422, body: { error: "allowance_not_covered" } });
+    allow(asset, 100_000_000n, { balance: 4_999_999n });
+    expect(await place(phone, sell())).toMatchObject({ status: 422, body: { error: "balance_too_low" } });
+  });
+
+  it("answers 503 when the allowance cannot be read; ed25519 orders are not subject to it", async () => {
+    allow(asset, 100_000_000n);
+    expect((await place(phone, sell())).status).toBe(201); // the wallet's passkeys are now cached
+    rpc.failNextRead = new Error("RPC: 503 Service Unavailable");
+    expect(await place(phone, sell())).toMatchObject({ status: 503, body: { error: "chain_unavailable" } });
+    const other = solanaIntent(alice.wallet, { version: 2, timeInForce: "GTC", side: "sell", nonce: nonce(), expiresAt: clock() + DAY });
+    expect((await call("/v1/orders", { intent: json(other), signature: await alice.sign(other) })).status).toBe(201);
   });
 });
 

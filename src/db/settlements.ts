@@ -16,8 +16,17 @@ import type { Queryable } from "./database.ts";
 
 export type MatchStatus = "pending" | "settling" | "settled" | "failed";
 
+/** How an order of a match was signed, and by which passkey (webauthn orders only). */
+export interface OrderSigner {
+  scheme: "ed25519" | "eip712" | "webauthn";
+  /** Compressed P-256 key of the signing passkey; null for other schemes. */
+  publicKey: Uint8Array | null;
+}
+
 export interface MatchToSettle {
   match: Match;
+  /** The buy and the sell order's signers (passkey re-checks before settlement, W6). */
+  signers: { buyer: OrderSigner; seller: OrderSigner };
   status: MatchStatus;
   attempts: number;
   /**
@@ -52,13 +61,19 @@ export async function nextMatchToSettle(tx: Queryable, chains: readonly ChainId[
     settlement_status: string | null;
     tx_hash: string | null;
     sent_at: string | null;
+    buy_scheme: OrderSigner["scheme"];
+    buy_signer: string | null;
+    sell_scheme: OrderSigner["scheme"];
+    sell_signer: string | null;
   }>(
     `select m.id::text, m.seq::text, m.chain_id, m.asset, b.payment_asset, m.buy_order::text, m.sell_order::text,
             m.maker_order::text, b.wallet as buyer, s.wallet as seller,
             (case when m.maker_order = m.buy_order then 'buy' else 'sell' end) as maker_side,
             m.quantity::text, m.lot_size::text, m.price::text, m.payment_amount::text,
             extract(epoch from m.expires_at)::bigint::text as expires_at, m.status::text, st.attempts,
-            st.status::text as settlement_status, st.tx_hash, extract(epoch from st.updated_at)::bigint::text as sent_at
+            st.status::text as settlement_status, st.tx_hash, extract(epoch from st.updated_at)::bigint::text as sent_at,
+            b.signature_scheme::text as buy_scheme, encode(b.signer_public_key, 'hex') as buy_signer,
+            s.signature_scheme::text as sell_scheme, encode(s.signer_public_key, 'hex') as sell_signer
        from public.matches m
        join public.orders b on b.id = m.buy_order
        join public.orders s on s.id = m.sell_order
@@ -73,6 +88,10 @@ export async function nextMatchToSettle(tx: Queryable, chains: readonly ChainId[
   return {
     status: row.status,
     attempts: row.attempts ?? 0,
+    signers: {
+      buyer: { scheme: row.buy_scheme, publicKey: row.buy_signer === null ? null : Uint8Array.from(Buffer.from(row.buy_signer, "hex")) },
+      seller: { scheme: row.sell_scheme, publicKey: row.sell_signer === null ? null : Uint8Array.from(Buffer.from(row.sell_signer, "hex")) },
+    },
     lastAttempt:
       row.settlement_status === "submitted" && row.tx_hash !== null && row.sent_at !== null
         ? { txHash: row.tx_hash, sentAt: Number(row.sent_at) }
@@ -96,6 +115,24 @@ export async function nextMatchToSettle(tx: Queryable, chains: readonly ChainId[
       expiresAt: Number(row.expires_at),
     },
   };
+}
+
+/**
+ * What `wallet`'s unsettled matches (`pending` or `settling`) on `chain` will still pull
+ * from `mint`: its sell legs of that asset (quantity) and its buy legs paid in it
+ * (payment amount, fee included). Part of the W7 aggregate (src/solana/allowance.ts).
+ */
+export async function unsettledPulls(tx: Queryable, chain: ChainId, wallet: string, mint: string): Promise<bigint> {
+  const r = await tx.query<{ total: string }>(
+    `select (coalesce(sum(m.payment_amount) filter (where b.wallet = $2 and b.payment_asset = $3), 0)
+           + coalesce(sum(m.quantity) filter (where s.wallet = $2 and m.asset = $3), 0))::text as total
+       from public.matches m
+       join public.orders b on b.id = m.buy_order
+       join public.orders s on s.id = m.sell_order
+      where m.chain_id = $1 and m.status in ('pending', 'settling') and (b.wallet = $2 or s.wallet = $2)`,
+    [chain, wallet, mint],
+  );
+  return BigInt(r.rows[0]!.total);
 }
 
 export async function setMatchStatus(tx: Queryable, matchId: string, status: MatchStatus): Promise<void> {

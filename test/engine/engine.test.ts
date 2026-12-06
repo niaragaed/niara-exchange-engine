@@ -415,3 +415,31 @@ describe("expiry", () => {
     expect(() => new MatchingEngine({ newMatchId: seededUuidV4(2), settlementMarginSecs: -1 })).toThrow(RangeError);
   });
 });
+
+describe("restingOrdersOf (a wallet's open orders across markets, for W7)", () => {
+  it("lists the wallet's resting orders on the chain, in every market and side, with what is left", () => {
+    engine.upsertMarket(market({ asset: ASSET_B }));
+    engine.upsertMarket(market({ chain: OTHER_CHAIN }));
+    const ask = order({ side: "sell", wallet: "alice", limitPrice: 1_000n });
+    const bid = order({ side: "buy", wallet: "alice", asset: ASSET_B, limitPrice: 500n });
+    engine.place(ask, NOW);
+    engine.place(bid, NOW);
+    engine.place(order({ side: "sell", wallet: "carol", limitPrice: 1_000n }), NOW);
+    engine.place(order({ side: "sell", wallet: "alice", chain: OTHER_CHAIN }), NOW);
+    // Bob takes 3 lots of alice's ask: 7 are left resting.
+    engine.place(order({ side: "buy", wallet: "bob", limitPrice: 1_000n, quantity: 3n * LOT }), NOW);
+    const mine = engine.restingOrdersOf(CHAIN, "alice", NOW);
+    expect(mine.map((o) => [o.id, o.remaining]).sort()).toEqual([[ask.id, 7n * LOT], [bid.id, 10n * LOT]].sort());
+  });
+
+  it("leaves out filled, cancelled and no longer matchable orders", () => {
+    const soon = order({ side: "sell", wallet: "alice", limitPrice: 1_000n, expiresAt: NOW + 3_600 });
+    const cancelled = order({ side: "sell", wallet: "alice", limitPrice: 1_100n });
+    engine.place(soon, NOW);
+    engine.place(cancelled, NOW);
+    engine.cancel(cancelled.id, "alice");
+    expect(engine.restingOrdersOf(CHAIN, "alice", NOW).map((o) => o.id)).toEqual([soon.id]);
+    expect(engine.restingOrdersOf(CHAIN, "alice", NOW + 3_600)).toEqual([]);
+    expect(engine.restingOrdersOf(CHAIN, "nobody", NOW)).toEqual([]);
+  });
+});

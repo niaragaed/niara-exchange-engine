@@ -676,6 +676,23 @@ export class MatchingEngine {
    * its visible slice before the orders behind it. Read-only: lets the caller check them (e.g. on-chain delegations) before
    * `place`.
    */
+  /**
+   * The resting orders of `wallet` on `chain`, in every market, that are still matchable
+   * at `now`: what its standing on-chain approvals must cover together (decision W7).
+   */
+  restingOrdersOf(chain: ChainId, wallet: string, now: number): OrderView[] {
+    assertTime(now);
+    const out: OrderView[] = [];
+    for (const book of this.books.values()) {
+      for (const side of [book.bids, book.asks]) {
+        for (const o of side) {
+          if (o.input.chain === chain && o.input.wallet === wallet && this.live(o, now)) out.push(view(o));
+        }
+      }
+    }
+    return out;
+  }
+
   crossingOrders(
     incoming: Pick<OrderInput, "chain" | "asset" | "side" | "limitPrice">,
     now: number,

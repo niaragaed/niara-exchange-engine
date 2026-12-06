@@ -19,7 +19,8 @@ import { isSolanaAddress, parseOrderIntent } from "../intents/validate.ts";
 import { admitOrderIntent } from "../intents/verify.ts";
 import { PRODUCTION_WEBAUTHN_ORIGINS, parseWebAuthnSignature, type WebAuthnAssertion, type WebAuthnOrigin } from "../intents/webauthn.ts";
 import { hasPasskey, type NiaraWalletDirectory } from "../solana/niara-wallet.ts";
-import { loadSettlement } from "../db/settlements.ts";
+import { loadSettlement, unsettledPulls } from "../db/settlements.ts";
+import { allowanceShortfall, type AllowanceReader } from "../solana/allowance.ts";
 import {
   listOrderMatches,
   listWalletMatches,
@@ -75,6 +76,15 @@ export interface OrderServiceDeps {
    * signatures are refused (`webauthn_not_enabled`).
    */
   niaraWallets?: NiaraWalletDirectory;
+  /**
+   * Trading allowances of Niara wallets (decisions W5, W7), read on-chain. Present: a
+   * passkey-signed order is admitted only if the wallet's delegation record for the
+   * order's mint is not expired before the order, and the delegated amount covers all its
+   * open orders and unsettled matches on that mint together, this order included (this
+   * replaces the per-order delegate check for those orders). Absent: no allowance check
+   * (only the per-order `coverage` check, if any).
+   */
+  niaraAllowances?: AllowanceReader;
   /** Accepted WebAuthn origins (docs/webauthn-intent-spec.md §4); production ones by default. */
   webauthnOrigins?: readonly WebAuthnOrigin[];
   /**
@@ -417,6 +427,38 @@ export class OrderService {
   }
 
   /**
+   * Decisions W7 and W5 for a passkey-signed order (docs/webauthn-intent-spec.md §7): its
+   * wallet's allowance on the order's mint must outlast the order and cover, together,
+   * the open orders (engine), the unsettled matches (database) and this order. The
+   * book and the database are read before the chain: a settlement landing in between
+   * is then counted twice (refused), never missed. Caller holds the mutex.
+   */
+  private async checkAllowance(order: OrderInput, now: number, reader: AllowanceReader): Promise<Reply | null> {
+    const own = orderNeed({ ...order, remaining: order.quantity });
+    const resting = this.engine
+      .restingOrdersOf(order.chain, order.wallet, now)
+      .map(orderNeed)
+      .filter((n) => n.mint === own.mint)
+      .reduce((sum, n) => sum + n.amount, 0n);
+    let read;
+    try {
+      const unsettled = await asServiceRole(this.deps.db, (tx) => unsettledPulls(tx, order.chain, order.wallet, own.mint));
+      read = { unsettled, allowance: await reader.read(order.wallet, own.mint) };
+    } catch (e) {
+      this.deps.log?.("allowance_check_failed", { error: e instanceof Error ? e.message : String(e) });
+      return error(503, "chain_unavailable", "could not read the trading allowance on-chain; try again");
+    }
+    if (!read.allowance.ok) return error(422, "allowance_not_covered", read.allowance.reason);
+    const short = allowanceShortfall(read.allowance, {
+      now,
+      validUntil: order.expiresAt,
+      total: resting + read.unsettled + own.amount,
+      own: own.amount,
+    });
+    return short ? error(422, short.code, short.detail) : null;
+  }
+
+  /**
    * Spec §3.5, before matching: checks on-chain the resting orders `order` would trade
    * with, best first, until their covered quantity reaches the order's (in rounds of 50,
    * at most 5). Returns the ids of those whose delegation or balance no longer covers
@@ -485,9 +527,11 @@ export class OrderService {
       if (refused) return refused;
     }
 
-    // Spec §3.5: the new order must be covered on-chain before it can enter the book.
+    // Spec §3.5: the new order must be covered on-chain before it can enter the book. A
+    // passkey-signed order is checked with its wallet's other orders instead (W7, below).
     const checker = this.deps.coverage?.[order.chain];
-    if (checker) {
+    const allowances = admitted.webauthn ? this.deps.niaraAllowances : undefined;
+    if (checker && !allowances) {
       let reason: string | null | undefined;
       try {
         [reason] = await checker.check([orderNeed({ ...order, remaining: order.quantity })]);
@@ -500,6 +544,10 @@ export class OrderService {
 
     return this.mutex.run(async () => {
       const now = this.deps.clock();
+      if (allowances) {
+        const refused = await this.checkAllowance(order, now, allowances);
+        if (refused) return refused;
+      }
       let stale: string[] = [];
       if (checker) {
         try {

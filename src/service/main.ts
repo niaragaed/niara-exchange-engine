@@ -6,6 +6,7 @@ import { connectPg } from "../db/pg.ts";
 import { missingMigrations } from "../db/repository.ts";
 import { randomMatchId } from "../engine/random-id.ts";
 import { solanaCoverageChecker } from "../solana/coverage.ts";
+import { niaraAllowanceReader, type AllowanceReader } from "../solana/allowance.ts";
 import { niaraWalletDirectory } from "../solana/niara-wallet.ts";
 import { webauthnOrigins } from "../intents/webauthn.ts";
 import { PROGRAM_ID } from "../solana/idl.ts";
@@ -87,8 +88,11 @@ async function main(): Promise<void> {
   if (config.webauthnAllowLocalhost) log("webauthn_localhost_allowed", { notice: "passkey assertions from http://localhost:3000 are accepted (development only)" });
 
   const coverage: Partial<Record<ChainId, CoverageChecker>> = {};
+  // Niara wallets' trading allowances (W5, W7): checked with the delegate checks.
+  let niaraAllowances: AllowanceReader | undefined;
   if (config.delegateCheck) {
     coverage["solana-devnet"] = solanaCoverageChecker(solana, PROGRAM_ID);
+    niaraAllowances = niaraAllowanceReader(solana, { exchangeProgramId: PROGRAM_ID });
     for (const e of evm) coverage[e.chain.chain] = evmCoverageChecker(e.client, e.chain.contracts.settlement);
   } else {
     log("delegate_check_disabled", { notice: "orders are matched without on-chain delegate checks" });
@@ -152,6 +156,7 @@ async function main(): Promise<void> {
           settlementMarginSecs: config.settlementMarginSecs,
           maxOpenOrdersPerWallet: config.maxOpenOrdersPerWallet,
           coverage,
+          ...(niaraAllowances && { niaraAllowances }),
           niaraWallets,
           webauthnOrigins: origins,
           onFatal: (err) => {
@@ -213,6 +218,7 @@ async function main(): Promise<void> {
       db,
       adapters,
       coverage,
+      ...(niaraAllowances && { niaraAllowances }),
       failMatch: (failed) => service.failMatch(failed),
       clock: () => Math.floor(Date.now() / 1000),
       sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
