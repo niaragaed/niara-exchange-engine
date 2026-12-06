@@ -22,6 +22,7 @@ import { deployedChain, loadEvmSettings, type DeployedEvmChain } from "../evm/se
 import type { CoverageChecker } from "../solana/coverage.ts";
 import { loadKeypairSource } from "../solana/keypair.ts";
 import { SettlementWorker } from "../worker/worker.ts";
+import { Sweeper } from "../worker/sweep.ts";
 import type { Context, Hono } from "hono";
 import { createApp, createStandbyApp } from "./http.ts";
 import { startWhenLockFree } from "./startup.ts";
@@ -137,12 +138,14 @@ async function main(): Promise<void> {
     });
   let timers: NodeJS.Timeout[] = [];
   let worker: SettlementWorker | undefined;
+  let sweeper: Sweeper | undefined;
   const shutdown = (signal: string) => {
     if (stopping) return;
     stopping = true;
     log("stopping", { signal });
     for (const t of timers) clearInterval(t);
     worker?.stop();
+    sweeper?.stop();
     close();
   };
   process.on("SIGINT", () => shutdown("SIGINT"));
@@ -247,6 +250,20 @@ async function main(): Promise<void> {
     setInterval(() => void service.sweepExpired(), config.expirySweepSecs * 1000),
     setInterval(() => void service.refreshMarkets(), config.marketRefreshSecs * 1000),
   ];
+  // The sweep (removed passkeys; coverage drift with DELEGATE_CHECK): in this process,
+  // which owns the engine state, whether or not the settlement worker runs. First run one
+  // interval after the start.
+  sweeper = new Sweeper({
+    service,
+    niaraWallets,
+    ...(niaraAllowances && { niaraAllowances }),
+    ...(config.delegateCheck && { delegations }),
+    maxRpcCalls: config.sweepMaxRpcCalls,
+    clock: () => Math.floor(Date.now() / 1000),
+    nowMs: Date.now,
+    log,
+  });
+  sweeper.start(config.sweepSecs * 1000);
 }
 
 main().catch((e: unknown) => {

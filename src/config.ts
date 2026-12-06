@@ -42,6 +42,13 @@ export interface ServiceConfig {
   expirySweepSecs: number;
   /** How often chains and listings are re-read (listing status, minimums). */
   marketRefreshSecs: number;
+  /**
+   * How often the sweep re-reads, on-chain, the devices of wallets with live passkey
+   * orders and the coverage of resting orders (SWEEP_SECS, 10..300).
+   */
+  sweepSecs: number;
+  /** RPC requests one sweep may make at most (SWEEP_MAX_RPC_CALLS). */
+  sweepMaxRpcCalls: number;
   /** Solana devnet RPC (may hold an API key: never logged). Devnet is enforced by genesis hash. */
   solanaRpcUrl: string;
   /** On-chain delegate checks before matching and settling (spec §3.5). */
@@ -262,6 +269,8 @@ export function loadConfig(env: Env = process.env): ServiceConfig {
     settlementMarginSecs: int(env, "SETTLEMENT_MARGIN_SECS", 60, 0, 86_400),
     expirySweepSecs: int(env, "EXPIRY_SWEEP_SECS", 30, 1, 3_600),
     marketRefreshSecs: int(env, "MARKET_REFRESH_SECS", 60, 1, 86_400),
+    sweepSecs: int(env, "SWEEP_SECS", 30, 10, 300),
+    sweepMaxRpcCalls: int(env, "SWEEP_MAX_RPC_CALLS", 200, 10, 10_000),
     solanaRpcUrl: rpcUrl(env["SOLANA_RPC_URL"]),
     delegateCheck: bool(env, "DELEGATE_CHECK", true),
     webauthnAllowLocalhost: webauthnAllowLocalhost(env, platform),

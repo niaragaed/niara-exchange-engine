@@ -28,6 +28,8 @@ describe("loadConfig", () => {
       settlementMarginSecs: 60,
       expirySweepSecs: 30,
       marketRefreshSecs: 60,
+      sweepSecs: 30,
+      sweepMaxRpcCalls: 200,
       solanaRpcUrl: "https://api.devnet.solana.com",
       delegateCheck: true,
       webauthnAllowLocalhost: false,
@@ -354,6 +356,15 @@ describe("loadConfig", () => {
     expect(() => loadConfig({ ...base, CORS_ORIGINS: "https://niaraglobal.com,*" })).toThrow(/wildcards/);
   });
 
+  it("SWEEP_SECS: 30 by default, 10 to 300; SWEEP_MAX_RPC_CALLS: 200 by default, 10 to 10000", () => {
+    const base = { DATABASE_URL: URL_OK, WORKER_ENABLED: "off" };
+    expect(loadConfig({ ...base, SWEEP_SECS: "10", SWEEP_MAX_RPC_CALLS: "10" })).toMatchObject({ sweepSecs: 10, sweepMaxRpcCalls: 10 });
+    expect(loadConfig({ ...base, SWEEP_SECS: "300" }).sweepSecs).toBe(300);
+    expect(() => loadConfig({ ...base, SWEEP_SECS: "9" })).toThrow("SWEEP_SECS must be between 10 and 300");
+    expect(() => loadConfig({ ...base, SWEEP_SECS: "301" })).toThrow("SWEEP_SECS must be between 10 and 300");
+    expect(() => loadConfig({ ...base, SWEEP_MAX_RPC_CALLS: "9" })).toThrow("SWEEP_MAX_RPC_CALLS must be between 10 and 10000");
+  });
+
   it("accepts the production origins, on Railway, exactly as listed", () => {
     const prod = "https://niaraglobal.com,https://www.niaraglobal.com";
     const c = loadConfig({ ...NO_WORKER, DATABASE_URL: URL_OK, RAILWAY_ENVIRONMENT_ID: "test-env-id", CORS_ORIGINS: prod });
@@ -375,6 +386,8 @@ describe("loadConfig", () => {
         "EXPIRY_SWEEP_SECS",
         "HOST",
         "MARKET_REFRESH_SECS",
+        "SWEEP_SECS",
+        "SWEEP_MAX_RPC_CALLS",
         "MAX_BODY_BYTES",
         "MAX_OPEN_ORDERS_PER_WALLET",
         "PORT",

@@ -87,7 +87,15 @@ export interface NiaraWalletDirectory {
   passkeys(wallet: string, options: { fresh: boolean }): Promise<Uint8Array[] | null>;
   /** Drops the cached answer for `wallet`: the next admission reads the chain. */
   invalidate(wallet: string): void;
+  /**
+   * The current passkeys of up to 100 wallets in ONE `getMultipleAccounts` request, read
+   * now (never cached; the answers refresh the cache). Throws on RPC trouble.
+   */
+  passkeysOfMany(wallets: readonly string[]): Promise<Map<string, Uint8Array[] | null>>;
 }
+
+/** Wallets `passkeysOfMany` reads in one request (getMultipleAccounts takes at most 100). */
+export const MAX_WALLETS_PER_READ = 100;
 
 export function niaraWalletDirectory(
   rpc: SolanaRpc,
@@ -98,6 +106,9 @@ export function niaraWalletDirectory(
   const read = async (wallet: string): Promise<Uint8Array[] | null> => {
     const address = new PublicKey(wallet);
     const [account] = await rpc.getAccounts([address]);
+    return passkeysOfAccount(address, account ?? null);
+  };
+  const passkeysOfAccount = (address: PublicKey, account: { owner: PublicKey; data: Uint8Array } | null): Uint8Array[] | null => {
     if (!account || !account.owner.equals(programId)) return null;
     let w: NiaraWalletAccount;
     try {
@@ -122,6 +133,21 @@ export function niaraWalletDirectory(
     },
     invalidate(wallet) {
       cache.delete(wallet);
+    },
+    async passkeysOfMany(wallets) {
+      if (wallets.length > MAX_WALLETS_PER_READ) throw new RangeError(`at most ${MAX_WALLETS_PER_READ} wallets per read`);
+      const addresses = wallets.map((w) => new PublicKey(w));
+      const accounts = await rpc.getAccounts(addresses);
+      const now = options.nowMs();
+      const out = new Map<string, Uint8Array[] | null>();
+      wallets.forEach((w, i) => {
+        const passkeys = passkeysOfAccount(addresses[i]!, accounts[i] ?? null);
+        out.set(w, passkeys);
+        cache.delete(w); // re-inserted: Map order = oldest first
+        cache.set(w, { at: now, passkeys });
+      });
+      while (cache.size > 10_000) cache.delete(cache.keys().next().value!);
+      return out;
     },
   };
 }

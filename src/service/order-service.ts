@@ -601,6 +601,23 @@ export class OrderService {
     });
   }
 
+  // --- The periodic sweep's view (src/worker/sweep.ts) ---
+
+  /** Passkey-signed orders still open, partially filled or stale, with their signers (database). */
+  async passkeySignedOrders(): Promise<PasskeySignedOrder[]> {
+    return asServiceRole(this.deps.db, (tx) => livePasskeySignedOrders(tx, NIARA_WALLET_CHAIN));
+  }
+
+  /** The resting orders still matchable now, in every market (engine, under the mutex). */
+  async restingOrders(): Promise<OrderView[]> {
+    return this.mutex.run(async () => this.engine.restingOrders(this.deps.clock()));
+  }
+
+  /** What a wallet's unsettled matches on (chain, mint) will still pull (database). */
+  async unsettledOf(chain: ChainId, wallet: string, mint: string): Promise<bigint> {
+    return asServiceRole(this.deps.db, (tx) => unsettledPulls(tx, chain, wallet, mint, this.catalog.dbAsset(chain, mint) ?? mint));
+  }
+
   /**
    * Spec §3.5: takes orders out of the book because their on-chain delegation or balance
    * no longer covers them, and stores them `stale` (the settlement worker calls this
