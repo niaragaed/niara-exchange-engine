@@ -148,6 +148,8 @@ repository or in a `NEXT_PUBLIC_*` variable. The service refuses to start if a
 | `EXPIRY_SWEEP_SECS` | no | `30` | How often expired orders are swept |
 | `MARKET_REFRESH_SECS` | no | `60` | How often chains and listings are re-read |
 | `DELEGATE_CHECK` | no | `on` | On-chain delegate and allowance checks before matching and settling (spec §3.5) |
+| `WEBAUTHN_ALLOW_LOCALHOST` | no | `off` | Development only: refused on Railway. Production accepts passkey assertions from `https://wallet.niaraglobal.com` only |
+| `NIARA_WALLET_CACHE_SECS` | no | `15` | How long a Niara wallet's devices read on-chain answer admission checks; settlement always reads the chain |
 | `WORKER_ENABLED` | no | `on` | `off` = matches stay pending (no keys needed) |
 | `WORKER_POLL_SECS` | no | `5` | |
 | `WORKER_MAX_ATTEMPTS` | no | `6` | |

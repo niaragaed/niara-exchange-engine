@@ -276,12 +276,13 @@ export async function findOrderByNonce(
   chain: ChainId,
   wallet: string,
   nonce: string,
-): Promise<{ id: string; status: OrderStatus } | null> {
-  const r = await tx.query<{ id: string; status: OrderStatus }>(
-    `select id::text, status::text from public.orders where chain_id = $1 and wallet = $2 and nonce = $3`,
+): Promise<{ id: string; status: OrderStatus; signatureScheme: SignatureScheme } | null> {
+  const r = await tx.query<{ id: string; status: OrderStatus; signature_scheme: SignatureScheme }>(
+    `select id::text, status::text, signature_scheme::text from public.orders where chain_id = $1 and wallet = $2 and nonce = $3`,
     [chain, wallet, nonce],
   );
-  return r.rows[0] ?? null;
+  const row = r.rows[0];
+  return row ? { id: row.id, status: row.status, signatureScheme: row.signature_scheme } : null;
 }
 
 /** Orders of (chain, wallet) that are not terminal and not past their expiry at `now`. */

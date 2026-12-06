@@ -57,6 +57,7 @@ export async function resetData(pglite: PGlite): Promise<void> {
     delete from public.settlements;
     delete from public.match_reversals;
     delete from public.matches;
+    delete from public.webauthn_assertions;
     delete from public.orders;
     delete from public.listings;
     update public.chains set settlement_program = null, quote_asset = null, min_order_notional = 0,

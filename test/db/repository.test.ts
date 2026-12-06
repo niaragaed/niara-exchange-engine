@@ -248,7 +248,7 @@ describe("orders and matches", () => {
   it("finds an order by (chain, wallet, nonce), and the nonce is unique per (chain, wallet)", async () => {
     const a = row({ seq: 1, wallet: ALICE, side: "sell" });
     await asServiceRole(t.db, (tx) => insertOrder(tx, a));
-    expect(await findOrderByNonce(t.db, CHAIN, ALICE, a.nonce)).toEqual({ id: a.id, status: "open" });
+    expect(await findOrderByNonce(t.db, CHAIN, ALICE, a.nonce)).toEqual({ id: a.id, status: "open", signatureScheme: "eip712" });
     expect(await findOrderByNonce(t.db, CHAIN, BOB, a.nonce)).toBeNull();
     const again = { ...row({ seq: 2, wallet: ALICE, side: "sell" }), nonce: a.nonce };
     const err = await asServiceRole(t.db, (tx) => insertOrder(tx, again)).catch((e: unknown) => e);

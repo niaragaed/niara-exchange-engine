@@ -6,6 +6,7 @@ import {
   checkServiceRole,
   countOpenOrders,
   findOrderByNonce,
+  insertWebAuthnAssertion,
   missingMigrations,
   loadChains,
   loadListings,
@@ -16,6 +17,8 @@ import { admitCancelIntent, parseCancelIntent } from "../intents/cancel.ts";
 import { IntentError } from "../intents/types.ts";
 import { isSolanaAddress, parseOrderIntent } from "../intents/validate.ts";
 import { admitOrderIntent } from "../intents/verify.ts";
+import { PRODUCTION_WEBAUTHN_ORIGINS, parseWebAuthnSignature, type WebAuthnAssertion, type WebAuthnOrigin } from "../intents/webauthn.ts";
+import { hasPasskey, type NiaraWalletDirectory } from "../solana/niara-wallet.ts";
 import { loadSettlement } from "../db/settlements.ts";
 import {
   listOrderMatches,
@@ -66,6 +69,14 @@ export interface OrderServiceDeps {
   maxOpenOrdersPerWallet: number;
   /** On-chain delegate checks per chain (spec §3.5); a chain without one is not checked. */
   coverage?: Partial<Record<ChainId, CoverageChecker>>;
+  /**
+   * Niara Wallet devices, read on-chain (Solana): a passkey-signed order or cancellation
+   * is admitted only if its key is one of the wallet's current passkeys. Absent: passkey
+   * signatures are refused (`webauthn_not_enabled`).
+   */
+  niaraWallets?: NiaraWalletDirectory;
+  /** Accepted WebAuthn origins (docs/webauthn-intent-spec.md §4); production ones by default. */
+  webauthnOrigins?: readonly WebAuthnOrigin[];
   /**
    * Chains the settlement worker settles on (it holds an adapter for them), for
    * `GET /v1/markets`. Read on each request; none when absent.
@@ -290,7 +301,12 @@ function chainAndWallet(query: Readonly<Record<string, string | undefined>>): { 
   return { chain, wallet: canonical };
 }
 
-function bodyFields(body: unknown, intentField: string): { payload: unknown; signature: string } | Reply {
+/**
+ * `{ <intentField>, signature }`: the signature is a wallet's (a string: base58 ed25519,
+ * 0x EIP-712) or a Niara Wallet passkey's assertion (an object with `scheme: "webauthn"`,
+ * docs/webauthn-intent-spec.md §3).
+ */
+function bodyFields(body: unknown, intentField: string): { payload: unknown; signature: string | WebAuthnAssertion } | Reply {
   if (typeof body !== "object" || body === null || Array.isArray(body)) {
     return error(400, "malformed", "body must be a JSON object");
   }
@@ -298,10 +314,24 @@ function bodyFields(body: unknown, intentField: string): { payload: unknown; sig
   for (const key of Object.keys(o)) {
     if (key !== intentField && key !== "signature") return error(400, "malformed", `unexpected field: ${key}`);
   }
-  if (typeof o["signature"] !== "string" || o["signature"].length === 0 || o["signature"].length > 200) {
-    return error(400, "malformed", "signature must be a non-empty string");
+  const signature = o["signature"];
+  if (typeof signature === "object" && signature !== null && !Array.isArray(signature)) {
+    try {
+      return { payload: o[intentField], signature: parseWebAuthnSignature(signature) };
+    } catch (e) {
+      if (e instanceof IntentError) return error(400, e.code, e.message);
+      throw e;
+    }
   }
-  return { payload: o[intentField], signature: o["signature"] };
+  if (typeof signature !== "string" || signature.length === 0 || signature.length > 200) {
+    return error(400, "malformed", "signature must be a non-empty string or a webauthn object");
+  }
+  return { payload: o[intentField], signature };
+}
+
+/** 401 for a signature that does not verify (any scheme), 422 for the other refusals. */
+function admissionStatus(reason: string): number {
+  return reason === "bad_signature" || reason === "webauthn_rejected" ? 401 : 422;
 }
 
 export class OrderService {
@@ -367,6 +397,26 @@ export class OrderService {
   }
 
   /**
+   * Decision W6, at admission: the passkey that signed must be one of the wallet's current
+   * devices, read on-chain (a cache younger than its TTL may answer here; the settlement
+   * worker always reads the chain). Null when it is; else the reply.
+   */
+  private async checkPasskey(wallet: string, key: Uint8Array): Promise<Reply | null> {
+    const directory = this.deps.niaraWallets;
+    if (!directory) return error(422, "webauthn_not_enabled", "this service does not accept passkey signatures");
+    let passkeys: Uint8Array[] | null;
+    try {
+      passkeys = await directory.passkeys(wallet, { fresh: false });
+    } catch (e) {
+      this.deps.log?.("niara_wallet_read_failed", { error: e instanceof Error ? e.message : String(e) });
+      return error(503, "chain_unavailable", "could not read the Niara wallet on-chain; try again");
+    }
+    if (passkeys === null) return error(422, "not_a_niara_wallet", "a passkey signs only for a Niara wallet, and this wallet is not one");
+    if (!hasPasskey(passkeys, key)) return error(401, "unknown_passkey", "the signing passkey is not one of the wallet's current devices");
+    return null;
+  }
+
+  /**
    * Spec §3.5, before matching: checks on-chain the resting orders `order` would trade
    * with, best first, until their covered quantity reaches the order's (in rounds of 50,
    * at most 5). Returns the ids of those whose delegation or balance no longer covers
@@ -426,9 +476,14 @@ export class OrderService {
       orderId: this.deps.newOrderId(),
       now: this.deps.clock(),
       chain,
+      webauthnOrigins: this.deps.webauthnOrigins ?? PRODUCTION_WEBAUTHN_ORIGINS,
     });
-    if (!admitted.ok) return error(admitted.reason === "bad_signature" ? 401 : 422, admitted.reason, admitted.detail);
+    if (!admitted.ok) return error(admissionStatus(admitted.reason), admitted.reason, admitted.detail);
     const { order } = admitted;
+    if (admitted.webauthn) {
+      const refused = await this.checkPasskey(order.wallet, admitted.webauthn.publicKey);
+      if (refused) return refused;
+    }
 
     // Spec §3.5: the new order must be covered on-chain before it can enter the book.
     const checker = this.deps.coverage?.[order.chain];
@@ -481,6 +536,8 @@ export class OrderService {
       nonce: admitted.intent.nonce,
       intentVersion: admitted.intent.version,
       intentSignature: admitted.signature,
+      signatureScheme: admitted.scheme,
+      ...(admitted.webauthn && { webauthn: admitted.webauthn }),
     });
     return {
       status: 201,
@@ -503,13 +560,28 @@ export class OrderService {
     }
     const chain = this.catalog.chains.get(cancel.chain);
     if (!chain) return error(422, "chain_not_ready", `${cancel.chain} is not configured`);
-    const admitted = await admitCancelIntent({ cancel, signature: fields.signature, chain });
-    if (!admitted.ok) return error(admitted.reason === "bad_signature" ? 401 : 422, admitted.reason, admitted.detail);
+    const admitted = await admitCancelIntent({
+      cancel,
+      signature: fields.signature,
+      chain,
+      webauthnOrigins: this.deps.webauthnOrigins ?? PRODUCTION_WEBAUTHN_ORIGINS,
+    });
+    if (!admitted.ok) return error(admissionStatus(admitted.reason), admitted.reason, admitted.detail);
     const c = admitted.cancel;
+    const assertion = admitted.webauthn;
+    // Any current device of the wallet may cancel its orders.
+    if (assertion) {
+      const refused = await this.checkPasskey(c.wallet, assertion.publicKey);
+      if (refused) return refused;
+    }
 
     return this.exclusive(async (tx) => {
       const found = await findOrderByNonce(tx, c.chain, c.wallet, c.nonce);
       if (!found) return error(404, "unknown_order", "no order of this wallet with this nonce on this chain");
+      // A wallet signs with one scheme: a Niara wallet's orders and cancellations are all passkey-signed.
+      if ((found.signatureScheme === "webauthn") !== (assertion !== undefined)) {
+        return error(422, "wrong_signature_scheme", `the order was signed with ${found.signatureScheme}; its cancellation must be too`);
+      }
       const result = this.engine.cancel(found.id, c.wallet);
       if (!result.cancelled) {
         // An order that was terminal before a restart is unknown to the engine.
@@ -518,7 +590,8 @@ export class OrderService {
         }
         return error(403, result.reason);
       }
-      await persistEvents(tx, this.engine, result.events, new Set(), new Map([[found.id, fields.signature]]));
+      await persistEvents(tx, this.engine, result.events, new Set(), new Map([[found.id, admitted.signature]]));
+      if (assertion) await insertWebAuthnAssertion(tx, found.id, "cancel", assertion);
       return { status: 200, body: { order: orderJson(result.order, "by_wallet") } };
     });
   }

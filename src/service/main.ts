@@ -6,6 +6,8 @@ import { connectPg } from "../db/pg.ts";
 import { missingMigrations } from "../db/repository.ts";
 import { randomMatchId } from "../engine/random-id.ts";
 import { solanaCoverageChecker } from "../solana/coverage.ts";
+import { niaraWalletDirectory } from "../solana/niara-wallet.ts";
+import { webauthnOrigins } from "../intents/webauthn.ts";
 import { PROGRAM_ID } from "../solana/idl.ts";
 import { connectDevnet } from "../solana/rpc.ts";
 import { SolanaSettlementAdapter } from "../adapters/solana-adapter.ts";
@@ -79,6 +81,11 @@ async function main(): Promise<void> {
     evm.push({ chain, client: await connectEvm(id, httpTransport(rpcUrlFor(id))) });
   }
 
+  // Niara Wallet devices, for passkey-signed orders (docs/webauthn-intent-spec.md).
+  const niaraWallets = niaraWalletDirectory(solana, { ttlMs: config.niaraWalletCacheSecs * 1000, nowMs: Date.now });
+  const origins = webauthnOrigins({ allowLocalhost: config.webauthnAllowLocalhost });
+  if (config.webauthnAllowLocalhost) log("webauthn_localhost_allowed", { notice: "passkey assertions from http://localhost:3000 are accepted (development only)" });
+
   const coverage: Partial<Record<ChainId, CoverageChecker>> = {};
   if (config.delegateCheck) {
     coverage["solana-devnet"] = solanaCoverageChecker(solana, PROGRAM_ID);
@@ -145,6 +152,8 @@ async function main(): Promise<void> {
           settlementMarginSecs: config.settlementMarginSecs,
           maxOpenOrdersPerWallet: config.maxOpenOrdersPerWallet,
           coverage,
+          niaraWallets,
+          webauthnOrigins: origins,
           onFatal: (err) => {
             // Engine and database may differ: exit; the restart rebuilds from the database.
             setImmediate(() => die("fatal_persist_failure", err));

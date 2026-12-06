@@ -46,6 +46,17 @@ export interface ServiceConfig {
   solanaRpcUrl: string;
   /** On-chain delegate checks before matching and settling (spec §3.5). */
   delegateCheck: boolean;
+  /**
+   * WEBAUTHN_ALLOW_LOCALHOST: also accept passkey assertions made by the wallet app on
+   * http://localhost:3000 (rpId localhost). Outside production only (decision W3):
+   * refused on Railway and with NODE_ENV=production.
+   */
+  webauthnAllowLocalhost: boolean;
+  /**
+   * How long a Niara wallet's devices read on-chain answer admission checks
+   * (NIARA_WALLET_CACHE_SECS). Settlement always reads the chain.
+   */
+  niaraWalletCacheSecs: number;
   /** The settlement worker runs in this process (it needs the operator keypair). */
   workerEnabled: boolean;
   /**
@@ -253,6 +264,8 @@ export function loadConfig(env: Env = process.env): ServiceConfig {
     marketRefreshSecs: int(env, "MARKET_REFRESH_SECS", 60, 1, 86_400),
     solanaRpcUrl: rpcUrl(env["SOLANA_RPC_URL"]),
     delegateCheck: bool(env, "DELEGATE_CHECK", true),
+    webauthnAllowLocalhost: webauthnAllowLocalhost(env, platform),
+    niaraWalletCacheSecs: int(env, "NIARA_WALLET_CACHE_SECS", 15, 0, 300),
     corsOrigins: corsOrigins(env["CORS_ORIGINS"]),
     rateLimitReadsPerMin: int(env, "RATE_LIMIT_READS_PER_MIN", 300, 1, 100_000),
     rateLimitWritesPerMin: int(env, "RATE_LIMIT_WRITES_PER_MIN", 30, 1, 10_000),
@@ -261,6 +274,18 @@ export function loadConfig(env: Env = process.env): ServiceConfig {
     ...workerConfig(env),
     ...evmConfig(env),
   };
+}
+
+/**
+ * WEBAUTHN_ALLOW_LOCALHOST (default off): localhost is a signing origin only outside
+ * production (decision W3), so it is refused on Railway and with NODE_ENV=production.
+ */
+function webauthnAllowLocalhost(env: Env, platform: "railway" | "local"): boolean {
+  const allow = bool(env, "WEBAUTHN_ALLOW_LOCALHOST", false);
+  if (allow && (platform === "railway" || env["NODE_ENV"] === "production")) {
+    throw new ConfigError("WEBAUTHN_ALLOW_LOCALHOST is for local development only: refused on Railway and with NODE_ENV=production");
+  }
+  return allow;
 }
 
 /** Railway injects these into every deployment (and `railway run`). */

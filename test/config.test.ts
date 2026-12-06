@@ -30,6 +30,8 @@ describe("loadConfig", () => {
       marketRefreshSecs: 60,
       solanaRpcUrl: "https://api.devnet.solana.com",
       delegateCheck: true,
+      webauthnAllowLocalhost: false,
+      niaraWalletCacheSecs: 15,
       workerEnabled: false,
       solanaOperatorKeypair: null,
       workerPollSecs: 5,
@@ -53,6 +55,17 @@ describe("loadConfig", () => {
       port: 9000,
       maxOpenOrdersPerWallet: 5,
     });
+  });
+
+  it("accepts passkeys from localhost only outside production (W3), and bounds the Niara wallet cache", () => {
+    const base = { ...NO_WORKER, DATABASE_URL: URL_OK };
+    expect(loadConfig({ ...base, WEBAUTHN_ALLOW_LOCALHOST: "on" }).webauthnAllowLocalhost).toBe(true);
+    // TEST ONLY: placeholder Railway id.
+    expect(() => loadConfig({ ...base, WEBAUTHN_ALLOW_LOCALHOST: "on", RAILWAY_ENVIRONMENT_ID: "test-env-id" })).toThrow(/local development only/);
+    expect(() => loadConfig({ ...base, WEBAUTHN_ALLOW_LOCALHOST: "on", NODE_ENV: "production" })).toThrow(/local development only/);
+    expect(loadConfig({ ...base, RAILWAY_ENVIRONMENT_ID: "test-env-id" }).webauthnAllowLocalhost).toBe(false);
+    expect(loadConfig({ ...base, NIARA_WALLET_CACHE_SECS: "0" }).niaraWalletCacheSecs).toBe(0);
+    expect(() => loadConfig({ ...base, NIARA_WALLET_CACHE_SECS: "301" })).toThrow(/NIARA_WALLET_CACHE_SECS/);
   });
 
   it("listens on HOST and PORT: loopback locally, 0.0.0.0 on Railway (detected by its injected variables)", () => {

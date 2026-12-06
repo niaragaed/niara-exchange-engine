@@ -198,7 +198,7 @@ Not checked: the signCount (passkeys synced across devices report 0) and the AT 
 Extensions (ED flag, bytes after the 37th) are allowed, as on-chain.
 
 These rules say an assertion is well formed and signed by `publicKey`. Whether that key
-is one of the wallet's current passkeys is checked on-chain by the engine (§5).
+is one of the wallet's current passkeys is checked on-chain by the engine (§6).
 
 ## 5. Vectors
 
@@ -217,3 +217,29 @@ The wallet app can check that it builds the same `challenges[].challengeHex` fro
 intent, and that its own verifier (`webauthn-check.ts`) agrees on every `assertions[]`
 entry. Re-running the generator draws a new test passkey (and ECDSA draws a random
 nonce), so keys, wallet address and signatures change; the rules do not.
+
+## 6. The wallet's devices (W6 at admission)
+
+After the rules, the order service reads the intent's (or cancellation's) `wallet` on
+Solana (`src/solana/niara-wallet.ts`) and requires `publicKey` to be one of its current
+passkeys:
+
+- The account must be owned by `niara_wallet` (`62hYjowYhyhzWNTxMeoNi4fzABn6LaS3qvGeCfitXYSA`),
+  start with the `Wallet` discriminator, be 534 bytes (current layout) or 313 (legacy),
+  hold at most 4 passkeys, and sit at its own PDA `["wallet", id, bump]`: the checks of
+  `Wallet::load`. Otherwise 422 `not_a_niara_wallet`.
+- `publicKey` must equal, byte for byte, one of `Wallet.passkeys[].pubkey` (compressed).
+  Otherwise 401 `unknown_passkey`. Any current device may sign an order or cancel any of
+  the wallet's orders.
+- A wallet that cannot be read answers 503 `chain_unavailable` (try again).
+- At admission the answer may come from a cache younger than `NIARA_WALLET_CACHE_SECS`
+  (default 15 s). The settlement worker never uses it: it reads the wallet again before
+  each settlement.
+- A Niara wallet's orders are all passkey-signed: a cancellation signed with another
+  scheme than its order is refused (422 `wrong_signature_scheme`).
+
+Stored with the order (migration `20261206120000_webauthn_signatures`):
+`orders.signature_scheme = 'webauthn'`, `orders.signer_public_key` (the signing passkey),
+`orders.intent_signature` = base64url of `r || s`, and the whole assertion in
+`webauthn_assertions` (purpose `intent`; a cancellation's under purpose `cancel`, with
+`orders.cancel_signature`), enough to verify each signature again.
