@@ -1,8 +1,10 @@
 import type { Queryable } from "../db/database.ts";
-import { insertMatch, insertOrder, insertReversal, updateOrderState, type OrderClosing } from "../db/repository.ts";
+import { insertMatch, insertOrder, insertReversal, insertWebAuthnAssertion, updateOrderState, type OrderClosing } from "../db/repository.ts";
 import { setMatchStatus, writeSettlement } from "../db/settlements.ts";
 import type { EngineEvent, MatchFault, MatchingEngine, OrderView, Reversal } from "../engine/engine.ts";
 import type { Match } from "../engine/types.ts";
+import type { SignatureScheme } from "../intents/verify.ts";
+import type { WebAuthnAssertion } from "../intents/webauthn.ts";
 import type { Catalog } from "./catalog.ts";
 
 /**
@@ -27,6 +29,10 @@ export interface IntentRecord {
   nonce: string;
   intentVersion: number;
   intentSignature: string;
+  /** Absent: the scheme of the chain's wallets (ed25519 on Solana, eip712 on EVM). */
+  signatureScheme?: SignatureScheme;
+  /** webauthn: the passkey's assertion, stored whole (`webauthn_assertions`). */
+  webauthn?: WebAuthnAssertion;
 }
 
 function dbAssetOf(catalog: Catalog, o: { chain: OrderView["chain"]; asset: string }): string {
@@ -107,7 +113,10 @@ export async function persistPlacement(
     visibleQuantity: o.visibleQuantity ?? null,
     // A new order's priority is its seq: a refresh only happens to a resting slice.
     prioritySeq: null,
+    ...(record.signatureScheme !== undefined && { signatureScheme: record.signatureScheme }),
+    signerPublicKey: record.webauthn?.publicKey ?? null,
   });
+  if (record.webauthn) await insertWebAuthnAssertion(tx, o.id, "intent", record.webauthn);
   for (const m of placed.matches) await insertMatch(tx, m, dbAssetOf(catalog, m));
   // The new order is already written in its final state.
   await persistEvents(tx, engine, placed.events, new Set([o.id]));

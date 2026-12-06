@@ -65,6 +65,9 @@ function row(overrides: Partial<OrderRow> & Pick<OrderRow, "seq" | "wallet" | "s
     displayQuantity: overrides.displayQuantity ?? null,
     visibleQuantity: overrides.visibleQuantity ?? null,
     prioritySeq: overrides.prioritySeq ?? null,
+    // Migration 20261206120000: an EVM wallet's EIP-712 signature.
+    signatureScheme: overrides.signatureScheme ?? "eip712",
+    signerPublicKey: overrides.signerPublicKey ?? null,
   };
 }
 

@@ -339,7 +339,7 @@ describe("row level security", () => {
         where relnamespace = 'public'::regnamespace and relkind = 'r' order by relname`,
     );
     expect(r.rows).toEqual(
-      ["chains", "listings", "match_reversals", "matches", "orders", "settlements"].map((relname) => ({
+      ["chains", "listings", "match_reversals", "matches", "orders", "settlements", "webauthn_assertions"].map((relname) => ({
         relname,
         relrowsecurity: true,
       })),

@@ -1,6 +1,8 @@
 import type { ChainId } from "../chains.ts";
 import type { CancelReason, OrderStatus } from "../engine/engine.ts";
 import type { AssetClass, ListingStatus, Match, Side, TimeInForce } from "../engine/types.ts";
+import type { SignatureScheme } from "../intents/verify.ts";
+import type { WebAuthnAssertion } from "../intents/webauthn.ts";
 import type { Database, Queryable } from "./database.ts";
 
 /**
@@ -155,6 +157,13 @@ export interface OrderRow {
   visibleQuantity?: bigint | null;
   /** Icebergs: the time priority of the current slice once refreshed; null = `seq`. */
   prioritySeq?: number | null;
+  /**
+   * Migration 20261206120000: how the intent was signed. Absent on insert = the scheme of
+   * the chain's wallets (ed25519 on Solana, eip712 on EVM), set by the database.
+   */
+  signatureScheme?: SignatureScheme;
+  /** webauthn only: the signing passkey (compressed P-256, 33 bytes). */
+  signerPublicKey?: Uint8Array | null;
 }
 
 /**
@@ -174,7 +183,8 @@ export const ORDER_COLUMNS = `id::text, seq::text, chain_id, asset, side::text, 
   limit_price::text, payment_asset, wallet, nonce, extract(epoch from expires_at)::bigint::text as expires_at,
   intent_version, intent_signature, filled_quantity::text, settled_quantity::text, released_quantity::text,
   voided_quantity::text, status::text, cancel_reason::text, cancel_signature, time_in_force::text,
-  display_quantity::text, visible_quantity::text, priority_seq::text`;
+  display_quantity::text, visible_quantity::text, priority_seq::text, signature_scheme::text,
+  encode(signer_public_key, 'hex') as signer_public_key`;
 
 export interface RawOrder {
   id: string;
@@ -202,6 +212,9 @@ export interface RawOrder {
   display_quantity: string | null;
   visible_quantity: string | null;
   priority_seq: string | null;
+  signature_scheme: SignatureScheme;
+  /** hex */
+  signer_public_key: string | null;
 }
 
 export function toOrderRow(o: RawOrder): OrderRow {
@@ -231,6 +244,8 @@ export function toOrderRow(o: RawOrder): OrderRow {
     displayQuantity: o.display_quantity === null ? null : BigInt(o.display_quantity),
     visibleQuantity: o.visible_quantity === null ? null : BigInt(o.visible_quantity),
     prioritySeq: o.priority_seq === null ? null : Number(o.priority_seq),
+    signatureScheme: o.signature_scheme,
+    signerPublicKey: o.signer_public_key === null ? null : Uint8Array.from(Buffer.from(o.signer_public_key, "hex")),
   };
 }
 
@@ -303,10 +318,10 @@ export async function insertOrder(tx: Queryable, o: OrderRow): Promise<void> {
     `insert into public.orders
        (id, seq, chain_id, asset, side, quantity, lot_size, limit_price, payment_asset, wallet, nonce,
         expires_at, intent_version, intent_signature, filled_quantity, status, cancel_reason, cancel_signature,
-        time_in_force, display_quantity, visible_quantity, priority_seq)
+        time_in_force, display_quantity, visible_quantity, priority_seq, signature_scheme, signer_public_key)
      overriding system value
      values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, to_timestamp($12), $13, $14, $15, $16, $17, $18, $19,
-             $20, $21, $22)`,
+             $20, $21, $22, $23::public.signature_scheme, decode($24, 'hex'))`,
     [
       o.id,
       o.seq,
@@ -330,8 +345,47 @@ export async function insertOrder(tx: Queryable, o: OrderRow): Promise<void> {
       o.displayQuantity?.toString() ?? null,
       o.visibleQuantity?.toString() ?? null,
       o.prioritySeq ?? null,
+      o.signatureScheme ?? null,
+      o.signerPublicKey ? Buffer.from(o.signerPublicKey).toString("hex") : null,
     ],
   );
+}
+
+/** Why a passkey assertion is kept: the order's intent, or the wallet's cancellation of it. */
+export type AssertionPurpose = "intent" | "cancel";
+
+/**
+ * Stores a passkey assertion exactly as received (migration 20261206120000, append-only).
+ * At commit the database checks it against the order: its signer and stored signature.
+ */
+export async function insertWebAuthnAssertion(tx: Queryable, orderId: string, purpose: AssertionPurpose, a: WebAuthnAssertion): Promise<void> {
+  const h = (b: Uint8Array) => Buffer.from(b).toString("hex");
+  await tx.query(
+    `insert into public.webauthn_assertions (order_id, purpose, public_key, authenticator_data, client_data_json, signature)
+     values ($1, $2, decode($3, 'hex'), decode($4, 'hex'), decode($5, 'hex'), decode($6, 'hex'))`,
+    [orderId, purpose, h(a.publicKey), h(a.authenticatorData), h(a.clientDataJSON), h(a.signature)],
+  );
+}
+
+/** The stored passkey assertions of an order (to verify them again), by purpose. */
+export async function loadWebAuthnAssertions(tx: Queryable, orderId: string): Promise<Partial<Record<AssertionPurpose, WebAuthnAssertion>>> {
+  const r = await tx.query<{ purpose: AssertionPurpose; public_key: string; authenticator_data: string; client_data_json: string; signature: string }>(
+    `select purpose, encode(public_key, 'hex') as public_key, encode(authenticator_data, 'hex') as authenticator_data,
+            encode(client_data_json, 'hex') as client_data_json, encode(signature, 'hex') as signature
+       from public.webauthn_assertions where order_id = $1`,
+    [orderId],
+  );
+  const b = (x: string) => Uint8Array.from(Buffer.from(x, "hex"));
+  const out: Partial<Record<AssertionPurpose, WebAuthnAssertion>> = {};
+  for (const row of r.rows) {
+    out[row.purpose] = {
+      publicKey: b(row.public_key),
+      authenticatorData: b(row.authenticator_data),
+      clientDataJSON: b(row.client_data_json),
+      signature: b(row.signature),
+    };
+  }
+  return out;
 }
 
 /**
@@ -412,10 +466,11 @@ export const REQUIRED_MIGRATIONS = [
   "20261122120000_listing_metadata",
   "20261124120000_time_in_force",
   "20261127120000_iceberg_orders",
+  "20261206120000_webauthn_signatures",
 ] as const;
 
 /** The required migrations that are not applied yet (empty when the schema is ready). */
-type MigrationKey = "match_reversals" | "cancel_reasons" | "listing_metadata" | "time_in_force" | "iceberg_orders";
+type MigrationKey = "match_reversals" | "cancel_reasons" | "listing_metadata" | "time_in_force" | "iceberg_orders" | "webauthn_signatures";
 
 export async function missingMigrations(tx: Queryable): Promise<string[]> {
   const r = await tx.query<Record<MigrationKey, boolean>>(
@@ -427,7 +482,9 @@ export async function missingMigrations(tx: Queryable): Promise<string[]> {
             exists (select 1 from information_schema.columns
                      where table_schema = 'public' and table_name = 'orders' and column_name = 'time_in_force') as time_in_force,
             exists (select 1 from information_schema.columns
-                     where table_schema = 'public' and table_name = 'orders' and column_name = 'display_quantity') as iceberg_orders`,
+                     where table_schema = 'public' and table_name = 'orders' and column_name = 'display_quantity') as iceberg_orders,
+            exists (select 1 from information_schema.columns
+                     where table_schema = 'public' and table_name = 'orders' and column_name = 'signature_scheme') as webauthn_signatures`,
   );
   const row = r.rows[0];
   return REQUIRED_MIGRATIONS.filter((m) => row?.[m.slice(15) as MigrationKey] !== true);
