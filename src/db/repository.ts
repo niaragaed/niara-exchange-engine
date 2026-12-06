@@ -318,6 +318,31 @@ export async function ordersOfRemovedPasskeys(tx: Queryable, chain: ChainId, wal
   return r.rows.map((row) => row.id);
 }
 
+/** A passkey-signed order that is still open, partially filled or stale, with its signer. */
+export interface PasskeySignedOrder {
+  id: string;
+  wallet: string;
+  signer: Uint8Array;
+}
+
+/**
+ * The passkey-signed orders on `chain` still open, partially filled or stale (of `wallet`
+ * only, when given), with their signing passkeys, oldest first: what a passkey re-check
+ * compares with the wallets' current devices (W6; `POST /v1/wallets/:wallet/passkeys/recheck`
+ * and the periodic sweep).
+ */
+export async function livePasskeySignedOrders(tx: Queryable, chain: ChainId, wallet?: string): Promise<PasskeySignedOrder[]> {
+  const r = await tx.query<{ id: string; wallet: string; signer: string }>(
+    `select id::text, wallet, encode(signer_public_key, 'hex') as signer from public.orders
+      where chain_id = $1 and signer_public_key is not null
+        and status in ('open', 'partially_filled', 'stale')
+        and ($2::text is null or wallet = $2)
+      order by seq`,
+    [chain, wallet ?? null],
+  );
+  return r.rows.map((row) => ({ id: row.id, wallet: row.wallet, signer: Uint8Array.from(Buffer.from(row.signer, "hex")) }));
+}
+
 /** Orders of (chain, wallet) that are not terminal and not past their expiry at `now`. */
 export async function countOpenOrders(tx: Queryable, chain: ChainId, wallet: string, now: number): Promise<number> {
   const r = await tx.query<{ n: string }>(

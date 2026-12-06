@@ -8,6 +8,8 @@ import {
   findOrderByNonce,
   insertWebAuthnAssertion,
   livePasskeyOrders,
+  livePasskeySignedOrders,
+  type PasskeySignedOrder,
   ordersOfRemovedPasskeys,
   missingMigrations,
   loadChains,
@@ -121,6 +123,9 @@ export interface FailedMatch {
    */
   passkeysRemoved?: readonly { wallet: string; publicKey: Uint8Array }[];
 }
+
+/** The chain Niara wallets (and so passkey-signed orders) live on. */
+export const NIARA_WALLET_CHAIN: ChainId = "solana-devnet";
 
 export class NotSingleInstanceError extends Error {
   constructor() {
@@ -535,6 +540,65 @@ export class OrderService {
       });
     }
     return stale;
+  }
+
+  /**
+   * W6 on request (`POST /v1/wallets/:wallet/passkeys/recheck`, no auth: the engine trusts
+   * only the chain). A wallet without live passkey-signed orders is answered at once,
+   * without reading the chain (no RPC amplification). Otherwise its devices are read
+   * on-chain now (`confirmed`; the admission cache is bypassed, then dropped for the
+   * wallet), and every live order whose signing passkey is no longer one of them is
+   * cancelled (`passkey_removed`). 503 `chain_unavailable` if the read fails: nothing is
+   * cancelled.
+   */
+  async recheckPasskeys(wallet: string): Promise<Reply> {
+    if (!isSolanaAddress(wallet)) return error(400, "invalid_wallet", "wallet must be a base58 Solana address");
+    const orders = await asServiceRole(this.deps.db, (tx) => livePasskeySignedOrders(tx, NIARA_WALLET_CHAIN, wallet));
+    if (orders.length === 0) return { status: 200, body: { cancelled: [] } };
+    const directory = this.deps.niaraWallets;
+    if (!directory) return error(422, "webauthn_not_enabled", "this service does not accept passkey signatures");
+    let devices: Uint8Array[] | null;
+    try {
+      devices = await directory.passkeys(wallet, { fresh: true });
+    } catch (e) {
+      this.deps.log?.("niara_wallet_read_failed", { wallet, error: e instanceof Error ? e.message : String(e) });
+      return error(503, "chain_unavailable", "could not read the Niara wallet on-chain; nothing was cancelled; try again");
+    } finally {
+      directory.invalidate(wallet);
+    }
+    return this.cancelOrphanedPasskeyOrders(orders, new Map([[wallet, devices]]), "recheck");
+  }
+
+  /**
+   * W6: cancels (`passkey_removed`) each order of `orders` whose signing passkey is not
+   * among its wallet's current devices in `devices` (null: the wallet is no longer a
+   * Niara wallet, so none of its passkeys count). Wallets missing from `devices` (their
+   * read failed) are left alone. `orders` must have been read from the database BEFORE
+   * the devices were read on-chain: an order signed by a passkey added after that read is
+   * then not in `orders`, so it is never cancelled by mistake. One transaction, under the
+   * mutex; an order no longer live by then is skipped. `{ cancelled: [order ids] }`.
+   */
+  async cancelOrphanedPasskeyOrders(
+    orders: readonly PasskeySignedOrder[],
+    devices: ReadonlyMap<string, readonly Uint8Array[] | null>,
+    source: "recheck" | "sweep",
+  ): Promise<Reply> {
+    const orphans = orders.filter((o) => {
+      if (!devices.has(o.wallet)) return false;
+      const keys = devices.get(o.wallet);
+      return !keys || !hasPasskey(keys, o.signer);
+    });
+    if (orphans.length === 0) return { status: 200, body: { cancelled: [] } };
+    return this.exclusive(async (tx) => {
+      const events = orphans.flatMap((o) => this.engine.cancelUnsigned(o.id, "passkey_removed"));
+      await persistEvents(tx, this.engine, events);
+      const cancelled = events.map((e) => e.orderId);
+      if (cancelled.length > 0) {
+        const wallets = [...new Set(orphans.filter((o) => cancelled.includes(o.id)).map((o) => o.wallet))];
+        this.deps.log?.("passkey_removed_orders_cancelled", { source, wallets, orders: cancelled });
+      }
+      return { status: 200, body: { cancelled } };
+    });
   }
 
   /**

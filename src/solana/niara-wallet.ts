@@ -85,6 +85,8 @@ export interface NiaraWalletDirectory {
    * trusted there). Throws on RPC trouble.
    */
   passkeys(wallet: string, options: { fresh: boolean }): Promise<Uint8Array[] | null>;
+  /** Drops the cached answer for `wallet`: the next admission reads the chain. */
+  invalidate(wallet: string): void;
 }
 
 export function niaraWalletDirectory(
@@ -117,6 +119,9 @@ export function niaraWalletDirectory(
       // Bounded: old entries go first (Map keeps insertion order).
       if (cache.size > 10_000) cache.delete(cache.keys().next().value!);
       return passkeys;
+    },
+    invalidate(wallet) {
+      cache.delete(wallet);
     },
   };
 }

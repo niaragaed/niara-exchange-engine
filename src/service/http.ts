@@ -2,8 +2,10 @@ import { Hono, type Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { cors } from "hono/cors";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
+import { isSolanaAddress } from "../intents/validate.ts";
+import { WALLET_ORIGIN } from "../intents/webauthn.ts";
 import type { OrderService, Reply } from "./order-service.ts";
-import { RateLimiter } from "./rate-limit.ts";
+import { NO_CLIENT_IP, RateLimiter } from "./rate-limit.ts";
 import { deployedCommit } from "./version.ts";
 
 /**
@@ -18,6 +20,8 @@ import { deployedCommit } from "./version.ts";
  *   GET  /v1/matches?chain=&wallet=[&limit=&before=] a wallet's matches with settlement status and tx hash (unsigned: testnet only)
  *   GET  /v1/matches/:id                             a match's settlement status and tx hash
  *   GET  /v1/trades/:chain/:asset[?limit=&before=&since=]  settled trades of a market (no wallets)
+ *   POST /v1/wallets/:wallet/passkeys/recheck        (no body, no auth) cancel the wallet's live orders signed by a
+ *                                                    passkey no longer on it, read on-chain now; {cancelled: [ids]}
  *   GET  /health                                     {status: "ok", commit}; "standby" while waiting for the instance lock
  *                                                    (commit: the deployed git commit's short SHA, or "unknown")
  *
@@ -30,9 +34,15 @@ import { deployedCommit } from "./version.ts";
  * `rate_limited` with Retry-After (and the CORS header for a listed origin, so the
  * site can read it).
  *
+ * The passkey re-check route has its own limits besides: at most 6 per minute per wallet
+ * and 30 per minute per client IP (the same key: Railway's X-Real-IP, never
+ * X-Forwarded-For), 429 `rate_limited` with Retry-After.
+ *
  * CORS: only the exact origins of `corsOrigins` (CORS_ORIGINS) get
  * `Access-Control-Allow-Origin`, never `*`; methods GET, POST, OPTIONS; request header
  * content-type; no credentials. Preflights (OPTIONS) are answered 204 for every path.
+ * The Niara Wallet app's origin (https://wallet.niaraglobal.com) is allowed on the
+ * passkey re-check route only (`RECHECK_PATH`), not added to the list.
  */
 export interface EdgeOptions {
   corsOrigins?: readonly string[];
@@ -47,6 +57,24 @@ export interface EdgeOptions {
   log?: (event: string, data?: Record<string, unknown>) => void;
   /** The deployed commit /health reports; default: `deployedCommit()` (RAILWAY_GIT_COMMIT_SHA). */
   commit?: string;
+  /**
+   * Limits of `POST /v1/wallets/:wallet/passkeys/recheck` (defaults: 6 per minute per
+   * wallet, 30 per minute per client IP). The IP key and clock default to `rateLimit`'s.
+   */
+  recheck?: { perWalletPerMinute?: number; perIpPerMinute?: number; key?: (c: Context) => string; now?: () => number };
+}
+
+/** The passkey re-check route, the only one the Niara Wallet app's origin may call. */
+export const RECHECK_PATH = /^\/v1\/wallets\/[^/]+\/passkeys\/recheck$/;
+
+/** Whether `origin` may read the response to a request for `path` (CORS). */
+function allowedOrigin(origins: readonly string[], origin: string, path: string): boolean {
+  return origins.includes(origin) || (origin === WALLET_ORIGIN && RECHECK_PATH.test(path));
+}
+
+function rateLimited(c: Context, retryAfterSecs: number, what: string) {
+  c.header("Retry-After", String(retryAfterSecs));
+  return c.json({ error: "rate_limited", detail: `too many ${what}; retry in ${retryAfterSecs} s`, retryAfterSecs }, 429);
 }
 
 const TESTNET_NOTICE = "TESTNET ONLY: no real assets, no real money. Solana devnet matches are settled on devnet by the settlement worker.";
@@ -100,6 +128,21 @@ export function createApp(service: OrderService, options: EdgeOptions & { maxBod
 
   app.get("/v1/matches/:id", async (c) => send(c, await service.settlementStatus(c.req.param("id"))));
 
+  // W6 on request, from the Niara Wallet app after a passkey is removed. No body, no auth.
+  const recheckNow = options.recheck?.now ?? options.rateLimit?.now ?? Date.now;
+  const recheckKey = options.recheck?.key ?? options.rateLimit?.key ?? (() => NO_CLIENT_IP);
+  const recheckByIp = new RateLimiter({ perMinute: options.recheck?.perIpPerMinute ?? 30, now: recheckNow });
+  const recheckByWallet = new RateLimiter({ perMinute: options.recheck?.perWalletPerMinute ?? 6, now: recheckNow });
+  app.post("/v1/wallets/:wallet/passkeys/recheck", async (c) => {
+    const byIp = recheckByIp.take(recheckKey(c));
+    if (!byIp.ok) return rateLimited(c, byIp.retryAfterSecs, "passkey re-checks from this address");
+    const wallet = c.req.param("wallet");
+    if (!isSolanaAddress(wallet)) return c.json({ error: "invalid_wallet", detail: "wallet must be a base58 Solana address" }, 400);
+    const byWallet = recheckByWallet.take(wallet);
+    if (!byWallet.ok) return rateLimited(c, byWallet.retryAfterSecs, "passkey re-checks of this wallet");
+    return send(c, await service.recheckPasskeys(wallet));
+  });
+
   app.get("/health", (c) =>
     c.json({ status: "ok", testnet: true, commit: options.commit ?? deployedCommit(), notice: TESTNET_NOTICE }),
   );
@@ -132,7 +175,7 @@ function installEdge(app: Hono, options: EdgeOptions): void {
       const verdict = (write ? writes : reads).take(rl.key(c));
       if (verdict.ok) return next();
       const origin = c.req.header("origin");
-      if (origin && origins.includes(origin)) {
+      if (origin && allowedOrigin(origins, origin, c.req.path)) {
         c.header("Access-Control-Allow-Origin", origin);
         c.header("Vary", "Origin");
       }
@@ -150,7 +193,7 @@ function installEdge(app: Hono, options: EdgeOptions): void {
   app.use(
     "*",
     cors({
-      origin: (origin) => (origins.includes(origin) ? origin : null),
+      origin: (origin, c) => (allowedOrigin(origins, origin, c.req.path) ? origin : null),
       allowMethods: ["GET", "POST", "OPTIONS"],
       allowHeaders: ["content-type"],
       credentials: false,
