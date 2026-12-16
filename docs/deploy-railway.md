@@ -96,6 +96,8 @@ Before the operator keys are loaded, the service fails the deployment rather tha
 live if any of these is wrong:
 
 - the configuration;
+- the post-quantum TLS policy: the runtime must be able to offer X25519MLKEM768
+  (`tls_policy` line, [crypto-policy.md](crypto-policy.md));
 - the database connection, including TLS;
 - the RPC chain checks (genesis hash, chain id);
 - the operator keys.
@@ -237,6 +239,15 @@ be checked in the Railway dashboard (the deployment's commit).
 ```bash
 curl -sS https://api.niaraglobal.com/health
 ```
+
+**Post-quantum TLS (deploy logs).** Right after `starting`, look for `tls_policy` with
+`"pq":true`. Then look for one `tls_upstream` line per upstream: `postgres`, `solana-rpc`,
+and `evm-rpc:<chain>` for each settlement chain. Each line gives the host, `tls` and
+`group`. `"group":"X25519MLKEM768","pq":true` means the link has post-quantum key
+exchange. The Supabase pooler answered `X25519` (classical) on 2026-12-16; that is
+expected until Supabase supports the hybrid. A private RPC URL that shows `"pq":false`
+should be replaced (docs/crypto-policy.md §4). The lines name hosts only, never a path,
+query or key.
 
 **Markets.**
 

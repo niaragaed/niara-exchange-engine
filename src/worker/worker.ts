@@ -1,3 +1,4 @@
+import { scrubUrls } from "../net/url-secrets.ts";
 import type { AttemptState, SentAttempt, SettlementAdapter } from "../adapters/settlement-adapter.ts";
 import { CHAINS, type ChainId } from "../chains.ts";
 import type { Database } from "../db/database.ts";
@@ -10,6 +11,9 @@ import type { Match } from "../engine/types.ts";
 import { matchNeeds, type CoverageChecker, type CoverageNeed } from "../solana/coverage.ts";
 import { SettlementFailure } from "../adapters/failure.ts";
 import { EVM_COVERAGE_ERRORS } from "../evm/errors.ts";
+
+/** Re-exported: the sweep and the tests import it from here. */
+export { scrubUrls };
 
 /**
  * Settlement worker. TESTNET ONLY.
@@ -114,13 +118,6 @@ export type ErrorClass =
   | "passkey_removed"
   | "unclassified";
 
-/**
- * Masks URLs in a text that goes to the logs (an RPC URL can carry an API key in its
- * path or query). The service's log function also redacts the configured secrets.
- */
-export function scrubUrls(text: string): string {
-  return text.replace(/\b(?:https?|wss?):\/\/[^\s"'<>)]+/gi, "<url>");
-}
 
 function errorClassOf(e: unknown): ErrorClass {
   return e instanceof SettlementFailure ? e.kind : "unclassified";

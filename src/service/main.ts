@@ -3,6 +3,7 @@ import { serve } from "@hono/node-server";
 import { getConnInfo } from "@hono/node-server/conninfo";
 import { ConfigError, describeConfig, loadConfig, redactSecrets } from "../config.ts";
 import { connectPg } from "../db/pg.ts";
+import { applyTlsPolicy, probeUpstream, upstreamTls, PQ_GROUP, type UpstreamTls } from "../net/tls-policy.ts";
 import { missingMigrations } from "../db/repository.ts";
 import { randomMatchId } from "../engine/random-id.ts";
 import { solanaCoverageChecker, splDelegationReader, type DelegationReader } from "../solana/coverage.ts";
@@ -47,7 +48,18 @@ function log(event: string, data: Record<string, unknown> = {}): void {
   console.log(redactSecrets(JSON.stringify({ at: new Date().toISOString(), event, ...data })));
 }
 
+/**
+ * One line per upstream with the TLS group it negotiated. The host is kept (it names
+ * the provider); every other part of a configured URL is still removed.
+ */
+function logTls(record: UpstreamTls): void {
+  console.log(redactSecrets(JSON.stringify({ at: new Date().toISOString(), event: "tls_upstream", ...record }), process.env, { keepHosts: true }));
+}
+
 async function main(): Promise<void> {
+  // Before the first connection: every TLS client of the process offers the hybrid
+  // post-quantum group first (docs/crypto-policy.md).
+  const tlsPolicy = applyTlsPolicy();
   let config;
   try {
     config = loadConfig();
@@ -60,6 +72,11 @@ async function main(): Promise<void> {
   }
   const settledOn = ["solana-devnet", ...config.evmSettlementChains].join(", ");
   log("starting", { notice: `TESTNET ONLY: no real assets, no real money; settlement on ${settledOn}`, ...describeConfig(config) });
+  log("tls_policy", { ...tlsPolicy });
+  if (!tlsPolicy.pq) {
+    log("refused_to_start", { error: `this Node.js (OpenSSL ${tlsPolicy.openssl}) cannot offer ${PQ_GROUP}; the post-quantum TLS policy needs OpenSSL 3.5 or later` });
+    process.exit(2);
+  }
 
   let stopping = false;
   const die = (event: string, err: unknown): never => {
@@ -69,6 +86,7 @@ async function main(): Promise<void> {
   const db = await connectPg(config.databaseUrl, (err) => {
     if (!stopping) die("database_connection_lost", err);
   });
+  logTls(upstreamTls("postgres", config.databaseUrl, "connection", db.tls));
   // Before listening: a deployment that lands before its migrations exits without ever
   // answering /health, so the platform keeps the previous deployment serving.
   const missing = await missingMigrations(db);
@@ -83,6 +101,13 @@ async function main(): Promise<void> {
     const chain = deployedChain(evmSettings, id, { requireReviewed: true });
     evm.push({ chain, client: await connectEvm(id, httpTransport(rpcUrlFor(id))) });
   }
+  // The RPC clients keep their sockets inside their HTTP agents: one extra handshake per
+  // host, with the same settings, tells what they negotiate. In the background: a slow
+  // host delays only its own line.
+  void Promise.all([
+    probeUpstream("solana-rpc", config.solanaRpcUrl),
+    ...config.evmSettlementChains.map((id) => probeUpstream(`evm-rpc:${id}`, rpcUrlFor(id))),
+  ]).then((records) => records.forEach(logTls));
 
   // Niara Wallet devices, for passkey-signed orders (docs/webauthn-intent-spec.md).
   const niaraWallets = niaraWalletDirectory(solana, { ttlMs: config.niaraWalletCacheSecs * 1000, nowMs: Date.now });

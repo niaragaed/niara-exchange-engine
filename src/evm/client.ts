@@ -1,6 +1,7 @@
 import { createPublicClient, http, type Chain, type PublicClient, type Transport } from "viem";
 import { baseSepolia, hyperliquidEvmTestnet, robinhoodTestnet, tempoModerato } from "viem/chains";
 import { CHAINS } from "../chains.ts";
+import { redactError } from "../net/url-secrets.ts";
 import type { EvmChainId } from "./settings.ts";
 
 /**
@@ -52,6 +53,22 @@ export async function connectEvm(chain: EvmChainId, transport: Transport): Promi
   return client;
 }
 
+/**
+ * viem's HTTP transport, whose errors leave without the URL's credentials: viem puts
+ * "URL: <url>" in its messages and the URL in `HttpRequestError.url`, and those reach
+ * logs and the settlements table. The error keeps its class (errors.ts classifies it).
+ */
 export function httpTransport(url: string): Transport {
-  return http(url, { retryCount: 0, timeout: 20_000 });
+  const inner = http(url, { retryCount: 0, timeout: 20_000 });
+  return ((params: Parameters<typeof inner>[0]) => {
+    const t = inner(params);
+    const request: typeof t.request = async (args, options) => {
+      try {
+        return await t.request(args, options);
+      } catch (e) {
+        throw redactError(e, url);
+      }
+    };
+    return { ...t, request };
+  }) as Transport;
 }

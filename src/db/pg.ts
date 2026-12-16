@@ -1,4 +1,6 @@
+import tls from "node:tls";
 import pg from "pg";
+import { describeTls, type TlsDescription } from "../net/tls-policy.ts";
 import type { Database, Queryable } from "./database.ts";
 
 /**
@@ -12,12 +14,25 @@ import type { Database, Queryable } from "./database.ts";
  * Use a direct or session-mode connection string (Supabase port 5432), never the
  * transaction pooler (port 6543): a pooled connection would not keep the session lock.
  */
-export async function connectPg(connectionString: string, onLost: (err: Error) => void): Promise<Database> {
+export async function connectPg(
+  connectionString: string,
+  onLost: (err: Error) => void,
+): Promise<Database & { tls: TlsDescription | null }> {
   const client = new pg.Client({ connectionString, application_name: "niara-order-service" });
   client.on("error", onLost);
   client.on("end", () => onLost(new Error("database connection ended")));
   await client.connect();
-  return pgDatabase(client);
+  return { ...pgDatabase(client), tls: pgTls(client) };
+}
+
+/**
+ * What the live connection negotiated (null: not TLS). pg keeps its socket as
+ * `connection.stream`, replaced by the TLSSocket after the SSLRequest upgrade; read
+ * defensively, since that field is not part of pg's documented API.
+ */
+export function pgTls(client: unknown): TlsDescription | null {
+  const stream = (client as { connection?: { stream?: unknown } }).connection?.stream;
+  return stream instanceof tls.TLSSocket ? describeTls(stream) : null;
 }
 
 /** Minimal client surface, so the adapter can be tested without a server. */

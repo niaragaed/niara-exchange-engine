@@ -187,6 +187,13 @@ On Railway, the operator keys come from `SOLANA_OPERATOR_KEYPAIR_JSON` and
 `EVM_OPERATOR_KEYSTORE_JSON` (their content), not file paths. The database is
 verified against the committed `config/supabase-ca.crt`.
 
+Post-quantum TLS: every outbound connection offers the hybrid X25519MLKEM768
+first. The service refuses to start on a Node.js whose OpenSSL cannot offer it,
+and logs one `tls_upstream` line per upstream at startup, with the negotiated
+group and the host only. `node --env-file=.env scripts/pq-tls-check.ts` prints
+the same lines without starting the service. See
+[docs/crypto-policy.md](docs/crypto-policy.md).
+
 ## Solana devnet
 
 Program `B311xH3PcEx86gdRbuinrGrh1r9G2qzjDCji8uc6eD9v` (IDL vendored in

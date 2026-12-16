@@ -488,7 +488,11 @@ export function describeConfig(c: ServiceConfig): Record<string, string | number
  * EVM_OPERATOR_KEYSTORE_JSON) in each form they could be printed in. Error messages
  * from drivers can quote any of them.
  */
-export function redactSecrets(text: string, env: Readonly<Record<string, string | undefined>> = process.env): string {
+export function redactSecrets(
+  text: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  options: { keepHosts?: boolean } = {},
+): string {
   const secrets: string[] = [];
   for (const name of ["DATABASE_URL", "SOLANA_RPC_URL", ...EVM_RPC_VARS]) {
     const raw = env[name];
@@ -501,9 +505,12 @@ export function redactSecrets(text: string, env: Readonly<Record<string, string 
         u.password,
         decodeURIComponent(u.username),
         u.username,
-        u.host,
-        u.hostname,
+        // keepHosts: the TLS lines name each upstream by host (docs/crypto-policy.md); the
+        // rest of the URL is still removed.
+        ...(options.keepHosts ? [] : [u.host, u.hostname]),
         u.pathname.length > 1 ? u.pathname : "",
+        // A key in a path segment (`/v2/<key>`) is redacted even when quoted alone.
+        ...u.pathname.split("/").filter((seg) => seg.length >= 8),
         u.search,
         ...u.searchParams.values(),
       );

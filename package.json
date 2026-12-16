@@ -5,7 +5,7 @@
   "description": "Off-chain side of the Niara Exchange (testnet only): order intents, matching engine, settlement worker.",
   "type": "module",
   "engines": {
-    "node": ">=22.18"
+    "node": "^22.20.0 || >=24.5.0"
   },
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json",

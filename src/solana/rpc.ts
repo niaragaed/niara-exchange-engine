@@ -6,6 +6,7 @@ import {
 } from "@solana/web3.js";
 import { base58 } from "@scure/base";
 import { SOLANA_DEVNET_GENESIS } from "../chains.ts";
+import { redactingMethods } from "../net/url-secrets.ts";
 
 /**
  * The narrow Solana RPC surface the adapter, the delegate check, the listing sync and
@@ -94,7 +95,16 @@ const toData = (a: { owner: PublicKey; lamports: number; data: Buffer | Uint8Arr
   data: Uint8Array.from(a.data),
 });
 
+/**
+ * Every method's errors leave without the RPC URL's credentials (path, query, userinfo):
+ * web3.js and node-fetch quote the endpoint in their messages, and those messages reach
+ * logs and the settlements table (`net/url-secrets.ts`).
+ */
 export function connectionRpc(connection: Connection): SolanaRpc {
+  return redactingMethods(rawConnectionRpc(connection), connection.rpcEndpoint);
+}
+
+function rawConnectionRpc(connection: Connection): SolanaRpc {
   return {
     getGenesisHash: () => connection.getGenesisHash(),
     getAccounts: async (keys) => {

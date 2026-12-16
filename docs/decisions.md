@@ -650,6 +650,25 @@ Production testnet API at `https://api.niaraglobal.com`. Testnet only.
   Everything that can fail on a bad configuration runs before the service
   listens, so a bad deploy fails before it goes live: database connection and
   TLS, RPC chain checks, operator keys.
+- **Post-quantum TLS (E4a3).** `tls.DEFAULT_ECDH_CURVE` is set to
+  `*X25519MLKEM768:*X25519:P-256:P-384:P-521` before the first connection.
+  OpenSSL 3.5's defaults already prefer the hybrid; the list is set anyway so
+  that the policy does not depend on a library default, and so that
+  X25519MLKEM768 is the only KEM offered. Node reports a KEM group as `{}`, so
+  only with a single KEM offered can the `tls_upstream` line name it. On a
+  runtime that cannot offer it, the service refuses to start rather than run
+  classical: the image pins Node 22.23.4 (OpenSSL 3.5.9), so this only fires on
+  a regression, and a failed deploy keeps the previous one serving.
+  `engines.node` is `^22.20.0 || >=24.5.0` (the first releases with OpenSSL 3.5).
+  The RPC hosts are probed with one extra handshake each: their clients keep
+  their sockets in agents. Postgres is read from the live socket. The lines
+  keep the host: `redactSecrets(..., { keepHosts: true })`, used for these
+  lines only. Details and the inventory: `docs/crypto-policy.md`.
+- **RPC credentials stay out of errors (E4a3).** The RPC adapters redact their
+  URL's path, query and userinfo from every error at the boundary, in place, so
+  viem's error classes still classify. `writeSettlement` stores no URL, because
+  `GET /v1/matches/:id` serves `settlements.error`. Before this, a node-fetch or
+  viem error quoting a private RPC URL could have reached that public answer.
 
 ## Time in force and market orders (intent v2, migration `20261124120000`)
 

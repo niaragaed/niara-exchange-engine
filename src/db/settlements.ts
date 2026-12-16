@@ -1,3 +1,4 @@
+import { scrubUrls } from "../net/url-secrets.ts";
 import type { ChainId } from "../chains.ts";
 import type { Match, Side } from "../engine/types.ts";
 import type { Queryable } from "./database.ts";
@@ -160,7 +161,8 @@ export async function writeSettlement(
      values ($1, $2, $3, $4, $5, $6)
      on conflict (match_id) do update set
        status = excluded.status, attempts = excluded.attempts, tx_hash = excluded.tx_hash, error = excluded.error`,
-    [s.matchId, s.chain, s.status, s.attempts, s.txHash, s.error],
+    // Served by GET /v1/matches/:id: no URL (an RPC URL may carry its API key) is stored.
+    [s.matchId, s.chain, s.status, s.attempts, s.txHash, s.error === null ? null : scrubUrls(s.error)],
   );
 }
 
