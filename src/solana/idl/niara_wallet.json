@@ -1,0 +1,2792 @@
+{
+  "address": "62hYjowYhyhzWNTxMeoNi4fzABn6LaS3qvGeCfitXYSA",
+  "metadata": {
+    "name": "niara_wallet",
+    "version": "0.1.0",
+    "spec": "0.1.0",
+    "description": "Niara Wallet: non-custodial passkey smart wallet with on-chain agent limits (testnet only)"
+  },
+  "instructions": [
+    {
+      "name": "agent_pay_charge",
+      "docs": [
+        "A Niara wallet's agent pays an open charge within its limits."
+      ],
+      "discriminator": [
+        57,
+        252,
+        52,
+        3,
+        115,
+        77,
+        26,
+        167
+      ],
+      "accounts": [
+        {
+          "name": "agent",
+          "docs": [
+            "The agent's own ed25519 key. It may also pay the fee."
+          ],
+          "signer": true,
+          "relations": [
+            "policy"
+          ]
+        },
+        {
+          "name": "wallet",
+          "relations": [
+            "policy"
+          ]
+        },
+        {
+          "name": "policy",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  97,
+                  103,
+                  101,
+                  110,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "wallet"
+              },
+              {
+                "kind": "account",
+                "path": "agent"
+              }
+            ]
+          }
+        },
+        {
+          "name": "charge",
+          "writable": true
+        },
+        {
+          "name": "rent_payer",
+          "writable": true
+        },
+        {
+          "name": "mint"
+        },
+        {
+          "name": "source",
+          "writable": true
+        },
+        {
+          "name": "destination",
+          "writable": true
+        },
+        {
+          "name": "reference"
+        },
+        {
+          "name": "token_program"
+        },
+        {
+          "name": "event_authority"
+        },
+        {
+          "name": "program"
+        }
+      ],
+      "args": [
+        {
+          "name": "amount",
+          "type": "u64"
+        }
+      ]
+    },
+    {
+      "name": "agent_transfer",
+      "docs": [
+        "Agent path: token transfer within the agent's on-chain policy."
+      ],
+      "discriminator": [
+        199,
+        111,
+        151,
+        49,
+        124,
+        13,
+        150,
+        44
+      ],
+      "accounts": [
+        {
+          "name": "agent",
+          "docs": [
+            "The agent's own ed25519 key. It may also pay the fee."
+          ],
+          "signer": true,
+          "relations": [
+            "policy"
+          ]
+        },
+        {
+          "name": "wallet",
+          "docs": [
+            "account layouts). Read only."
+          ],
+          "relations": [
+            "policy"
+          ]
+        },
+        {
+          "name": "policy",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  97,
+                  103,
+                  101,
+                  110,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "wallet"
+              },
+              {
+                "kind": "account",
+                "path": "agent"
+              }
+            ]
+          }
+        },
+        {
+          "name": "mint"
+        },
+        {
+          "name": "source",
+          "writable": true
+        },
+        {
+          "name": "destination",
+          "writable": true
+        },
+        {
+          "name": "reference"
+        },
+        {
+          "name": "token_program"
+        },
+        {
+          "name": "event_authority"
+        },
+        {
+          "name": "program"
+        }
+      ],
+      "args": [
+        {
+          "name": "amount",
+          "type": "u64"
+        },
+        {
+          "name": "recipient",
+          "type": "pubkey"
+        }
+      ]
+    },
+    {
+      "name": "close_charge_session",
+      "docs": [
+        "Anyone closes a charges session that has expired or whose opening",
+        "device is no longer on the wallet."
+      ],
+      "discriminator": [
+        50,
+        155,
+        112,
+        62,
+        115,
+        162,
+        66,
+        122
+      ],
+      "accounts": [
+        {
+          "name": "session",
+          "writable": true
+        },
+        {
+          "name": "wallet"
+        },
+        {
+          "name": "rent_payer",
+          "writable": true
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "create_charge",
+      "docs": [
+        "Opens a charge to `wallet` for `amount` of `mint`, authorized by an",
+        "active agent of the wallet (signer) or a charges session key (one",
+        "secp256r1 signature in the transaction). The owner uses `execute`."
+      ],
+      "discriminator": [
+        94,
+        2,
+        35,
+        82,
+        16,
+        88,
+        153,
+        80
+      ],
+      "accounts": [
+        {
+          "name": "payer",
+          "docs": [
+            "Pays the rent and becomes the charge's `rent_payer`."
+          ],
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "signer",
+          "docs": [
+            "Agent mode: the agent. Session mode: must be `payer`."
+          ],
+          "signer": true
+        },
+        {
+          "name": "config",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  99,
+                  111,
+                  110,
+                  102,
+                  105,
+                  103
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "wallet"
+        },
+        {
+          "name": "authority",
+          "writable": true
+        },
+        {
+          "name": "charge",
+          "writable": true
+        },
+        {
+          "name": "mint"
+        },
+        {
+          "name": "reference"
+        },
+        {
+          "name": "instructions",
+          "address": "Sysvar1nstructions1111111111111111111111111"
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        },
+        {
+          "name": "event_authority"
+        },
+        {
+          "name": "program"
+        }
+      ],
+      "args": [
+        {
+          "name": "amount",
+          "type": "u64"
+        },
+        {
+          "name": "label_hash",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "create_wallet",
+      "docs": [
+        "Any fee payer can create a wallet for a passkey public key."
+      ],
+      "discriminator": [
+        82,
+        172,
+        128,
+        18,
+        161,
+        207,
+        88,
+        63
+      ],
+      "accounts": [
+        {
+          "name": "payer",
+          "docs": [
+            "Any fee payer (e.g. the Niara relayer). Pays rent; gets no authority."
+          ],
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "wallet",
+          "writable": true
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "pubkey",
+          "type": {
+            "array": [
+              "u8",
+              33
+            ]
+          }
+        },
+        {
+          "name": "credential_id_hash",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "execute",
+      "docs": [
+        "Owner path: authorized only by one secp256r1 precompile instruction",
+        "in the same transaction carrying 1..=4 passkey signatures, one per",
+        "`client_data` entry (see `webauthn::verify_owner_assertions`).",
+        "Protected actions need the wallet's approval threshold of distinct",
+        "passkeys (see `WalletAction::required_approvals`)."
+      ],
+      "discriminator": [
+        130,
+        221,
+        242,
+        154,
+        13,
+        193,
+        189,
+        29
+      ],
+      "accounts": [
+        {
+          "name": "payer",
+          "docs": [
+            "Fee payer / relayer: pays fees and any rent, has no authority."
+          ],
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "config",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  99,
+                  111,
+                  110,
+                  102,
+                  105,
+                  103
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "wallet",
+          "docs": [
+            "account layouts) and written back at the end of the handler."
+          ],
+          "writable": true
+        },
+        {
+          "name": "instructions",
+          "address": "Sysvar1nstructions1111111111111111111111111"
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "action",
+          "type": {
+            "defined": {
+              "name": "WalletAction"
+            }
+          }
+        },
+        {
+          "name": "nonce",
+          "type": "u64"
+        },
+        {
+          "name": "expires_at",
+          "type": "i64"
+        },
+        {
+          "name": "client_data",
+          "type": {
+            "vec": {
+              "defined": {
+                "name": "ClientDataJson"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "execute_proposal",
+      "docs": [
+        "Owner path for an action an agent proposed (approval link): as",
+        "`execute`, with the agent's key (`origin`) in the passkey challenge; the agent",
+        "must be active on this wallet, and may only propose a payment or a",
+        "change of its own limits. Emits `AgentProposalExecuted`."
+      ],
+      "discriminator": [
+        186,
+        60,
+        116,
+        133,
+        108,
+        128,
+        111,
+        28
+      ],
+      "accounts": [
+        {
+          "name": "payer",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "config",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  99,
+                  111,
+                  110,
+                  102,
+                  105,
+                  103
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "wallet",
+          "writable": true
+        },
+        {
+          "name": "instructions",
+          "address": "Sysvar1nstructions1111111111111111111111111"
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        },
+        {
+          "name": "agent_policy",
+          "docs": [
+            "The proposing agent's policy on this wallet: read only."
+          ],
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  97,
+                  103,
+                  101,
+                  110,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "wallet"
+              },
+              {
+                "kind": "arg",
+                "path": "origin"
+              }
+            ]
+          }
+        }
+      ],
+      "args": [
+        {
+          "name": "origin",
+          "type": "pubkey"
+        },
+        {
+          "name": "action",
+          "type": {
+            "defined": {
+              "name": "WalletAction"
+            }
+          }
+        },
+        {
+          "name": "nonce",
+          "type": "u64"
+        },
+        {
+          "name": "expires_at",
+          "type": "i64"
+        },
+        {
+          "name": "client_data",
+          "type": {
+            "vec": {
+              "defined": {
+                "name": "ClientDataJson"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "expire_delegation",
+      "docs": [
+        "Anyone ends a token delegation once its expiry has passed (or its SPL",
+        "delegation is already gone): revokes the delegate if it is still set",
+        "and closes the record, rent back to the record's rent payer."
+      ],
+      "discriminator": [
+        150,
+        18,
+        0,
+        178,
+        12,
+        6,
+        53,
+        140
+      ],
+      "accounts": [
+        {
+          "name": "delegation",
+          "writable": true
+        },
+        {
+          "name": "wallet",
+          "docs": [
+            "be the record's wallet. Signs the token program's revoke as the token",
+            "account's owner. Read only."
+          ]
+        },
+        {
+          "name": "token_account",
+          "writable": true
+        },
+        {
+          "name": "rent_payer",
+          "writable": true
+        },
+        {
+          "name": "token_program"
+        },
+        {
+          "name": "event_authority"
+        },
+        {
+          "name": "program"
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "init_config",
+      "docs": [
+        "Upgrade authority only: the chain tag (fixed afterwards) and the",
+        "accepted (rpIdHash, origin) pairs."
+      ],
+      "discriminator": [
+        23,
+        235,
+        115,
+        232,
+        168,
+        96,
+        1,
+        231
+      ],
+      "accounts": [
+        {
+          "name": "admin",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "config",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  99,
+                  111,
+                  110,
+                  102,
+                  105,
+                  103
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "program",
+          "docs": [
+            "Only the program's upgrade authority may create the config."
+          ],
+          "address": "62hYjowYhyhzWNTxMeoNi4fzABn6LaS3qvGeCfitXYSA"
+        },
+        {
+          "name": "program_data"
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "chain_tag",
+          "type": "string"
+        },
+        {
+          "name": "relying_parties",
+          "type": {
+            "vec": {
+              "defined": {
+                "name": "RelyingParty"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "pay_charge",
+      "docs": [
+        "Any signer pays an open charge exactly (amount, mint, recipient) and",
+        "closes it, in one instruction."
+      ],
+      "discriminator": [
+        11,
+        130,
+        192,
+        210,
+        245,
+        127,
+        173,
+        52
+      ],
+      "accounts": [
+        {
+          "name": "payer",
+          "docs": [
+            "Any wallet that signs: the authority of `source`. It may also pay the fee."
+          ],
+          "signer": true
+        },
+        {
+          "name": "charge",
+          "writable": true
+        },
+        {
+          "name": "rent_payer",
+          "writable": true
+        },
+        {
+          "name": "mint"
+        },
+        {
+          "name": "source",
+          "writable": true
+        },
+        {
+          "name": "destination",
+          "writable": true
+        },
+        {
+          "name": "reference"
+        },
+        {
+          "name": "token_program"
+        },
+        {
+          "name": "event_authority"
+        },
+        {
+          "name": "program"
+        }
+      ],
+      "args": [
+        {
+          "name": "amount",
+          "type": "u64"
+        }
+      ]
+    },
+    {
+      "name": "revoke_charge",
+      "docs": [
+        "Closes an open charge: the agent that created it, or a charges",
+        "session key. Rent back to the charge's rent payer."
+      ],
+      "discriminator": [
+        161,
+        23,
+        87,
+        17,
+        143,
+        238,
+        232,
+        9
+      ],
+      "accounts": [
+        {
+          "name": "signer",
+          "docs": [
+            "Agent mode: the agent that created the charge. Session mode: any signer."
+          ],
+          "signer": true
+        },
+        {
+          "name": "config",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  99,
+                  111,
+                  110,
+                  102,
+                  105,
+                  103
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "wallet"
+        },
+        {
+          "name": "authority",
+          "writable": true
+        },
+        {
+          "name": "charge",
+          "writable": true
+        },
+        {
+          "name": "rent_payer",
+          "writable": true
+        },
+        {
+          "name": "reference"
+        },
+        {
+          "name": "instructions",
+          "address": "Sysvar1nstructions1111111111111111111111111"
+        },
+        {
+          "name": "event_authority"
+        },
+        {
+          "name": "program"
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "update_config",
+      "docs": [
+        "Admin only: replace the pairs and/or hand over the admin role. The",
+        "chain tag cannot change. A config created with room for 4 pairs grows",
+        "to room for `MAX_RELYING_PARTIES` here, the admin paying the rent."
+      ],
+      "discriminator": [
+        29,
+        158,
+        252,
+        191,
+        10,
+        83,
+        219,
+        99
+      ],
+      "accounts": [
+        {
+          "name": "admin",
+          "writable": true,
+          "signer": true,
+          "relations": [
+            "config"
+          ]
+        },
+        {
+          "name": "config",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  99,
+                  111,
+                  110,
+                  102,
+                  105,
+                  103
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "relying_parties",
+          "type": {
+            "vec": {
+              "defined": {
+                "name": "RelyingParty"
+              }
+            }
+          }
+        },
+        {
+          "name": "new_admin",
+          "type": "pubkey"
+        }
+      ]
+    }
+  ],
+  "accounts": [
+    {
+      "name": "AgentPolicy",
+      "discriminator": [
+        148,
+        193,
+        218,
+        129,
+        21,
+        96,
+        195,
+        77
+      ]
+    },
+    {
+      "name": "Config",
+      "discriminator": [
+        155,
+        12,
+        170,
+        224,
+        30,
+        250,
+        204,
+        130
+      ]
+    },
+    {
+      "name": "Wallet",
+      "discriminator": [
+        24,
+        89,
+        59,
+        139,
+        81,
+        154,
+        232,
+        95
+      ]
+    }
+  ],
+  "events": [
+    {
+      "name": "AgentProposalExecuted",
+      "discriminator": [
+        206,
+        229,
+        56,
+        243,
+        239,
+        206,
+        208,
+        37
+      ]
+    },
+    {
+      "name": "AgentTransfer",
+      "discriminator": [
+        195,
+        3,
+        112,
+        134,
+        52,
+        37,
+        10,
+        233
+      ]
+    },
+    {
+      "name": "ChargeCreated",
+      "discriminator": [
+        83,
+        46,
+        211,
+        232,
+        72,
+        113,
+        85,
+        221
+      ]
+    },
+    {
+      "name": "ChargePaid",
+      "discriminator": [
+        111,
+        213,
+        171,
+        239,
+        104,
+        73,
+        88,
+        158
+      ]
+    },
+    {
+      "name": "ChargeRevoked",
+      "discriminator": [
+        219,
+        45,
+        218,
+        150,
+        120,
+        129,
+        129,
+        215
+      ]
+    },
+    {
+      "name": "ChargeSessionOpened",
+      "discriminator": [
+        162,
+        73,
+        130,
+        11,
+        34,
+        21,
+        238,
+        145
+      ]
+    },
+    {
+      "name": "ConfigUpdated",
+      "discriminator": [
+        40,
+        241,
+        230,
+        122,
+        11,
+        19,
+        198,
+        194
+      ]
+    },
+    {
+      "name": "DelegationApproved",
+      "discriminator": [
+        165,
+        137,
+        232,
+        232,
+        59,
+        175,
+        107,
+        147
+      ]
+    },
+    {
+      "name": "DelegationRevoked",
+      "discriminator": [
+        59,
+        158,
+        142,
+        49,
+        164,
+        116,
+        220,
+        8
+      ]
+    },
+    {
+      "name": "OwnerActionExecuted",
+      "discriminator": [
+        105,
+        154,
+        43,
+        201,
+        4,
+        63,
+        62,
+        49
+      ]
+    },
+    {
+      "name": "OwnerTransfer",
+      "discriminator": [
+        7,
+        121,
+        247,
+        48,
+        64,
+        77,
+        30,
+        210
+      ]
+    },
+    {
+      "name": "PolicyUpdated",
+      "discriminator": [
+        225,
+        112,
+        112,
+        67,
+        95,
+        236,
+        245,
+        161
+      ]
+    },
+    {
+      "name": "WalletCreated",
+      "discriminator": [
+        159,
+        189,
+        177,
+        30,
+        192,
+        157,
+        229,
+        179
+      ]
+    }
+  ],
+  "errors": [
+    {
+      "code": 6000,
+      "name": "InvalidProgramData",
+      "msg": "Invalid program data account"
+    },
+    {
+      "code": 6001,
+      "name": "InvalidRelyingParties",
+      "msg": "Relying parties: 1 to 8 (rpIdHash, origin) pairs, origins 1 to 96 bytes, no pair twice"
+    },
+    {
+      "code": 6002,
+      "name": "InvalidPasskey",
+      "msg": "Passkey must be a 33-byte compressed P-256 key (0x02/0x03 prefix)"
+    },
+    {
+      "code": 6003,
+      "name": "DuplicatePasskey",
+      "msg": "Passkey already on this wallet"
+    },
+    {
+      "code": 6004,
+      "name": "TooManyPasskeys",
+      "msg": "Wallet already has the maximum number of passkeys"
+    },
+    {
+      "code": 6005,
+      "name": "PasskeyNotFound",
+      "msg": "Passkey not found on this wallet"
+    },
+    {
+      "code": 6006,
+      "name": "LastPasskey",
+      "msg": "A wallet must keep at least one passkey"
+    },
+    {
+      "code": 6007,
+      "name": "CpiNotAllowed",
+      "msg": "The owner path must be a top-level instruction"
+    },
+    {
+      "code": 6008,
+      "name": "PrecompileCount",
+      "msg": "Exactly one secp256r1 precompile instruction is required"
+    },
+    {
+      "code": 6009,
+      "name": "ExecuteCount",
+      "msg": "Exactly one execute or execute_proposal instruction per transaction"
+    },
+    {
+      "code": 6010,
+      "name": "PrecompileMalformed",
+      "msg": "Precompile instruction is malformed"
+    },
+    {
+      "code": 6011,
+      "name": "PrecompileSignatureCount",
+      "msg": "Precompile must carry 1 to 4 signatures, one per clientDataJSON"
+    },
+    {
+      "code": 6012,
+      "name": "PrecompileExternalData",
+      "msg": "Precompile data must be self-contained (instruction index u16::MAX)"
+    },
+    {
+      "code": 6013,
+      "name": "UnknownPasskey",
+      "msg": "Signing passkey is not registered on this wallet"
+    },
+    {
+      "code": 6014,
+      "name": "MessageMismatch",
+      "msg": "Signed message is not authenticatorData || sha256(clientDataJSON)"
+    },
+    {
+      "code": 6015,
+      "name": "AuthenticatorDataTooShort",
+      "msg": "authenticatorData is too short"
+    },
+    {
+      "code": 6016,
+      "name": "RpIdMismatch",
+      "msg": "No configured relying party pairs this origin with this rpIdHash"
+    },
+    {
+      "code": 6017,
+      "name": "UserNotPresent",
+      "msg": "User presence flag (UP) not set"
+    },
+    {
+      "code": 6018,
+      "name": "UserNotVerified",
+      "msg": "User verification flag (UV) not set"
+    },
+    {
+      "code": 6019,
+      "name": "ClientDataMalformed",
+      "msg": "clientDataJSON is malformed"
+    },
+    {
+      "code": 6020,
+      "name": "WrongClientDataType",
+      "msg": "clientDataJSON type is not webauthn.get"
+    },
+    {
+      "code": 6021,
+      "name": "ChallengeMismatch",
+      "msg": "clientDataJSON challenge does not match the signed payload"
+    },
+    {
+      "code": 6022,
+      "name": "OriginNotAllowed",
+      "msg": "Origin is not in the allowed list"
+    },
+    {
+      "code": 6023,
+      "name": "CrossOrigin",
+      "msg": "Cross-origin assertions are not accepted"
+    },
+    {
+      "code": 6024,
+      "name": "BadNonce",
+      "msg": "Nonce does not match the wallet nonce"
+    },
+    {
+      "code": 6025,
+      "name": "Expired",
+      "msg": "Signed request has expired"
+    },
+    {
+      "code": 6026,
+      "name": "Overflow",
+      "msg": "Arithmetic overflow"
+    },
+    {
+      "code": 6027,
+      "name": "ZeroAmount",
+      "msg": "Amount must be greater than zero"
+    },
+    {
+      "code": 6028,
+      "name": "InvalidActionAccount",
+      "msg": "Wrong or missing account for this action"
+    },
+    {
+      "code": 6029,
+      "name": "UnexpectedAccounts",
+      "msg": "Unexpected extra accounts"
+    },
+    {
+      "code": 6030,
+      "name": "SelfTransfer",
+      "msg": "Wallet cannot pay itself"
+    },
+    {
+      "code": 6031,
+      "name": "InsufficientFunds",
+      "msg": "Transfer would leave the wallet below rent exemption"
+    },
+    {
+      "code": 6032,
+      "name": "NotWalletTokenAccount",
+      "msg": "Token account is not owned by this wallet"
+    },
+    {
+      "code": 6033,
+      "name": "MintMismatch",
+      "msg": "Token account mint mismatch"
+    },
+    {
+      "code": 6034,
+      "name": "RecipientMismatch",
+      "msg": "Destination token account is not owned by the recipient"
+    },
+    {
+      "code": 6035,
+      "name": "InvalidReference",
+      "msg": "Reference account must match the signed reference and be read-only"
+    },
+    {
+      "code": 6036,
+      "name": "InvalidAgentLimits",
+      "msg": "Agent limits: 1 to 4 unique mints, 0 to 8 unique recipients, max per payment <= daily cap, both > 0"
+    },
+    {
+      "code": 6037,
+      "name": "InvalidAgentExpiry",
+      "msg": "Agent expiry must be in the future"
+    },
+    {
+      "code": 6038,
+      "name": "InvalidAgent",
+      "msg": "Invalid agent key"
+    },
+    {
+      "code": 6039,
+      "name": "AccountInUse",
+      "msg": "Account already in use"
+    },
+    {
+      "code": 6040,
+      "name": "AgentRevoked",
+      "msg": "Agent has been revoked"
+    },
+    {
+      "code": 6041,
+      "name": "AgentExpired",
+      "msg": "Agent policy has expired"
+    },
+    {
+      "code": 6042,
+      "name": "MintNotAllowed",
+      "msg": "Mint not allowed for this agent"
+    },
+    {
+      "code": 6043,
+      "name": "RecipientNotAllowed",
+      "msg": "Recipient not on this agent's allowlist"
+    },
+    {
+      "code": 6044,
+      "name": "OverPerPaymentMax",
+      "msg": "Amount exceeds the agent's per-payment maximum"
+    },
+    {
+      "code": 6045,
+      "name": "OverDailyCap",
+      "msg": "Amount exceeds the agent's daily cap"
+    },
+    {
+      "code": 6046,
+      "name": "InvalidHandle",
+      "msg": "Handle: 3 to 32 characters from [a-z0-9._-]"
+    },
+    {
+      "code": 6047,
+      "name": "AliasTaken",
+      "msg": "Alias already taken"
+    },
+    {
+      "code": 6048,
+      "name": "NotAliasOwner",
+      "msg": "Alias belongs to another wallet"
+    },
+    {
+      "code": 6049,
+      "name": "WrongRentPayer",
+      "msg": "Wrong rent refund account"
+    },
+    {
+      "code": 6050,
+      "name": "InvalidChainTag",
+      "msg": "Chain tag: 1 to 32 printable ASCII bytes, no spaces"
+    },
+    {
+      "code": 6051,
+      "name": "DuplicateSigner",
+      "msg": "The same passkey signed more than once"
+    },
+    {
+      "code": 6052,
+      "name": "NotEnoughApprovals",
+      "msg": "This action needs more passkey approvals"
+    },
+    {
+      "code": 6053,
+      "name": "InvalidThreshold",
+      "msg": "Approval threshold must be between 1 and the number of passkeys"
+    },
+    {
+      "code": 6054,
+      "name": "BelowThreshold",
+      "msg": "Removing this passkey would leave fewer passkeys than the approval threshold"
+    },
+    {
+      "code": 6055,
+      "name": "InvalidAllowances",
+      "msg": "Daily allowances: at most 4 unique mints, every amount greater than zero"
+    },
+    {
+      "code": 6056,
+      "name": "ChargeNotOpen",
+      "msg": "This charge is not open (paid, revoked or never created)"
+    },
+    {
+      "code": 6057,
+      "name": "ChargeMismatch",
+      "msg": "Payment does not match the charge: amount, mint or recipient"
+    },
+    {
+      "code": 6058,
+      "name": "NotChargeCreator",
+      "msg": "Only the agent that created this charge can revoke it"
+    },
+    {
+      "code": 6059,
+      "name": "InvalidChargeAuthority",
+      "msg": "Not an agent policy or charge session of this wallet"
+    },
+    {
+      "code": 6060,
+      "name": "InvalidSessionKey",
+      "msg": "Session key must be a 33-byte compressed P-256 key"
+    },
+    {
+      "code": 6061,
+      "name": "InvalidSessionExpiry",
+      "msg": "Session expiry must be in the future and at most 12 hours away"
+    },
+    {
+      "code": 6062,
+      "name": "SessionExpired",
+      "msg": "The charges session has expired"
+    },
+    {
+      "code": 6063,
+      "name": "SessionDeviceRemoved",
+      "msg": "The device that opened this session is no longer on the wallet"
+    },
+    {
+      "code": 6064,
+      "name": "SessionSignatureMismatch",
+      "msg": "The session key's signature is missing or does not match"
+    },
+    {
+      "code": 6065,
+      "name": "SessionStillValid",
+      "msg": "The charges session is still valid"
+    },
+    {
+      "code": 6066,
+      "name": "ApproveNeedsExpiry",
+      "msg": "Delegations need an allowlisted delegate, an amount and an expiry: use ApproveDelegation"
+    },
+    {
+      "code": 6067,
+      "name": "DelegateNotAllowed",
+      "msg": "This delegate is not an allowlisted settlement authority on this cluster"
+    },
+    {
+      "code": 6068,
+      "name": "InvalidDelegationExpiry",
+      "msg": "Delegation expiry must be in the future and at most 30 days away"
+    },
+    {
+      "code": 6069,
+      "name": "DelegateAlreadySet",
+      "msg": "The token account already has another delegate: revoke it first"
+    },
+    {
+      "code": 6070,
+      "name": "DelegationMismatch",
+      "msg": "Delegation record does not match the wallet, token account, mint or delegate"
+    },
+    {
+      "code": 6071,
+      "name": "DelegationStillValid",
+      "msg": "The delegation has not expired and is still in place"
+    },
+    {
+      "code": 6072,
+      "name": "InvalidDeviceHistory",
+      "msg": "Device history account does not match this wallet"
+    },
+    {
+      "code": 6073,
+      "name": "DomainLikeHandle",
+      "msg": "Payment keys that end like a domain or a name-service name (.sol, .eth, .com, ...) are not accepted"
+    },
+    {
+      "code": 6074,
+      "name": "ReservedHandle",
+      "msg": "This payment key is reserved: it looks like a bank, a payment brand, Niara or a support account"
+    },
+    {
+      "code": 6075,
+      "name": "ProposalNotAllowed",
+      "msg": "An agent can only propose a payment or a change of its own limits"
+    }
+  ],
+  "types": [
+    {
+      "name": "AgentLimits",
+      "docs": [
+        "Limits the owner signs in add_agent / update_agent_limits."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "mints",
+            "docs": [
+              "1..=4 mints, no duplicates."
+            ],
+            "type": {
+              "vec": {
+                "defined": {
+                  "name": "MintLimit"
+                }
+              }
+            }
+          },
+          {
+            "name": "recipients",
+            "docs": [
+              "0..=8 recipient wallets (token account owners). Empty = any recipient."
+            ],
+            "type": {
+              "vec": "pubkey"
+            }
+          },
+          {
+            "name": "expires_at",
+            "docs": [
+              "Unix timestamp after which the agent can no longer pay."
+            ],
+            "type": "i64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "AgentPolicy",
+      "docs": [
+        "AgentPolicy PDA: [\"agent\", wallet, agent]. The agent signs agent_transfer",
+        "with its own ed25519 key; every limit here is enforced on-chain."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "wallet",
+            "type": "pubkey"
+          },
+          {
+            "name": "agent",
+            "type": "pubkey"
+          },
+          {
+            "name": "expires_at",
+            "type": "i64"
+          },
+          {
+            "name": "revoked",
+            "type": "bool"
+          },
+          {
+            "name": "day_index",
+            "docs": [
+              "unix_ts / 86400 of the day `spent_today` refers to."
+            ],
+            "type": "i64"
+          },
+          {
+            "name": "mints",
+            "type": {
+              "vec": {
+                "defined": {
+                  "name": "MintAllowance"
+                }
+              }
+            }
+          },
+          {
+            "name": "recipients",
+            "type": {
+              "vec": "pubkey"
+            }
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
+      "name": "AgentProposalExecuted",
+      "docs": [
+        "`execute_proposal`: the owner approved with the passkey an action that an",
+        "active agent of the wallet proposed (approval link). Emitted right after",
+        "the same nonce's `OwnerActionExecuted`; `agent` was covered by the passkey",
+        "challenge and checked active on-chain."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "wallet",
+            "type": "pubkey"
+          },
+          {
+            "name": "nonce",
+            "type": "u64"
+          },
+          {
+            "name": "kind",
+            "type": "u8"
+          },
+          {
+            "name": "agent",
+            "type": "pubkey"
+          }
+        ]
+      }
+    },
+    {
+      "name": "AgentTransfer",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "wallet",
+            "type": "pubkey"
+          },
+          {
+            "name": "agent",
+            "type": "pubkey"
+          },
+          {
+            "name": "mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "amount",
+            "type": "u64"
+          },
+          {
+            "name": "recipient",
+            "type": "pubkey"
+          },
+          {
+            "name": "reference",
+            "type": "pubkey"
+          },
+          {
+            "name": "day_index",
+            "type": "i64"
+          },
+          {
+            "name": "spent_today",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "AllowanceState",
+      "docs": [
+        "A daily allowance as stored on the wallet, with its single-approval",
+        "spending over the last 24 hours."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "amount",
+            "type": "u64"
+          },
+          {
+            "name": "window",
+            "type": {
+              "defined": {
+                "name": "SpendWindow"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "ChargeCreated",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "charge",
+            "type": "pubkey"
+          },
+          {
+            "name": "wallet",
+            "type": "pubkey"
+          },
+          {
+            "name": "reference",
+            "type": "pubkey"
+          },
+          {
+            "name": "mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "amount",
+            "type": "u64"
+          },
+          {
+            "name": "label_hash",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          {
+            "name": "creator_kind",
+            "docs": [
+              "`state::charge_by::*`."
+            ],
+            "type": "u8"
+          },
+          {
+            "name": "creator",
+            "type": "pubkey"
+          },
+          {
+            "name": "created_at",
+            "type": "i64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "ChargePaid",
+      "docs": [
+        "A charge was paid and closed. `payer` is the signing wallet (direct), the",
+        "paying Niara wallet (owner path or agent path)."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "charge",
+            "type": "pubkey"
+          },
+          {
+            "name": "wallet",
+            "type": "pubkey"
+          },
+          {
+            "name": "reference",
+            "type": "pubkey"
+          },
+          {
+            "name": "mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "amount",
+            "type": "u64"
+          },
+          {
+            "name": "label_hash",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          {
+            "name": "payer",
+            "type": "pubkey"
+          },
+          {
+            "name": "source",
+            "type": "pubkey"
+          },
+          {
+            "name": "destination",
+            "type": "pubkey"
+          },
+          {
+            "name": "path",
+            "docs": [
+              "`state::pay_path::*`."
+            ],
+            "type": "u8"
+          },
+          {
+            "name": "created_at",
+            "type": "i64"
+          },
+          {
+            "name": "paid_at",
+            "type": "i64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "ChargeRevoked",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "charge",
+            "type": "pubkey"
+          },
+          {
+            "name": "wallet",
+            "type": "pubkey"
+          },
+          {
+            "name": "reference",
+            "type": "pubkey"
+          },
+          {
+            "name": "mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "amount",
+            "type": "u64"
+          },
+          {
+            "name": "label_hash",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          {
+            "name": "by_kind",
+            "docs": [
+              "`state::charge_by::*`."
+            ],
+            "type": "u8"
+          },
+          {
+            "name": "by",
+            "docs": [
+              "Owner: the wallet; agent: the agent key; session: the session account."
+            ],
+            "type": "pubkey"
+          },
+          {
+            "name": "revoked_at",
+            "type": "i64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "ChargeSessionOpened",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "wallet",
+            "type": "pubkey"
+          },
+          {
+            "name": "session",
+            "type": "pubkey"
+          },
+          {
+            "name": "session_key",
+            "type": {
+              "array": [
+                "u8",
+                33
+              ]
+            }
+          },
+          {
+            "name": "passkey",
+            "type": {
+              "array": [
+                "u8",
+                33
+              ]
+            }
+          },
+          {
+            "name": "expires_at",
+            "type": "i64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "ClientDataJson",
+      "docs": [
+        "One assertion's clientDataJSON, as passed to `execute`. The",
+        "authenticatorData is not passed: it is the signed message of the matching",
+        "precompile signature minus its last 32 bytes (sha256(clientDataJSON))."
+      ],
+      "type": {
+        "kind": "enum",
+        "variants": [
+          {
+            "name": "Raw",
+            "fields": [
+              "bytes"
+            ]
+          },
+          {
+            "name": "Compact",
+            "fields": [
+              {
+                "name": "origin",
+                "type": "u8"
+              },
+              {
+                "name": "rest",
+                "type": "bytes"
+              }
+            ]
+          },
+          {
+            "name": "Same",
+            "fields": [
+              "u8"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "Config",
+      "docs": [
+        "Program-wide WebAuthn settings. Set by the program's upgrade authority.",
+        "The admin can only change which (rpId, origin) pairs are accepted; it can",
+        "never sign for a wallet (assertions need the owner's passkey)."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "admin",
+            "type": "pubkey"
+          },
+          {
+            "name": "chain_tag",
+            "docs": [
+              "Cluster this deployment serves (e.g. \"solana:devnet\"). Part of every",
+              "signed owner payload; fixed at init."
+            ],
+            "type": "string"
+          },
+          {
+            "name": "relying_parties",
+            "docs": [
+              "1..=MAX_RELYING_PARTIES pairs, no pair twice."
+            ],
+            "type": {
+              "vec": {
+                "defined": {
+                  "name": "RelyingParty"
+                }
+              }
+            }
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
+      "name": "ConfigUpdated",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "admin",
+            "type": "pubkey"
+          },
+          {
+            "name": "chain_tag",
+            "type": "string"
+          },
+          {
+            "name": "relying_parties",
+            "type": {
+              "vec": {
+                "defined": {
+                  "name": "RelyingParty"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "DailyAllowance",
+      "docs": [
+        "A daily allowance as the owners sign it in `SetPolicy`: transfers of",
+        "`mint` approved by fewer than `approval_threshold` passkeys may total at",
+        "most `amount` (base units) in any 24 hours (`SPEND_WINDOW_SECS`)."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "amount",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "DelegationApproved",
+      "docs": [
+        "The owners granted (or renewed) a token delegation to an allowlisted",
+        "settlement authority."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "wallet",
+            "type": "pubkey"
+          },
+          {
+            "name": "delegation",
+            "type": "pubkey"
+          },
+          {
+            "name": "token_account",
+            "type": "pubkey"
+          },
+          {
+            "name": "mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "delegate",
+            "type": "pubkey"
+          },
+          {
+            "name": "amount",
+            "type": "u64"
+          },
+          {
+            "name": "expires_at",
+            "type": "i64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "DelegationRevoked",
+      "docs": [
+        "A delegation record was closed. `reason`: `state::delegation_end::*`."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "wallet",
+            "type": "pubkey"
+          },
+          {
+            "name": "delegation",
+            "type": "pubkey"
+          },
+          {
+            "name": "token_account",
+            "type": "pubkey"
+          },
+          {
+            "name": "mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "delegate",
+            "type": "pubkey"
+          },
+          {
+            "name": "reason",
+            "type": "u8"
+          },
+          {
+            "name": "at",
+            "type": "i64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "MintAllowance",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "max_per_payment",
+            "type": "u64"
+          },
+          {
+            "name": "daily_cap",
+            "type": "u64"
+          },
+          {
+            "name": "spent_today",
+            "docs": [
+              "Spent on `AgentPolicy::day_index`."
+            ],
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "MintLimit",
+      "docs": [
+        "One allowed mint in an agent policy, as the owner signs it."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "max_per_payment",
+            "type": "u64"
+          },
+          {
+            "name": "daily_cap",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "OwnerActionExecuted",
+      "docs": [
+        "Every successful owner `execute`; `kind` is the WalletAction variant index,",
+        "`approvals` the number of distinct passkeys that signed."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "wallet",
+            "type": "pubkey"
+          },
+          {
+            "name": "nonce",
+            "type": "u64"
+          },
+          {
+            "name": "kind",
+            "type": "u8"
+          },
+          {
+            "name": "approvals",
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
+      "name": "OwnerTransfer",
+      "docs": [
+        "Owner SOL or token transfer. `mint` is None for SOL."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "wallet",
+            "type": "pubkey"
+          },
+          {
+            "name": "mint",
+            "type": {
+              "option": "pubkey"
+            }
+          },
+          {
+            "name": "amount",
+            "type": "u64"
+          },
+          {
+            "name": "recipient",
+            "type": "pubkey"
+          },
+          {
+            "name": "reference",
+            "type": {
+              "option": "pubkey"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "Passkey",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "pubkey",
+            "type": {
+              "array": [
+                "u8",
+                33
+              ]
+            }
+          },
+          {
+            "name": "credential_id_hash",
+            "docs": [
+              "sha256 of the WebAuthn credential id (lets the client build",
+              "`allowCredentials`; not used for authorization)."
+            ],
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "PolicyUpdated",
+      "docs": [
+        "`set_policy` ran: the wallet's new approval policy."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "wallet",
+            "type": "pubkey"
+          },
+          {
+            "name": "approval_threshold",
+            "type": "u8"
+          },
+          {
+            "name": "sol_daily_allowance",
+            "type": "u64"
+          },
+          {
+            "name": "allowances",
+            "type": {
+              "vec": {
+                "defined": {
+                  "name": "DailyAllowance"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "RelyingParty",
+      "docs": [
+        "One accepted WebAuthn context: an exact clientDataJSON `origin` and the",
+        "sha256 of the relying party id the authenticator must have signed for.",
+        "An assertion is accepted only if ONE configured pair has both its origin",
+        "and its authenticatorData rpIdHash (`Config::check_relying_party`). An",
+        "origin may appear in several pairs (one per rpId it serves) and an rpId",
+        "in several pairs (one per origin); the same pair never twice."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "rp_id_hash",
+            "docs": [
+              "sha256 of the rpId (e.g. \"niaraglobal.com\")."
+            ],
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          {
+            "name": "origin",
+            "docs": [
+              "Exact origin (e.g. \"https://wallet.niaraglobal.com\")."
+            ],
+            "type": "string"
+          }
+        ]
+      }
+    },
+    {
+      "name": "SpendEntry",
+      "docs": [
+        "One recorded single-approval spend: `amount` base units at chain time `at`",
+        "(or later, once merged). `amount` 0 = an empty entry."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "at",
+            "type": "i64"
+          },
+          {
+            "name": "amount",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "SpendWindow",
+      "docs": [
+        "Single-approval spending of one asset over the last `SPEND_WINDOW_SECS`,",
+        "in `SPEND_WINDOW_ENTRIES` entries (64 bytes).",
+        "",
+        "A spend counts while `now - at < SPEND_WINDOW_SECS`. When every entry is",
+        "taken, the two oldest are merged into one that keeps the LATER time: a",
+        "spend may then count longer than 24 hours, never shorter. So at every",
+        "spend, everything spent in the 24 hours before it is counted, and no 86 400",
+        "consecutive seconds ever hold more single-approval spending than the",
+        "allowance (the property test in this file, and docs/program-v2-spec.md",
+        "§\"Sliding daily allowance\")."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "entries",
+            "type": {
+              "array": [
+                {
+                  "defined": {
+                    "name": "SpendEntry"
+                  }
+                },
+                4
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "Wallet",
+      "docs": [
+        "Wallet PDA: [\"wallet\", id], id = sha256(first passkey pubkey). The id is",
+        "kept even after that passkey is removed, so the address never changes.",
+        "The PDA holds SOL directly and is the owner of the wallet's token accounts.",
+        "",
+        "Layout history: wallets created before the approval policy existed are",
+        "`LEGACY_WALLET_SPACE` bytes and end at `bump`. `Wallet::load` reads both",
+        "sizes (legacy = threshold 1, no high-value amounts) and the first owner",
+        "`execute` grows a legacy wallet to `WALLET_SPACE`."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "id",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          {
+            "name": "passkeys",
+            "type": {
+              "vec": {
+                "defined": {
+                  "name": "Passkey"
+                }
+              }
+            }
+          },
+          {
+            "name": "nonce",
+            "docs": [
+              "Next nonce the owner path accepts."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          },
+          {
+            "name": "approval_threshold",
+            "docs": [
+              "Distinct passkeys a protected action needs (1..=passkeys.len()), and",
+              "a transfer above its daily allowance."
+            ],
+            "type": "u8"
+          },
+          {
+            "name": "sol_daily_allowance",
+            "docs": [
+              "Lamports that transfers approved by fewer than `approval_threshold`",
+              "passkeys may move in any 24 hours (0 = none)."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "sol_window",
+            "type": {
+              "defined": {
+                "name": "SpendWindow"
+              }
+            }
+          },
+          {
+            "name": "allowances",
+            "docs": [
+              "Same for tokens (unique mints; a mint not listed has allowance 0)."
+            ],
+            "type": {
+              "vec": {
+                "defined": {
+                  "name": "AllowanceState"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "WalletAction",
+      "type": {
+        "kind": "enum",
+        "variants": [
+          {
+            "name": "TransferSol",
+            "fields": [
+              {
+                "name": "recipient",
+                "type": "pubkey"
+              },
+              {
+                "name": "lamports",
+                "type": "u64"
+              },
+              {
+                "name": "reference",
+                "type": {
+                  "option": "pubkey"
+                }
+              }
+            ]
+          },
+          {
+            "name": "TransferToken",
+            "fields": [
+              {
+                "name": "mint",
+                "type": "pubkey"
+              },
+              {
+                "name": "recipient",
+                "type": "pubkey"
+              },
+              {
+                "name": "amount",
+                "type": "u64"
+              },
+              {
+                "name": "decimals",
+                "type": "u8"
+              },
+              {
+                "name": "reference",
+                "type": {
+                  "option": "pubkey"
+                }
+              }
+            ]
+          },
+          {
+            "name": "Approve",
+            "fields": [
+              {
+                "name": "token_account",
+                "type": "pubkey"
+              },
+              {
+                "name": "delegate",
+                "type": "pubkey"
+              },
+              {
+                "name": "amount",
+                "type": "u64"
+              },
+              {
+                "name": "decimals",
+                "type": "u8"
+              }
+            ]
+          },
+          {
+            "name": "Revoke",
+            "fields": [
+              {
+                "name": "token_account",
+                "type": "pubkey"
+              }
+            ]
+          },
+          {
+            "name": "AddPasskey",
+            "fields": [
+              {
+                "name": "passkey",
+                "type": {
+                  "defined": {
+                    "name": "Passkey"
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "name": "RemovePasskey",
+            "fields": [
+              {
+                "name": "pubkey",
+                "type": {
+                  "array": [
+                    "u8",
+                    33
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "name": "AddAgent",
+            "fields": [
+              {
+                "name": "agent",
+                "type": "pubkey"
+              },
+              {
+                "name": "limits",
+                "type": {
+                  "defined": {
+                    "name": "AgentLimits"
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "name": "UpdateAgentLimits",
+            "fields": [
+              {
+                "name": "agent",
+                "type": "pubkey"
+              },
+              {
+                "name": "limits",
+                "type": {
+                  "defined": {
+                    "name": "AgentLimits"
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "name": "RevokeAgent",
+            "fields": [
+              {
+                "name": "agent",
+                "type": "pubkey"
+              }
+            ]
+          },
+          {
+            "name": "RegisterAlias",
+            "fields": [
+              {
+                "name": "handle",
+                "type": "string"
+              }
+            ]
+          },
+          {
+            "name": "ReleaseAlias",
+            "fields": [
+              {
+                "name": "handle",
+                "type": "string"
+              }
+            ]
+          },
+          {
+            "name": "SetPolicy",
+            "fields": [
+              {
+                "name": "threshold",
+                "type": "u8"
+              },
+              {
+                "name": "sol_daily_allowance",
+                "type": "u64"
+              },
+              {
+                "name": "allowances",
+                "type": {
+                  "vec": {
+                    "defined": {
+                      "name": "DailyAllowance"
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "name": "CreateCharge",
+            "fields": [
+              {
+                "name": "reference",
+                "type": "pubkey"
+              },
+              {
+                "name": "mint",
+                "type": "pubkey"
+              },
+              {
+                "name": "amount",
+                "type": "u64"
+              },
+              {
+                "name": "label_hash",
+                "type": {
+                  "array": [
+                    "u8",
+                    32
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "name": "RevokeCharge",
+            "fields": [
+              {
+                "name": "reference",
+                "type": "pubkey"
+              }
+            ]
+          },
+          {
+            "name": "PayCharge",
+            "fields": [
+              {
+                "name": "recipient",
+                "type": "pubkey"
+              },
+              {
+                "name": "reference",
+                "type": "pubkey"
+              },
+              {
+                "name": "mint",
+                "type": "pubkey"
+              },
+              {
+                "name": "amount",
+                "type": "u64"
+              }
+            ]
+          },
+          {
+            "name": "OpenChargeSession",
+            "fields": [
+              {
+                "name": "session_key",
+                "type": {
+                  "array": [
+                    "u8",
+                    33
+                  ]
+                }
+              },
+              {
+                "name": "expires_at",
+                "type": "i64"
+              }
+            ]
+          },
+          {
+            "name": "ApproveDelegation",
+            "fields": [
+              {
+                "name": "token_account",
+                "type": "pubkey"
+              },
+              {
+                "name": "delegate",
+                "type": "pubkey"
+              },
+              {
+                "name": "amount",
+                "type": "u64"
+              },
+              {
+                "name": "decimals",
+                "type": "u8"
+              },
+              {
+                "name": "expires_at",
+                "type": "i64"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "WalletCreated",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "wallet",
+            "type": "pubkey"
+          },
+          {
+            "name": "passkey",
+            "type": {
+              "array": [
+                "u8",
+                33
+              ]
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

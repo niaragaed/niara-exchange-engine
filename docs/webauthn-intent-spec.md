@@ -225,9 +225,15 @@ Solana (`src/solana/niara-wallet.ts`) and requires `publicKey` to be one of its 
 passkeys:
 
 - The account must be owned by `niara_wallet` (`62hYjowYhyhzWNTxMeoNi4fzABn6LaS3qvGeCfitXYSA`),
-  start with the `Wallet` discriminator, be 534 bytes (current layout) or 313 (legacy),
-  hold at most 4 passkeys, and sit at its own PDA `["wallet", id, bump]`: the checks of
-  `Wallet::load`. Otherwise 422 `not_a_niara_wallet`.
+  start with the `Wallet` discriminator, hold at most 4 passkeys, and sit at its own PDA
+  `["wallet", id, bump]`: the checks of `Wallet::load`. Otherwise 422 `not_a_niara_wallet`.
+- Since the program upgrade of 2026-12-16 (niara-wallet 4a8dc50) a Wallet account has one
+  of three layouts, all read: 806 bytes (current, sliding 24-hour windows), 534 (UTC-day
+  counters) and 313 (before the approval policy); a wallet keeps its layout until its
+  first owner action grows it to 806. A Wallet account of any other size, or malformed,
+  is NOT taken as "not a Niara wallet" (that would cancel its orders): it answers 503
+  `chain_unavailable`, and the re-check, the sweep and the settlement worker cancel
+  nothing for it.
 - `publicKey` must equal, byte for byte, one of `Wallet.passkeys[].pubkey` (compressed).
   Otherwise 401 `unknown_passkey`. Any current device may sign an order or cancel any of
   the wallet's orders.

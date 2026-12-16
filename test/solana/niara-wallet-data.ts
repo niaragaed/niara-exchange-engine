@@ -4,18 +4,21 @@ import { TOKEN_2022_PROGRAM_ID, associatedTokenAddress } from "../../src/solana/
 import {
   DELEGATION_DISCRIMINATOR,
   DELEGATION_SIZE,
+  DAY_COUNTER_WALLET_SIZE,
   LEGACY_WALLET_SIZE,
   NIARA_WALLET_PROGRAM_ID,
   WALLET_DISCRIMINATOR,
   WALLET_SIZE,
   delegationRecordAddress,
+  type WalletLayout,
 } from "../../src/solana/niara-wallet.ts";
 import type { AccountData } from "../../src/solana/rpc.ts";
 import { tokenAccount, tokenAccountData, type MockRpc } from "./mock-rpc.ts";
 
 /**
  * TEST ONLY: `niara_wallet` account data as the program writes it (state.rs at niara-wallet
- * 0045946), for the mocked RPC. Nothing here exists on any cluster.
+ * 4a8dc50: the three Wallet layouts; Delegation unchanged since 0045946), for the mocked
+ * RPC. Nothing here exists on any cluster.
  */
 
 export interface TestWallet {
@@ -31,9 +34,23 @@ export function testWallet(firstPasskey: Uint8Array): TestWallet {
   return { address, id, bump };
 }
 
-/** A `Wallet` account: current layout (534 bytes) or legacy (313 bytes, ends at bump). */
-export function walletData(w: { id: Uint8Array; bump: number; passkeys: readonly Uint8Array[]; legacy?: boolean; nonce?: bigint }): Uint8Array {
-  const d = new Uint8Array(w.legacy ? LEGACY_WALLET_SIZE : WALLET_SIZE);
+const LAYOUT_SIZE: Record<WalletLayout, number> = { legacy: LEGACY_WALLET_SIZE, day_counter: DAY_COUNTER_WALLET_SIZE, window: WALLET_SIZE };
+
+/**
+ * A `Wallet` account in one of its three layouts: `window` (current, 806 bytes, the
+ * default), `day_counter` (534 bytes, before W7j) or `legacy` (313 bytes, ends at bump).
+ * `legacy: true` is `layout: "legacy"`. Policy fields: threshold 1, no allowances.
+ */
+export function walletData(w: {
+  id: Uint8Array;
+  bump: number;
+  passkeys: readonly Uint8Array[];
+  legacy?: boolean;
+  layout?: WalletLayout;
+  nonce?: bigint;
+}): Uint8Array {
+  const layout: WalletLayout = w.legacy ? "legacy" : (w.layout ?? "window");
+  const d = new Uint8Array(LAYOUT_SIZE[layout]);
   const dv = new DataView(d.buffer);
   d.set(WALLET_DISCRIMINATOR, 0);
   let at = 8;
@@ -50,8 +67,10 @@ export function walletData(w: { id: Uint8Array; bump: number; passkeys: readonly
   at += 8;
   d[at] = w.bump;
   at += 1;
-  if (!w.legacy) {
-    d[at] = 1; // approval_threshold; day_index, allowances...: zero
+  if (layout !== "legacy") {
+    d[at] = 1; // approval_threshold
+    // day_counter: day_index, sol_daily_allowance, sol_spent_today, allowances (0);
+    // window: sol_daily_allowance, sol_window (4 empty entries), allowances (0): zero.
   }
   return d;
 }
@@ -60,9 +79,10 @@ export function walletAccount(data: Uint8Array, owner: PublicKey = NIARA_WALLET_
   return { owner, lamports: 1_000_000, data };
 }
 
-/** Puts `wallet`'s account with these passkeys in the mocked RPC. */
-export function setWallet(rpc: MockRpc, wallet: TestWallet, passkeys: readonly Uint8Array[], legacy = false): void {
-  rpc.set(wallet.address, walletAccount(walletData({ id: wallet.id, bump: wallet.bump, passkeys, legacy })));
+/** Puts `wallet`'s account with these passkeys in the mocked RPC (`true`: the legacy layout; default: the current one). */
+export function setWallet(rpc: MockRpc, wallet: TestWallet, passkeys: readonly Uint8Array[], layout: boolean | WalletLayout = "window"): void {
+  const l: WalletLayout = layout === true ? "legacy" : layout === false ? "window" : layout;
+  rpc.set(wallet.address, walletAccount(walletData({ id: wallet.id, bump: wallet.bump, passkeys, layout: l })));
 }
 
 /** A `Delegation` record (state.rs, 194 bytes): a wallet's standing approval of one mint. */

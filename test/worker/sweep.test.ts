@@ -9,7 +9,7 @@ import { webauthnSignatureJson } from "../../src/intents/webauthn.ts";
 import { TOKEN_2022_PROGRAM_ID, associatedTokenAddress, pdas } from "../../src/solana/accounts.ts";
 import { niaraAllowanceReader } from "../../src/solana/allowance.ts";
 import { splDelegationReader } from "../../src/solana/coverage.ts";
-import { niaraWalletDirectory, type NiaraWalletDirectory } from "../../src/solana/niara-wallet.ts";
+import { WALLET_DISCRIMINATOR, niaraWalletDirectory, type NiaraWalletDirectory } from "../../src/solana/niara-wallet.ts";
 import { createApp } from "../../src/service/http.ts";
 import { OrderService, type OrderServiceDeps } from "../../src/service/order-service.ts";
 import { Sweeper, ordersToStale, type SweepOptions, type SweepService } from "../../src/worker/sweep.ts";
@@ -17,7 +17,7 @@ import { resetData, startPglite, type TestDb } from "../db/pglite.ts";
 import { DAY, SOL_ASSET, SOL_PROGRAM, SOL_USDT, solanaIntent, solanaSigner, type SolanaSigner } from "../intents/fixtures.ts";
 import { testPasskey, type TestPasskey } from "../intents/passkey.ts";
 import { mintData, mockRpc, tokenAccount, tokenAccountData, type MockRpc } from "../solana/mock-rpc.ts";
-import { setAllowance, setWallet, testWallet, type TestWallet } from "../solana/niara-wallet-data.ts";
+import { setAllowance, setWallet, testWallet, walletAccount, type TestWallet } from "../solana/niara-wallet-data.ts";
 
 /**
  * The periodic sweep (E4a2): removed passkeys and coverage drift, through the real order
@@ -213,6 +213,33 @@ describe("sweep: removed passkeys", () => {
     const s = await sweeper({ service: fake, niaraWallets: dir }).runOnce();
     expect(batches).toEqual([100, 100, 50]);
     expect(s).toMatchObject({ rpc_calls: 3, wallets_checked: 250, orders_cancelled: 2 });
+  });
+
+  // E4a3: the niara_wallet upgrade of 2026-12-16 (806-byte wallets; 313 and 534 still live).
+  for (const layout of ["window", "day_counter", "legacy"] as const) {
+    it(`a ${layout} wallet account: only the removed passkey's orders are cancelled`, async () => {
+      allow(BIG);
+      setWallet(rpc, wallet, [phone.publicKey, laptop.publicKey], layout);
+      const lost = await placeNiara(laptop);
+      const kept = await placeNiara(phone);
+      setWallet(rpc, wallet, [phone.publicKey], layout);
+      const s = await sweeper().runOnce();
+      expect(await status(lost.id)).toMatchObject({ status: "cancelled", cancelReason: "passkey_removed" });
+      expect((await status(kept.id)).status).toBe("open");
+      expect(s).toMatchObject({ orders_cancelled: 1, errors: 0 });
+    });
+  }
+
+  it("a Wallet account in a layout the engine does not know cancels nothing (logged, counted)", async () => {
+    allow(BIG);
+    const a = await placeNiara(phone);
+    const future = new Uint8Array(1_100);
+    future.set(WALLET_DISCRIMINATOR, 0);
+    rpc.set(wallet.address, walletAccount(future));
+    const s = await sweeper({ niaraAllowances: undefined, delegations: undefined }).runOnce();
+    expect((await status(a.id)).status).toBe("open");
+    expect(s).toMatchObject({ orders_cancelled: 0, errors: 1, wallets_checked: 0 });
+    expect(logs.find((l) => l.event === "sweep_read_failed")?.data).toMatchObject({ phase: "passkeys", wallets: 1 });
   });
 
   it("a failed read cancels nothing", async () => {

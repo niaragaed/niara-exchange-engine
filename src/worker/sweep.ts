@@ -161,9 +161,16 @@ export class Sweeper {
       if (!this.budget(s, 1, "passkeys", wallets.length - i)) break;
       s.rpc_calls += 1;
       try {
-        for (const [w, keys] of await directory.passkeysOfMany(batch)) {
+        const read = await directory.passkeysOfMany(batch);
+        for (const [w, keys] of read) {
           devices.set(w, keys);
           checked.add(`${NIARA_WALLET_CHAIN}:${w}`);
+        }
+        // Wallet accounts in a layout this engine cannot read: left alone (fail-safe).
+        const unreadable = batch.filter((w) => !read.has(w));
+        if (unreadable.length > 0) {
+          s.errors += 1;
+          this.o.log?.("sweep_read_failed", { phase: "passkeys", wallets: unreadable.length, error: "unrecognized niara_wallet Wallet account layout", unreadable });
         }
       } catch (e) {
         s.errors += 1;

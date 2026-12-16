@@ -6,14 +6,14 @@ import { randomMatchId } from "../../src/engine/random-id.ts";
 import { webauthnIntentChallenge } from "../../src/intents/solana.ts";
 import type { OrderIntent } from "../../src/intents/types.ts";
 import { webauthnSignatureJson } from "../../src/intents/webauthn.ts";
-import { niaraWalletDirectory } from "../../src/solana/niara-wallet.ts";
+import { WALLET_DISCRIMINATOR, niaraWalletDirectory } from "../../src/solana/niara-wallet.ts";
 import { createApp, type EdgeOptions } from "../../src/service/http.ts";
 import { OrderService, type OrderServiceDeps } from "../../src/service/order-service.ts";
 import { resetData, startPglite, type TestDb } from "../db/pglite.ts";
 import { DAY, SOL_ASSET, SOL_PROGRAM, SOL_USDT, solanaIntent, solanaSigner, type SolanaSigner } from "../intents/fixtures.ts";
 import { testPasskey, type TestPasskey } from "../intents/passkey.ts";
 import { mockRpc, type MockRpc } from "../solana/mock-rpc.ts";
-import { setWallet, testWallet, type TestWallet } from "../solana/niara-wallet-data.ts";
+import { setWallet, testWallet, walletAccount, type TestWallet } from "../solana/niara-wallet-data.ts";
 
 /**
  * `POST /v1/wallets/:wallet/passkeys/recheck` (W6 on request): a Niara Wallet user's
@@ -158,6 +158,37 @@ describe("POST /v1/wallets/:wallet/passkeys/recheck", () => {
     rpc.failNextRead = new Error("RPC: 503 Service Unavailable");
     expect(await recheck(wallet.address.toBase58())).toMatchObject({ status: 503, body: { error: "chain_unavailable" } });
     expect((await loadOrder(t.db, lost.id))!.status).toBe("open");
+  });
+
+  // E4a3: the niara_wallet upgrade of 2026-12-16 (806-byte wallets; 313 and 534 still live).
+  for (const layout of ["window", "day_counter", "legacy"] as const) {
+    it(`a ${layout} wallet account: admitted, and a re-check cancels only the removed passkey's orders`, async () => {
+      setWallet(rpc, wallet, [phone.publicKey, laptop.publicKey], layout);
+      const kept = await place(phone);
+      expect(kept.status).toBe(201);
+      const lost = (await place(laptop)).body.order;
+      setWallet(rpc, wallet, [phone.publicKey], layout);
+      expect((await recheck(wallet.address.toBase58())).body).toEqual({ cancelled: [lost.id] });
+      expect((await loadOrder(t.db, kept.body.order.id))!.status).toBe("open");
+    });
+  }
+
+  it("a wallet migrating 534 -> 806 bytes between admission and re-check keeps its orders", async () => {
+    setWallet(rpc, wallet, [phone.publicKey, laptop.publicKey], "day_counter");
+    const a = (await place(phone)).body.order;
+    const b = (await place(laptop)).body.order;
+    setWallet(rpc, wallet, [phone.publicKey, laptop.publicKey], "window"); // its first owner action grew it
+    expect((await recheck(wallet.address.toBase58())).body).toEqual({ cancelled: [] });
+    for (const id of [a.id, b.id]) expect((await loadOrder(t.db, id))!.status).toBe("open");
+  });
+
+  it("a Wallet account in a layout the engine does not know: 503 chain_unavailable, nothing cancelled", async () => {
+    const a = (await place(phone)).body.order;
+    const future = new Uint8Array(1_100);
+    future.set(WALLET_DISCRIMINATOR, 0);
+    rpc.set(wallet.address, walletAccount(future));
+    expect(await recheck(wallet.address.toBase58())).toMatchObject({ status: 503, body: { error: "chain_unavailable" } });
+    expect((await loadOrder(t.db, a.id))!.status).toBe("open");
   });
 
   it("rate limit: 6 per minute per wallet, 429 with Retry-After", async () => {

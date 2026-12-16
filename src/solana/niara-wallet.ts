@@ -5,26 +5,57 @@ import type { SolanaRpc } from "./rpc.ts";
  * Read-only view of Niara Wallet accounts (program `niara_wallet`), for passkey-signed
  * orders (docs/webauthn-intent-spec.md). TESTNET ONLY. Nothing here writes to a chain.
  *
- * Layouts from niara-wallet at 0045946 (read only from here): `Wallet` in
- * `programs/niara_wallet/src/state.rs` and its decoder `app/src/lib/accounts.ts`
- * (discriminators and sizes pinned there). The wallet's IDL
- * (`client/idl/niara_wallet.json`) has the `Wallet` account; its discriminator below is
- * the IDL's.
+ * Layouts from niara-wallet at 4a8dc50 (read only from here; the program upgrade of
+ * 2026-12-16, binary sha256 61107fb6...): `Wallet`, `LegacyWallet` and `DayCounterWallet`
+ * in `programs/niara_wallet/src/state.rs`, read by `Wallet::load`. The IDL vendored as
+ * `src/solana/idl/niara_wallet.json` (that commit's `client/idl/niara_wallet.json`)
+ * describes the current layout; test/solana/niara-wallet-idl.test.ts checks this decoder
+ * against it.
  *
  *   Wallet PDA ["wallet", id], id = SHA-256(first passkey); 8-byte discriminator, then
  *   id [32], passkeys Vec<{ pubkey [33] (compressed P-256), credential_id_hash [32] }>
- *   (at most 4), nonce u64, bump u8, then (current layout, 534 bytes) the approval
- *   policy. Wallets created before the policy are 313 bytes and end at `bump`; bytes after
- *   it may be leftovers of a removed passkey and are never read.
+ *   (at most 4), nonce u64, bump u8: the same prefix in all three layouts. Then:
+ *
+ *   313 bytes  legacy (before the approval policy): nothing; bytes after `bump` may be
+ *              leftovers of a removed passkey and are never read.
+ *   534 bytes  UTC-day counters (before W7j): approval_threshold u8, day_index i64,
+ *              sol_daily_allowance u64, sol_spent_today u64,
+ *              allowances Vec<{ mint, amount u64, spent_today u64 }> (at most 4).
+ *   806 bytes  sliding 24-hour windows (W7j, current): approval_threshold u8,
+ *              sol_daily_allowance u64, sol_window [4 x { at i64, amount u64 }],
+ *              allowances Vec<{ mint, amount u64, window [4 x { at i64, amount u64 }] }>.
+ *
+ * A wallet keeps its layout until its first owner action grows it to 806 bytes, so all
+ * three are live at once. The engine reads only the passkeys; the rest is parsed to check
+ * the account is well formed.
+ *
+ * Fail-safe: an account the program owns, with the Wallet discriminator, whose layout
+ * this decoder does not know (a later upgrade) is NOT "not a Niara wallet" (that answer
+ * cancels every order its passkeys signed): it is `UnknownWalletLayoutError`, handled
+ * like an RPC failure (nothing is cancelled, admission answers 503).
  */
 
 export const NIARA_WALLET_PROGRAM_ID = new PublicKey("62hYjowYhyhzWNTxMeoNi4fzABn6LaS3qvGeCfitXYSA");
 
 /** sha256("account:Wallet")[0..8]. */
 export const WALLET_DISCRIMINATOR = Uint8Array.from([0x18, 0x59, 0x3b, 0x8b, 0x51, 0x9a, 0xe8, 0x5f]);
-export const WALLET_SIZE = 534;
+/** Current layout (W7j, sliding 24-hour windows): `WALLET_SPACE`. */
+export const WALLET_SIZE = 806;
+/** Approval policy with UTC-day counters (before W7j): `DAY_COUNTER_WALLET_SPACE`. */
+export const DAY_COUNTER_WALLET_SIZE = 534;
+/** Before the approval policy: `LEGACY_WALLET_SPACE`. */
 export const LEGACY_WALLET_SIZE = 313;
 export const MAX_PASSKEYS = 4;
+export const MAX_ALLOWANCE_MINTS = 4;
+const SPEND_WINDOW_ENTRIES = 4;
+
+export type WalletLayout = "legacy" | "day_counter" | "window";
+
+export const WALLET_LAYOUTS: Readonly<Record<number, WalletLayout>> = {
+  [LEGACY_WALLET_SIZE]: "legacy",
+  [DAY_COUNTER_WALLET_SIZE]: "day_counter",
+  [WALLET_SIZE]: "window",
+};
 
 export interface WalletPasskey {
   /** Compressed SEC1 P-256 (33 bytes). */
@@ -35,33 +66,81 @@ export interface WalletPasskey {
 export interface NiaraWalletAccount {
   id: Uint8Array;
   passkeys: WalletPasskey[];
+  nonce: bigint;
   bump: number;
+  layout: WalletLayout;
+  /** The 313-byte layout (no approval policy). */
   legacy: boolean;
+  /** Distinct passkeys a protected action needs (1 for a legacy wallet). */
+  approvalThreshold: number;
+}
+
+/**
+ * An account of the Wallet program with the Wallet discriminator that this engine cannot
+ * read (unknown size, or malformed at a known size). Never taken as "not a Niara wallet".
+ */
+export class UnknownWalletLayoutError extends RangeError {
+  readonly size: number;
+  constructor(size: number, why: string) {
+    super(`unrecognized niara_wallet Wallet account (${size} bytes): ${why}`);
+    this.name = "UnknownWalletLayoutError";
+    this.size = size;
+  }
 }
 
 function equalBytes(a: Uint8Array, b: Uint8Array): boolean {
   return a.length === b.length && a.every((x, i) => x === b[i]);
 }
 
-/** Decodes a `Wallet` account's data (either layout). Throws RangeError on anything else. */
+/** True when `data` starts with the Wallet discriminator (whatever its layout). */
+export function isWalletAccountData(data: Uint8Array): boolean {
+  return data.length >= 8 && equalBytes(data.subarray(0, 8), WALLET_DISCRIMINATOR);
+}
+
+/**
+ * Decodes a `Wallet` account's data, any of the three layouts. Throws RangeError when the
+ * data is not a Wallet account (discriminator), `UnknownWalletLayoutError` when it is
+ * one this decoder cannot read.
+ */
 export function decodeNiaraWallet(data: Uint8Array): NiaraWalletAccount {
-  if (data.length !== WALLET_SIZE && data.length !== LEGACY_WALLET_SIZE) throw new RangeError("not a Wallet account: size");
-  if (!equalBytes(data.subarray(0, 8), WALLET_DISCRIMINATOR)) throw new RangeError("not a Wallet account: discriminator");
+  if (!isWalletAccountData(data)) throw new RangeError("not a Wallet account: discriminator");
+  const layout = WALLET_LAYOUTS[data.length];
+  if (!layout) throw new UnknownWalletLayoutError(data.length, "size not one of 313, 534, 806");
   const dv = new DataView(data.buffer, data.byteOffset, data.length);
   let at = 8;
+  const need = (n: number) => {
+    if (at + n > data.length) throw new UnknownWalletLayoutError(data.length, "data ends early");
+  };
+  need(36);
   const id = Uint8Array.from(data.subarray(at, at + 32));
   at += 32;
   const count = dv.getUint32(at, true);
   at += 4;
-  if (count > MAX_PASSKEYS) throw new RangeError("not a Wallet account: too many passkeys");
+  if (count > MAX_PASSKEYS) throw new UnknownWalletLayoutError(data.length, `${count} passkeys`);
   const passkeys: WalletPasskey[] = [];
+  need(count * 65 + 9);
   for (let i = 0; i < count; i++) {
     passkeys.push({ pubkey: Uint8Array.from(data.subarray(at, at + 33)), credentialIdHash: Uint8Array.from(data.subarray(at + 33, at + 65)) });
     at += 65;
   }
-  at += 8; // nonce
+  const nonce = dv.getBigUint64(at, true);
+  at += 8;
   const bump = data[at]!;
-  return { id, passkeys, bump, legacy: data.length === LEGACY_WALLET_SIZE };
+  at += 1;
+  if (layout === "legacy") return { id, passkeys, nonce, bump, layout, legacy: true, approvalThreshold: 1 };
+  // The approval policy: parsed only to check the account is well formed.
+  need(1);
+  const approvalThreshold = Math.max(1, data[at]!);
+  at += 1;
+  const window = SPEND_WINDOW_ENTRIES * 16;
+  need(layout === "day_counter" ? 8 + 8 + 8 : 8 + window);
+  at += layout === "day_counter" ? 24 : 8 + window;
+  need(4);
+  const allowances = dv.getUint32(at, true);
+  at += 4;
+  if (allowances > MAX_ALLOWANCE_MINTS) throw new UnknownWalletLayoutError(data.length, `${allowances} allowances`);
+  need(allowances * (layout === "day_counter" ? 48 : 40 + window));
+  return { id, passkeys, nonce, bump, layout, legacy: false, approvalThreshold };
 }
 
 /** The wallet PDA of `id` with `bump`, or null if they do not make a program address. */
@@ -75,8 +154,9 @@ export function niaraWalletAddress(id: Uint8Array, bump: number, programId: Publ
 
 /**
  * The current passkeys of a Niara wallet, read on-chain; null when `wallet` is not one
- * (no account, another owner, another layout, or not at the PDA of its own id and bump:
- * the checks of `Wallet::load`).
+ * (no account, another owner, not the Wallet discriminator, or not at the PDA of its own
+ * id and bump: the checks of `Wallet::load`). A Wallet account in a layout this engine
+ * cannot read throws `UnknownWalletLayoutError` (never null, never cached).
  */
 export interface NiaraWalletDirectory {
   /**
@@ -89,7 +169,9 @@ export interface NiaraWalletDirectory {
   invalidate(wallet: string): void;
   /**
    * The current passkeys of up to 100 wallets in ONE `getMultipleAccounts` request, read
-   * now (never cached; the answers refresh the cache). Throws on RPC trouble.
+   * now (never cached; the answers refresh the cache). Throws on RPC trouble. A wallet
+   * whose account this engine cannot read (`UnknownWalletLayoutError`) is left out of the
+   * map: callers leave its orders alone.
    */
   passkeysOfMany(wallets: readonly string[]): Promise<Map<string, Uint8Array[] | null>>;
 }
@@ -113,7 +195,9 @@ export function niaraWalletDirectory(
     let w: NiaraWalletAccount;
     try {
       w = decodeNiaraWallet(account.data);
-    } catch {
+    } catch (e) {
+      // A Wallet account in a layout this engine does not know: an error, never "not a wallet".
+      if (e instanceof UnknownWalletLayoutError) throw e;
       return null;
     }
     const expected = niaraWalletAddress(w.id, w.bump, programId);
@@ -125,7 +209,13 @@ export function niaraWalletDirectory(
       const now = options.nowMs();
       const hit = cache.get(wallet);
       if (!fresh && hit && now - hit.at < options.ttlMs) return hit.passkeys;
-      const passkeys = await read(wallet);
+      let passkeys: Uint8Array[] | null;
+      try {
+        passkeys = await read(wallet);
+      } catch (e) {
+        if (e instanceof UnknownWalletLayoutError) cache.delete(wallet);
+        throw e;
+      }
       cache.set(wallet, { at: now, passkeys });
       // Bounded: old entries go first (Map keeps insertion order).
       if (cache.size > 10_000) cache.delete(cache.keys().next().value!);
@@ -141,7 +231,14 @@ export function niaraWalletDirectory(
       const now = options.nowMs();
       const out = new Map<string, Uint8Array[] | null>();
       wallets.forEach((w, i) => {
-        const passkeys = passkeysOfAccount(addresses[i]!, accounts[i] ?? null);
+        let passkeys: Uint8Array[] | null;
+        try {
+          passkeys = passkeysOfAccount(addresses[i]!, accounts[i] ?? null);
+        } catch (e) {
+          if (!(e instanceof UnknownWalletLayoutError)) throw e;
+          cache.delete(w);
+          return;
+        }
         out.set(w, passkeys);
         cache.delete(w); // re-inserted: Map order = oldest first
         cache.set(w, { at: now, passkeys });

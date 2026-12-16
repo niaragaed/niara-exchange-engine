@@ -5,9 +5,9 @@ import { SolanaSettlementAdapter } from "../../src/adapters/solana-adapter.ts";
 import { asServiceRole, insertMatch, insertOrder, insertWebAuthnAssertion, loadOrder } from "../../src/db/repository.ts";
 import { toBase64url } from "../../src/intents/webauthn.ts";
 import { niaraAllowanceReader } from "../../src/solana/allowance.ts";
-import { niaraWalletDirectory } from "../../src/solana/niara-wallet.ts";
+import { WALLET_DISCRIMINATOR, niaraWalletDirectory } from "../../src/solana/niara-wallet.ts";
 import { testPasskey, type TestPasskey } from "../intents/passkey.ts";
-import { setAllowance, setWallet, testWallet } from "../solana/niara-wallet-data.ts";
+import { setAllowance, setWallet, testWallet, walletAccount } from "../solana/niara-wallet-data.ts";
 import { loadSettlement } from "../../src/db/settlements.ts";
 import type { Match } from "../../src/engine/types.ts";
 import type { CoverageChecker } from "../../src/solana/coverage.ts";
@@ -729,6 +729,33 @@ describe("passkey-signed orders: the signing passkey re-checked before settlemen
     expect(await workerW6(fakeAdapter()).runOnce()).toBe("failed");
     expect(failures).toEqual([{ matchId: m.id, fault: "both", reason: expect.stringMatching(/seller and the buyer order/) }]);
     expect(asked[0]!.map((r) => r.wallet).sort()).toEqual([m.buyer, m.seller].sort());
+  });
+
+  // E4a3: the niara_wallet upgrade of 2026-12-16 (806-byte wallets; 313 and 534 still live).
+  for (const layout of ["window", "day_counter", "legacy"] as const) {
+    it(`settles a passkey order of a ${layout} wallet account (not taken as a removal)`, async () => {
+      const key = testPasskey();
+      await seedMatch({ passkeys: { seller: key } });
+      setWallet(w.rpc, testWallet(key.publicKey), [key.publicKey], layout);
+      expect(await workerW6(fakeAdapter()).runOnce()).toBe("settled");
+      expect(failures).toEqual([]);
+      expect(asked).toEqual([]);
+    });
+  }
+
+  it("a Wallet account in a layout the engine does not know is retried, never taken as a removal", async () => {
+    const key = testPasskey();
+    await seedMatch({ passkeys: { seller: key } });
+    const future = new Uint8Array(1_100);
+    future.set(WALLET_DISCRIMINATOR, 0);
+    const nw = testWallet(key.publicKey);
+    w.rpc.set(nw.address, walletAccount(future));
+    const adapter = fakeAdapter();
+    const outcome = await workerW6(adapter).runOnce().catch(() => "left for the next run");
+    expect(outcome).not.toBe("settled");
+    expect(adapter.settleCalls).toEqual([]);
+    expect(asked.flat()).toEqual([]);
+    expect(failures.every((f) => !/passkey_removed/.test(f.reason))).toBe(true);
   });
 
   it("an RPC error while reading the wallet is retried, never taken as a removal", async () => {
