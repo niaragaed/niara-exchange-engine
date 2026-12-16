@@ -40,6 +40,13 @@ export interface TransactionDetails {
 export interface SolanaRpc {
   getGenesisHash(): Promise<string>;
   getAccounts(keys: readonly PublicKey[]): Promise<(AccountData | null)[]>;
+  /**
+   * The same read, with the slot it reflects (`confirmed`). `minContextSlot`: the node
+   * must have reached that slot, else the call fails (a lagging node is never used).
+   */
+  getAccountsAt(keys: readonly PublicKey[], options?: { minContextSlot?: number | undefined }): Promise<{ slot: number; accounts: (AccountData | null)[] }>;
+  /** The current slot at `confirmed` commitment. */
+  getSlot(): Promise<number>;
   /** Accounts of `programId` whose data starts with `prefix` (an Anchor discriminator). */
   getProgramAccounts(programId: PublicKey, prefix: Uint8Array): Promise<{ pubkey: PublicKey; account: AccountData }[]>;
   getLatestBlockhash(): Promise<{ blockhash: string; lastValidBlockHeight: number }>;
@@ -55,7 +62,7 @@ export interface SolanaRpc {
    * A signature's status, searching the transaction history; null if the cluster has
    * never seen it land. `confirmationStatus`: processed, confirmed or finalized.
    */
-  getSignatureStatus(signature: string): Promise<{ err: TransactionError | null; confirmationStatus: string | null } | null>;
+  getSignatureStatus(signature: string): Promise<{ err: TransactionError | null; confirmationStatus: string | null; slot?: number } | null>;
   /** The current block height at `finalized` commitment. */
   getFinalizedBlockHeight(): Promise<number>;
 }
@@ -99,6 +106,26 @@ export function connectionRpc(connection: Connection): SolanaRpc {
       }
       return out;
     },
+    getAccountsAt: async (keys, options = {}) => {
+      const chunks: PublicKey[][] = [];
+      for (let i = 0; i < keys.length; i += 100) chunks.push(keys.slice(i, i + 100));
+      if (chunks.length === 0) chunks.push([]);
+      const accounts: (AccountData | null)[] = [];
+      let slot = Number.MAX_SAFE_INTEGER;
+      let min = options.minContextSlot;
+      for (const chunk of chunks) {
+        const r = await connection.getMultipleAccountsInfoAndContext(chunk, {
+          commitment: "confirmed",
+          ...(min !== undefined && { minContextSlot: min }),
+        });
+        accounts.push(...r.value.map((a) => (a ? toData(a) : null)));
+        // Later chunks are never older than an earlier one; the answer's slot is the oldest chunk's.
+        slot = Math.min(slot, r.context.slot);
+        min = Math.max(min ?? 0, r.context.slot);
+      }
+      return { slot, accounts };
+    },
+    getSlot: () => connection.getSlot("confirmed"),
     getProgramAccounts: async (programId, prefix) => {
       const r = await connection.getProgramAccounts(programId, {
         commitment: "confirmed",
@@ -124,7 +151,7 @@ export function connectionRpc(connection: Connection): SolanaRpc {
     getSignatureStatus: async (signature) => {
       const r = await connection.getSignatureStatuses([signature], { searchTransactionHistory: true });
       const st = r.value[0];
-      return st ? { err: st.err, confirmationStatus: st.confirmationStatus ?? null } : null;
+      return st ? { err: st.err, confirmationStatus: st.confirmationStatus ?? null, slot: st.slot } : null;
     },
     getFinalizedBlockHeight: () => connection.getBlockHeight("finalized"),
     getTransaction: async (signature) => {

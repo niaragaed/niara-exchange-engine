@@ -36,8 +36,18 @@ import {
   type StoredOrder,
 } from "../db/history.ts";
 import { isUuidV4 } from "../engine/ids.ts";
-import { aggregateShortfall, orderNeed, type CoverageChecker, type DelegationReader } from "../solana/coverage.ts";
+import { aggregateShortfall, matchNeeds, orderNeed, type CoverageChecker, type DelegationRead, type DelegationReader } from "../solana/coverage.ts";
 import { buildCatalog, canonicalAddress, type Catalog } from "./catalog.ts";
+import {
+  DEFAULT_SNAPSHOT_LIMITS,
+  KeyedMutex,
+  SettlementLedger,
+  exposureKey,
+  ordersToStale,
+  snapshotStale,
+  type LedgerMark,
+  type SnapshotLimits,
+} from "./coverage-snapshot.ts";
 import { persistEvents, persistPlacement, persistReversal } from "./persist.ts";
 import { rebuildEngine } from "./rebuild.ts";
 
@@ -50,6 +60,13 @@ import { rebuildEngine } from "./rebuild.ts";
  * it changed) commit together or not at all. The engine is in memory, so a failed
  * write leaves it ahead of the database: the service then refuses everything
  * (`fatal`) and the process must restart, which rebuilds the engine from the database.
+ *
+ * No chain read ever runs under that mutex (E4a3): a slow RPC call must not stall
+ * matching. The on-chain checks of an order (its wallet's aggregate coverage, the resting
+ * orders it would trade with) read the chain first, tagged with the slot they reflect,
+ * and are validated under a per-(chain, wallet, mint) lock (src/service/coverage-snapshot.ts);
+ * the mutex is taken only for the book mutation and its write. Reads of the book
+ * (`book`, `restingOrders`) are synchronous engine calls and take no lock.
  *
  * Nothing here settles anything: matches are stored `pending` for the settlement
  * worker, which is still a stub.
@@ -98,6 +115,20 @@ export interface OrderServiceDeps {
    * must not expire before the order). Absent: no admission check for those orders.
    */
   niaraAllowances?: AllowanceReader;
+  /**
+   * Settlements recorded by the worker before it writes them (E4a3), shared with it
+   * through `recordSettled`; a new one when absent.
+   */
+  settlementLedger?: SettlementLedger;
+  /**
+   * The slot (Solana) or block (EVM) a settlement transaction landed in, per chain, for
+   * the ledger (`recordSettled`). Absent for a chain: the newest slot seen stands in.
+   */
+  landingSlot?: Partial<Record<ChainId, (txHash: string) => Promise<bigint | null>>>;
+  /** How old an on-chain snapshot may be when it is checked (defaults: DEFAULT_SNAPSHOT_LIMITS). */
+  snapshotLimits?: SnapshotLimits;
+  /** Milliseconds, for snapshot ages (default Date.now). */
+  nowMs?: () => number;
   /** Accepted WebAuthn origins (docs/webauthn-intent-spec.md §4); production ones by default. */
   webauthnOrigins?: readonly WebAuthnOrigin[];
   /**
@@ -163,6 +194,31 @@ const error = (status: number, code: string, detail?: string): Reply => ({
   status,
   body: detail === undefined ? { error: code } : { error: code, detail },
 });
+
+/** Rounds of maker checks before matching (spec §3.5), of at most MAKERS_PER_ROUND makers each. */
+const MAKER_ROUNDS = 5;
+const MAKERS_PER_ROUND = 50;
+
+/** An on-chain read of a wallet's approval on a mint, taken outside every lock (E4a3). */
+interface Snapshot {
+  /** null: the read failed (`error`). */
+  read: DelegationRead | null;
+  error?: unknown;
+  /** The ledger before the read. */
+  mark: LedgerMark;
+  /** When the read started (ms). */
+  readAtMs: number;
+}
+
+/** What the sweep hands back for one (chain, wallet, mint) (`OrderService.staleUncovered`). */
+export interface CoverageVerdict {
+  /** Orders made stale. */
+  staled: string[];
+  /** Why the approval no longer covers them (for the log). */
+  why: string;
+  /** The snapshot could not be used (a settlement during the read, or too old): nothing changed. */
+  skipped?: string;
+}
 
 function cancelReasonOf(events: readonly EngineEvent[], orderId: string): CancelReason | undefined {
   for (const e of events) if (e.type === "order_cancelled" && e.orderId === orderId) return e.reason;
@@ -375,7 +431,13 @@ function admissionStatus(reason: string): number {
 }
 
 export class OrderService {
+  /** The global lock: book mutations and their writes only (never a chain read). */
   private readonly mutex = new Mutex();
+  /** Per (chain, wallet, mint): the aggregate check of an order or of the sweep. */
+  private readonly keyLocks = new KeyedMutex();
+  private readonly ledger: SettlementLedger;
+  private readonly limits: SnapshotLimits;
+  private readonly nowMs: () => number;
   private failed = false;
   private readonly deps: OrderServiceDeps;
   private readonly engine: MatchingEngine;
@@ -386,6 +448,9 @@ export class OrderService {
     this.deps = deps;
     this.engine = engine;
     this.catalog = catalog;
+    this.limits = deps.snapshotLimits ?? DEFAULT_SNAPSHOT_LIMITS;
+    this.nowMs = deps.nowMs ?? Date.now;
+    this.ledger = deps.settlementLedger ?? new SettlementLedger({ retainMs: 10 * this.limits.maxAgeMs, nowMs: this.nowMs });
   }
 
   /**
@@ -478,7 +543,7 @@ export class OrderService {
   /**
    * What a wallet's live orders (engine: open and partially filled, still matchable at
    * `now`) and unsettled match legs (database: `pending`, `settling`) on (chain, mint) may
-   * still pull, together. Caller holds the mutex.
+   * still pull, together. Caller holds the (chain, wallet, mint) lock.
    */
   private async committed(tx: Queryable, chain: ChainId, wallet: string, mint: string, now: number): Promise<bigint> {
     const resting = this.engine
@@ -490,56 +555,148 @@ export class OrderService {
   }
 
   /**
+   * Reads a wallet's approval on a mint on-chain, outside every lock (E4a3): at a slot no
+   * older than the ledger's last recorded settlement, with the ledger mark taken first.
+   * Never rejects: a failed read is a snapshot without `read`.
+   */
+  private async readSnapshot(chain: ChainId, wallet: string, mint: string, reader: DelegationReader): Promise<Snapshot> {
+    const mark = this.ledger.mark(chain);
+    const readAtMs = this.nowMs();
+    try {
+      const read = await reader.read(wallet, mint, mark.minSlot > 0n ? { minSlot: mark.minSlot } : {});
+      if (read.slot !== undefined) this.ledger.observe(chain, read.slot);
+      return { read, mark, readAtMs };
+    } catch (e) {
+      return { read: null, error: e, mark, readAtMs };
+    }
+  }
+
+  /** Why `snap` may not be used for (chain, wallet, mint) now, or null. */
+  private snapshotUnusable(chain: ChainId, wallet: string, mint: string, snap: Snapshot & { read: DelegationRead }): string | null {
+    if (this.ledger.changedSince(chain, wallet, mint, snap.mark)) return "a settlement of this wallet on this mint was recorded during the read";
+    return snapshotStale({ chain, slot: snap.read.slot, readAtMs: snap.readAtMs }, { ms: this.nowMs(), headSlot: this.ledger.headSlot(chain) }, this.limits);
+  }
+
+  /**
    * Aggregate coverage at admission (spec §3.5; W5, W7 for Niara wallets; E4a2 for every
    * scheme): the wallet's approval on the mint the order spends (a sell: the asset; a buy:
    * the payment asset) must cover, together, its live orders (engine), its unsettled
    * matches (database) and this order: `total <= min(delegated, balance)`; an expiring
-   * approval (Niara wallets) must also outlast the order. The book and the database are
-   * read before the chain: a settlement landing in between is then counted twice
-   * (refused), never missed. Caller holds the mutex.
+   * approval (Niara wallets) must also outlast the order.
+   *
+   * E4a3: `first` was read on-chain outside every lock. Caller holds the (chain, wallet,
+   * mint) lock: the exposure is recomputed here from the engine and the database and
+   * checked against the snapshot; a snapshot during which a settlement of this wallet and
+   * mint was recorded, or too old, is read again (under this key's lock only), at most
+   * `maxReads` reads in all, then the order is refused (503 chain_unavailable).
    */
-  private async checkAggregate(order: OrderInput, now: number, reader: DelegationReader): Promise<Reply | null> {
+  private async checkAggregate(order: OrderInput, reader: DelegationReader, first: Promise<Snapshot>): Promise<Reply | null> {
     const own = orderNeed({ ...order, remaining: order.quantity });
-    let committed: bigint;
-    let read;
-    try {
-      committed = await asServiceRole(this.deps.db, (tx) => this.committed(tx, order.chain, order.wallet, own.mint, now));
-      read = await reader.read(order.wallet, own.mint);
-    } catch (e) {
-      this.deps.log?.("aggregate_check_failed", { chain: order.chain, error: e instanceof Error ? e.message : String(e) });
-      return error(503, "chain_unavailable", "could not read the wallet's on-chain approval; try again");
+    let snap = await first;
+    for (let reads = 1; ; reads++) {
+      if (snap.read === null) {
+        const e = snap.error;
+        this.deps.log?.("aggregate_check_failed", { chain: order.chain, error: e instanceof Error ? e.message : String(e) });
+        return error(503, "chain_unavailable", "could not read the wallet's on-chain approval; try again");
+      }
+      const now = this.deps.clock();
+      let committed: bigint;
+      try {
+        committed = await asServiceRole(this.deps.db, (tx) => this.committed(tx, order.chain, order.wallet, own.mint, now));
+      } catch (e) {
+        this.deps.log?.("aggregate_check_failed", { chain: order.chain, error: e instanceof Error ? e.message : String(e) });
+        return error(503, "chain_unavailable", "could not read the wallet's on-chain approval; try again");
+      }
+      // After the exposure: a settlement the database already counts as settled was
+      // recorded in the ledger before (coverage-snapshot.ts), so it is seen here.
+      const why = this.snapshotUnusable(order.chain, order.wallet, own.mint, { ...snap, read: snap.read });
+      if (why === null) {
+        const read = snap.read;
+        if (!read.ok) return error(422, "allowance_not_covered", read.reason);
+        const short = aggregateShortfall(read, { now, validUntil: order.expiresAt, total: committed + own.amount });
+        return short ? error(422, short.code, short.detail) : null;
+      }
+      this.deps.log?.("snapshot_reread", { chain: order.chain, wallet: order.wallet, mint: own.mint, reads, why });
+      if (reads >= this.limits.maxReads) {
+        return error(503, "chain_unavailable", "the wallet's on-chain approval changed while it was read; try again");
+      }
+      snap = await this.readSnapshot(order.chain, order.wallet, own.mint, reader);
     }
-    if (!read.ok) return error(422, "allowance_not_covered", read.reason);
-    const short = aggregateShortfall(read, { now, validUntil: order.expiresAt, total: committed + own.amount });
-    return short ? error(422, short.code, short.detail) : null;
   }
 
   /**
-   * Spec §3.5, before matching: checks on-chain the resting orders `order` would trade
-   * with, best first, until their covered quantity reaches the order's (in rounds of 50,
-   * at most 5). Returns the ids of those whose delegation or balance no longer covers
-   * them. Throws on RPC trouble. Caller holds the mutex.
+   * The resting orders `order` would trade with, best first, that this admission has not
+   * checked yet, until the checked-and-covered ones and these reach its quantity (at most
+   * MAKERS_PER_ROUND). Makers found uncovered are skipped: they leave the book before
+   * matching. An iceberg counts for its visible slice only: its refreshed slices go behind
+   * the orders resting after it, which this order may reach first. A synchronous engine
+   * read: no lock needed for a consistent view.
    */
-  private async uncoveredMakers(order: OrderInput, now: number, checker: CoverageChecker): Promise<string[]> {
-    const checked = new Set<string>();
-    const stale: string[] = [];
-    let covered = 0n;
-    for (let round = 0; round < 5 && covered < order.quantity; round++) {
-      const candidates = this.engine.crossingOrders(order, now, 50, checked);
-      if (candidates.length === 0) break;
-      const results = await checker.check(candidates.map(orderNeed));
-      candidates.forEach((c, i) => {
-        checked.add(c.id);
-        // An iceberg is counted for its visible slice only: its refreshed slices go behind
-        // the orders resting after it, which this order may reach first.
-        if (results[i] === null) covered += c.visibleQuantity ?? c.remaining;
-        else {
-          stale.push(c.id);
-          this.deps.log?.("order_not_covered", { orderId: c.id, reason: results[i] });
-        }
-      });
+  private uncheckedMakers(order: OrderInput, now: number, covered: ReadonlySet<string>, stale: ReadonlySet<string>): OrderView[] {
+    const out: OrderView[] = [];
+    let reach = 0n;
+    for (const c of this.engine.crossingOrders(order, now, MAKER_ROUNDS * MAKERS_PER_ROUND + covered.size + stale.size)) {
+      if (reach >= order.quantity || out.length >= MAKERS_PER_ROUND) break;
+      if (stale.has(c.id)) continue;
+      if (!covered.has(c.id)) out.push(c);
+      reach += c.visibleQuantity ?? c.remaining;
     }
-    return stale;
+    return out;
+  }
+
+  /** Spec §3.5: checks `makers` on-chain (outside the global lock); null, or the reply if the chain cannot be read. */
+  private async checkMakers(makers: readonly OrderView[], checker: CoverageChecker, covered: Set<string>, stale: Set<string>): Promise<Reply | null> {
+    let results: (string | null)[];
+    try {
+      results = await checker.check(makers.map(orderNeed));
+    } catch (e) {
+      this.deps.log?.("coverage_check_failed", { error: e instanceof Error ? e.message : String(e) });
+      return error(503, "chain_unavailable", "could not check the resting orders' on-chain delegations; try again");
+    }
+    makers.forEach((c, i) => {
+      if (results[i] === null) covered.add(c.id);
+      else {
+        stale.add(c.id);
+        this.deps.log?.("order_not_covered", { orderId: c.id, reason: results[i] });
+      }
+    });
+    return null;
+  }
+
+  /**
+   * Spec §3.5 before matching, then the match: the resting orders the order would trade
+   * with are checked on-chain, best first, in rounds (at most MAKER_ROUNDS), outside the
+   * global lock. Under the lock, the book is looked at again: if the order would now reach
+   * a maker this admission has not checked (the book moved meanwhile), the lock is let go
+   * and that maker is checked first, within the same round budget. Then, still under the
+   * lock and in one transaction: the uncovered makers leave the book, and the order is
+   * matched and stored.
+   */
+  private async matchAndPlace(admitted: Extract<Awaited<ReturnType<typeof admitOrderIntent>>, { ok: true }>, checker: CoverageChecker | undefined): Promise<Reply> {
+    const { order } = admitted;
+    const covered = new Set<string>();
+    const stale = new Set<string>();
+    let rounds = 0;
+    if (checker) {
+      for (let next = this.uncheckedMakers(order, this.deps.clock(), covered, stale); next.length > 0 && rounds < MAKER_ROUNDS; ) {
+        const refused = await this.checkMakers(next, checker, covered, stale);
+        if (refused) return refused;
+        rounds += 1;
+        next = this.uncheckedMakers(order, this.deps.clock(), covered, stale);
+      }
+    }
+    for (;;) {
+      const step = await this.mutex.run(async (): Promise<{ reply: Reply } | { makers: OrderView[] }> => {
+        const now = this.deps.clock();
+        const makers = checker && rounds < MAKER_ROUNDS ? this.uncheckedMakers(order, now, covered, stale) : [];
+        if (makers.length > 0) return { makers };
+        return { reply: await this.inTransaction((tx) => this.placeChecked(tx, admitted, now, [...stale])) };
+      });
+      if ("reply" in step) return step.reply;
+      const refused = await this.checkMakers(step.makers, checker!, covered, stale);
+      if (refused) return refused;
+      rounds += 1;
+    }
   }
 
   /**
@@ -608,9 +765,79 @@ export class OrderService {
     return asServiceRole(this.deps.db, (tx) => livePasskeySignedOrders(tx, NIARA_WALLET_CHAIN));
   }
 
-  /** The resting orders still matchable now, in every market (engine, under the mutex). */
+  /** The resting orders still matchable now, in every market (a synchronous engine read: no lock). */
   async restingOrders(): Promise<OrderView[]> {
-    return this.mutex.run(async () => this.engine.restingOrders(this.deps.clock()));
+    return this.engine.restingOrders(this.deps.clock());
+  }
+
+  /** The ledger mark to take before reading a (chain, wallet, mint) on-chain for `staleUncovered`. */
+  coverageMark(chain: ChainId): LedgerMark {
+    return this.ledger.mark(chain);
+  }
+
+  /**
+   * The sweep's coverage check of one (chain, wallet, mint) (spec §3.5, E4a2), against a
+   * snapshot read outside every lock (E4a3). Under the key's lock: if a settlement of it
+   * was recorded during the read, or the snapshot is too old, nothing changes (`skipped`;
+   * the next run reads again). Otherwise the resting orders on the mint (engine, now) and
+   * the unsettled match legs (database) must fit min(delegated, balance), and an expiring
+   * approval must not have expired; if not, orders become `stale` from the NEWEST to the
+   * OLDEST until the rest fits (global lock, one transaction).
+   */
+  async staleUncovered(
+    g: { chain: ChainId; wallet: string; mint: string },
+    snap: { read: DelegationRead; mark: LedgerMark; readAtMs: number },
+  ): Promise<CoverageVerdict> {
+    return this.keyLocks.run(exposureKey(g.chain, g.wallet, g.mint), async () => {
+      if (snap.read.slot !== undefined) this.ledger.observe(g.chain, snap.read.slot);
+      const skipped = this.snapshotUnusable(g.chain, g.wallet, g.mint, snap);
+      if (skipped !== null) return { staled: [], why: "", skipped };
+      const now = this.deps.clock();
+      const orders = this.engine
+        .restingOrdersOf(g.chain, g.wallet, now)
+        .map((o) => ({ id: o.id, seq: o.seq, need: orderNeed(o) }))
+        .filter((o) => o.need.mint === g.mint)
+        .map((o) => ({ id: o.id, seq: o.seq, need: o.need.amount }));
+      const unsettled = await this.unsettledOf(g.chain, g.wallet, g.mint);
+      const read = snap.read;
+      let available: bigint;
+      let why: string;
+      if (!read.ok) {
+        available = -1n;
+        why = read.reason;
+      } else if (read.expiresAt !== null && read.expiresAt <= now) {
+        available = -1n;
+        why = `the trading allowance expired at ${read.expiresAt}`;
+      } else {
+        const cap = read.delegatedAmount < read.balance ? read.delegatedAmount : read.balance;
+        available = cap - unsettled;
+        why = `delegated ${read.delegatedAmount}, balance ${read.balance}, unsettled ${unsettled}`;
+      }
+      const ids = ordersToStale(orders, available);
+      if (ids.length === 0) return { staled: [], why };
+      const r = await this.markStale(ids);
+      if (r.status !== 200) throw new Error(`could not mark orders stale (status ${r.status})`);
+      return { staled: ids, why };
+    });
+  }
+
+  /**
+   * The settlement worker found `match` settled on-chain by `txHash`: recorded in the
+   * ledger, with the transaction's landing slot, BEFORE the worker writes it to the
+   * database (coverage-snapshot.ts). Never throws.
+   */
+  async recordSettled(match: Match, txHash: string): Promise<void> {
+    let slot: bigint | null = null;
+    const landing = this.deps.landingSlot?.[match.chain];
+    if (landing) {
+      try {
+        slot = await landing(txHash);
+      } catch (e) {
+        this.deps.log?.("landing_slot_unknown", { chain: match.chain, matchId: match.id, error: e instanceof Error ? e.message : String(e) });
+      }
+    }
+    const { seller, buyer } = matchNeeds(match);
+    this.ledger.record(match.chain, slot, [seller, buyer]);
   }
 
   /** What a wallet's unsettled matches on (chain, mint) will still pull (database). */
@@ -662,38 +889,33 @@ export class OrderService {
     }
 
     // Spec §3.5: the new order must be covered on-chain, together with its wallet's other
-    // orders and unsettled matches on the same mint, before it can enter the book (below,
-    // under the mutex). A passkey-signed order is read through its Niara wallet's
-    // allowance (W5, W7), any other through the chain's delegation reader.
+    // orders and unsettled matches on the same mint, before it can enter the book. A
+    // passkey-signed order is read through its Niara wallet's allowance (W5, W7), any
+    // other through the chain's delegation reader. E4a3: the read starts now, outside
+    // every lock; it is checked under the (chain, wallet, mint) lock, and the global
+    // mutex is taken only for the book mutation.
     const checker = this.deps.coverage?.[order.chain];
     const aggregate = admitted.webauthn ? this.deps.niaraAllowances : this.deps.delegations?.[order.chain];
+    const own = orderNeed({ ...order, remaining: order.quantity });
+    const snapshot = aggregate ? this.readSnapshot(order.chain, order.wallet, own.mint, aggregate) : undefined;
 
-    return this.mutex.run(async () => {
-      const now = this.deps.clock();
+    const admit = async (): Promise<Reply> => {
       // W6 first: orders of a removed passkey leave the book (and the W7 aggregate). Its
       // own transaction: the cancellation stands whether or not this order is admitted.
       if (devices) {
-        const swept = await this.inTransaction(async (tx) => {
+        const swept = await this.exclusive(async (tx) => {
           await this.cancelRemovedPasskeyOrders(tx, order.chain, order.wallet, devices);
           return { status: 200, body: {} };
         });
         if (swept.status !== 200) return swept;
       }
       if (aggregate) {
-        const refused = await this.checkAggregate(order, now, aggregate);
+        const refused = await this.checkAggregate(order, aggregate, snapshot!);
         if (refused) return refused;
       }
-      let stale: string[] = [];
-      if (checker) {
-        try {
-          stale = await this.uncoveredMakers(order, now, checker);
-        } catch (e) {
-          this.deps.log?.("coverage_check_failed", { error: e instanceof Error ? e.message : String(e) });
-          return error(503, "chain_unavailable", "could not check the resting orders' on-chain delegations; try again");
-        }
-      }
-      return this.inTransaction((tx) => this.placeChecked(tx, admitted, now, stale));
-    });
+      return this.matchAndPlace(admitted, checker);
+    };
+    return aggregate ? this.keyLocks.run(exposureKey(order.chain, order.wallet, own.mint), admit) : admit();
   }
 
   /** The database part of a submission, in one transaction: stale makers out, checks, match, write. */
@@ -786,28 +1008,27 @@ export class OrderService {
     const asset = canonicalAddress(chain, assetParam);
     const market = asset === null ? undefined : this.catalog.markets.find((m) => m.chain === chain && m.asset === asset);
     if (!market || asset === null) return error(404, "unknown_market");
-    return this.mutex.run(async () => {
-      const b = this.engine.book(chain, asset, this.deps.clock());
-      const level = (l: { price: bigint; quantity: bigint; orders: number }) => ({
-        price: l.price.toString(),
-        quantity: l.quantity.toString(),
-        orders: l.orders,
-      });
-      return {
-        status: 200,
-        body: {
-          chain,
-          asset,
-          assetClass: market.assetClass,
-          status: market.status,
-          lotSize: market.lotSize.toString(),
-          quoteAsset: market.quoteAsset,
-          minOrderNotional: market.minOrderNotional.toString(),
-          bids: b.bids.map(level),
-          asks: b.asks.map(level),
-        },
-      };
+    // A synchronous engine read: a consistent view without the mutex.
+    const b = this.engine.book(chain, asset, this.deps.clock());
+    const level = (l: { price: bigint; quantity: bigint; orders: number }) => ({
+      price: l.price.toString(),
+      quantity: l.quantity.toString(),
+      orders: l.orders,
     });
+    return {
+      status: 200,
+      body: {
+        chain,
+        asset,
+        assetClass: market.assetClass,
+        status: market.status,
+        lotSize: market.lotSize.toString(),
+        quoteAsset: market.quoteAsset,
+        minOrderNotional: market.minOrderNotional.toString(),
+        bids: b.bids.map(level),
+        asks: b.asks.map(level),
+      },
+    };
   }
 
   /**

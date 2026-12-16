@@ -49,6 +49,15 @@ export interface ServiceConfig {
   sweepSecs: number;
   /** RPC requests one sweep may make at most (SWEEP_MAX_RPC_CALLS). */
   sweepMaxRpcCalls: number;
+  /**
+   * E4a3: an on-chain snapshot (aggregate coverage at admission, the sweep) is read again
+   * when it is more than this many slots behind the newest one seen on Solana
+   * (SNAPSHOT_MAX_LAG_SLOTS, default 150, about 60 s) or blocks on an EVM chain
+   * (SNAPSHOT_MAX_LAG_BLOCKS, default 30), or older than SNAPSHOT_MAX_AGE_SECS (default 30).
+   */
+  snapshotMaxLagSlots: number;
+  snapshotMaxLagBlocks: number;
+  snapshotMaxAgeSecs: number;
   /** Solana devnet RPC (may hold an API key: never logged). Devnet is enforced by genesis hash. */
   solanaRpcUrl: string;
   /** On-chain delegate checks before matching and settling (spec §3.5). */
@@ -271,6 +280,9 @@ export function loadConfig(env: Env = process.env): ServiceConfig {
     marketRefreshSecs: int(env, "MARKET_REFRESH_SECS", 60, 1, 86_400),
     sweepSecs: int(env, "SWEEP_SECS", 30, 10, 300),
     sweepMaxRpcCalls: int(env, "SWEEP_MAX_RPC_CALLS", 200, 10, 10_000),
+    snapshotMaxLagSlots: int(env, "SNAPSHOT_MAX_LAG_SLOTS", 150, 1, 100_000),
+    snapshotMaxLagBlocks: int(env, "SNAPSHOT_MAX_LAG_BLOCKS", 30, 1, 100_000),
+    snapshotMaxAgeSecs: int(env, "SNAPSHOT_MAX_AGE_SECS", 30, 1, 300),
     solanaRpcUrl: rpcUrl(env["SOLANA_RPC_URL"]),
     delegateCheck: bool(env, "DELEGATE_CHECK", true),
     webauthnAllowLocalhost: webauthnAllowLocalhost(env, platform),

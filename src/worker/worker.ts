@@ -71,6 +71,11 @@ export interface WorkerOptions {
     attempts: number;
     passkeysRemoved?: readonly { wallet: string; publicKey: Uint8Array }[];
   }) => Promise<{ status: number }>;
+  /**
+   * Called with a match found settled on-chain and its transaction BEFORE the database
+   * records it settled (OrderService.recordSettled, E4a3: the admission snapshot check).
+   */
+  onSettled?: (match: Match, txHash: string) => Promise<void>;
   /** Unix seconds. */
   clock: () => number;
   sleep: (ms: number) => Promise<void>;
@@ -439,6 +444,8 @@ export class SettlementWorker {
   }
 
   private async confirm(match: Match, attempts: number, txHash: string, already: boolean): Promise<WorkerResult> {
+    // First the ledger, then the database (src/service/coverage-snapshot.ts).
+    await this.o.onSettled?.(match, txHash);
     await asServiceRole(this.o.db, async (tx) => {
       await writeSettlement(tx, { matchId: match.id, chain: match.chain, status: "confirmed", attempts, txHash, error: null });
       await setMatchStatus(tx, match.id, "settled");

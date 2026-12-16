@@ -1,0 +1,443 @@
+import { randomBytes, randomUUID } from "node:crypto";
+import { PublicKey } from "@solana/web3.js";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { addSettledQuantity, asServiceRole, loadOrder } from "../../src/db/repository.ts";
+import { setMatchStatus, writeSettlement } from "../../src/db/settlements.ts";
+import { randomMatchId } from "../../src/engine/random-id.ts";
+import type { Match } from "../../src/engine/types.ts";
+import type { OrderIntent } from "../../src/intents/types.ts";
+import { TOKEN_2022_PROGRAM_ID, associatedTokenAddress, pdas } from "../../src/solana/accounts.ts";
+import { splDelegationReader } from "../../src/solana/coverage.ts";
+import { DEFAULT_SNAPSHOT_LIMITS, KeyedMutex, SettlementLedger, type SnapshotLimits } from "../../src/service/coverage-snapshot.ts";
+import { createApp } from "../../src/service/http.ts";
+import { OrderService, type OrderServiceDeps } from "../../src/service/order-service.ts";
+import { Sweeper } from "../../src/worker/sweep.ts";
+import { resetData, startPglite, type TestDb } from "../db/pglite.ts";
+import { DAY, SOL_ASSET, SOL_PROGRAM, SOL_USDT, solanaIntent, solanaSigner, type SolanaSigner } from "../intents/fixtures.ts";
+import { mintData, mockRpc, tokenAccount, tokenAccountData, type MockRpc } from "../solana/mock-rpc.ts";
+
+/**
+ * E4a3: chain reads run outside the global matching lock. The aggregate coverage of an
+ * order is read on-chain first (slot-tagged), then checked under a per-(chain, wallet,
+ * mint) lock; the global mutex is held only for the book mutation. Concurrency tests on
+ * PGlite with the real migrations and a mocked RPC whose answers can be held or delayed.
+ * Keys are generated per run; addresses are patterned test values. TESTNET ONLY.
+ */
+
+const MIN_NOTIONAL = 10_000_000n;
+const SOL_LOT = 1_000_000n;
+const BIG = 10n ** 30n;
+
+let t: TestDb;
+let rpc: MockRpc;
+let ledger: SettlementLedger;
+let service: OrderService;
+let app: ReturnType<typeof createApp>;
+let alice: SolanaSigner;
+let bob: SolanaSigner;
+let carol: SolanaSigner;
+let fatal: unknown[] = [];
+let logs: { event: string; data?: Record<string, unknown> }[] = [];
+let nowMs = Date.now();
+const clock = () => Math.floor(Date.now() / 1000);
+const nonce = () => randomBytes(16).toString("hex");
+const program = new PublicKey(SOL_PROGRAM);
+const vault = pdas(program).vaultAuthority();
+const solAsset = new PublicKey(SOL_ASSET);
+const solUsdt = new PublicKey(SOL_USDT);
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+function deps(limits: SnapshotLimits = DEFAULT_SNAPSHOT_LIMITS): OrderServiceDeps {
+  return {
+    db: t.db,
+    clock,
+    nowMs: () => nowMs,
+    newOrderId: randomUUID,
+    newMatchId: randomMatchId,
+    settlementMarginSecs: 60,
+    maxOpenOrdersPerWallet: 50,
+    delegations: { "solana-devnet": splDelegationReader(rpc, program) },
+    settlementLedger: ledger,
+    landingSlot: { "solana-devnet": async () => BigInt(rpc.slot) },
+    snapshotLimits: limits,
+    onFatal: (e) => fatal.push(e),
+    log: (event, data) => logs.push({ event, ...(data && { data }) }),
+  };
+}
+
+function json(i: OrderIntent): Record<string, unknown> {
+  return { ...i, quantity: i.quantity.toString(), lotSize: i.lotSize.toString(), limitPrice: i.limitPrice.toString() };
+}
+
+async function submit(signer: SolanaSigner, intent: OrderIntent): Promise<{ status: number; body: any }> {
+  const res = await app.request("/v1/orders", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ intent: json(intent), signature: await signer.sign(intent) }),
+  });
+  return { status: res.status, body: await res.json() };
+}
+
+const ata = (owner: string, mint: PublicKey) => associatedTokenAddress(mint, new PublicKey(owner), TOKEN_2022_PROGRAM_ID);
+
+/** The wallet's token account for `mint`, delegating `delegated` to the vault. */
+function delegate(owner: string, mint: PublicKey, balance: bigint, delegated: bigint): void {
+  rpc.set(
+    ata(owner, mint),
+    tokenAccount(tokenAccountData({ mint, owner: new PublicKey(owner), amount: balance, delegate: vault, delegatedAmount: delegated })),
+  );
+}
+
+const sell = (s: SolanaSigner, over: Partial<OrderIntent> = {}) =>
+  solanaIntent(s.wallet, { side: "sell", nonce: nonce(), expiresAt: clock() + DAY, ...over }); // 5 lots at 25: needs 5_000_000 of the asset
+const buy = (s: SolanaSigner, over: Partial<OrderIntent> = {}) =>
+  solanaIntent(s.wallet, { side: "buy", nonce: nonce(), expiresAt: clock() + DAY, ...over }); // needs 125_000_000 USDT
+
+/** Holds every read of `owner`'s token account for `mint` until `release()`; counts reads in flight. */
+function gate(owner: string, mint: PublicKey) {
+  const key = ata(owner, mint).toBase58();
+  let release!: () => void;
+  const opened = new Promise<void>((r) => (release = r));
+  const state = { reads: 0, inFlight: 0, maxInFlight: 0, release: () => release() };
+  rpc.beforeRead = async (keys) => {
+    if (!keys.some((k) => k.toBase58() === key)) return;
+    state.reads += 1;
+    state.inFlight += 1;
+    state.maxInFlight = Math.max(state.maxInFlight, state.inFlight);
+    await opened;
+    state.inFlight -= 1;
+  };
+  return state;
+}
+
+/** What the worker's confirm does when a match lands (at the current slot): the ledger first, then the database. */
+async function settleLikeTheWorker(m: Match): Promise<void> {
+  await service.recordSettled(m, "TEST-SIGNATURE");
+  await asServiceRole(t.db, async (tx) => {
+    await writeSettlement(tx, { matchId: m.id, chain: m.chain, status: "confirmed", attempts: 1, txHash: "TEST-SIGNATURE", error: null });
+    await setMatchStatus(tx, m.id, "settled");
+    await addSettledQuantity(tx, [m.buyOrderId, m.sellOrderId], m.quantity);
+  });
+}
+
+beforeAll(async () => {
+  t = await startPglite();
+  alice = await solanaSigner();
+  bob = await solanaSigner();
+  carol = await solanaSigner();
+});
+
+afterAll(async () => {
+  await t.pglite.close();
+});
+
+beforeEach(async () => {
+  fatal = [];
+  logs = [];
+  nowMs = Date.now();
+  rpc = mockRpc();
+  ledger = new SettlementLedger({ retainMs: 300_000, nowMs: () => nowMs });
+  rpc.set(solAsset, { owner: TOKEN_2022_PROGRAM_ID, lamports: 1, data: mintData(6) });
+  rpc.set(solUsdt, { owner: TOKEN_2022_PROGRAM_ID, lamports: 1, data: mintData(6) });
+  await resetData(t.pglite);
+  await t.pglite.query(
+    `update public.chains set settlement_program = $1, quote_asset = $2, min_order_notional = $3 where id = 'solana-devnet'`,
+    [SOL_PROGRAM, SOL_USDT, MIN_NOTIONAL.toString()],
+  );
+  await t.pglite.query(
+    `insert into public.listings (chain_id, asset, issuer, asset_class, status, cashback_eligible, doc_hash, asset_decimals, lot_size)
+     values ('solana-devnet', $1, 'TEST-ISSUER', 'equity', 'approved', true, repeat('ab', 32), 6, $2)`,
+    [SOL_ASSET, SOL_LOT.toString()],
+  );
+  service = await OrderService.start(deps());
+  app = createApp(service, { maxBodyBytes: 16 * 1024 });
+});
+
+describe("two orders of the same wallet and mint racing", () => {
+  it("both read the chain at once; under the key lock exactly one is admitted when only one fits", async () => {
+    delegate(alice.wallet, solAsset, BIG, 5_000_000n); // room for one 5M sell
+    const g = gate(alice.wallet, solAsset);
+    const first = submit(alice, sell(alice));
+    const second = submit(alice, sell(alice, { limitPrice: 26_000_000n }));
+    while (g.reads < 2) await sleep(5);
+    expect(g.maxInFlight).toBe(2); // the two snapshots really were in flight together
+    g.release();
+    const r = await Promise.all([first, second]);
+    expect(r.map((x) => x.status).sort()).toEqual([201, 422]);
+    expect(r.find((x) => x.status === 422)!.body.error).toBe("allowance_exceeded");
+    expect(service.state().orders.filter((o) => o.wallet === alice.wallet)).toHaveLength(1);
+    expect(fatal).toEqual([]);
+  });
+
+  it("when both fit together, both are admitted (no false refusal from the race)", async () => {
+    delegate(alice.wallet, solAsset, BIG, 10_000_000n);
+    const g = gate(alice.wallet, solAsset);
+    const both = Promise.all([submit(alice, sell(alice)), submit(alice, sell(alice, { limitPrice: 26_000_000n }))]);
+    while (g.reads < 2) await sleep(5);
+    g.release();
+    expect((await both).map((x) => x.status)).toEqual([201, 201]);
+  });
+
+  it("ten racing orders, room for four: exactly four admitted", async () => {
+    delegate(alice.wallet, solAsset, BIG, 20_000_000n);
+    const g = gate(alice.wallet, solAsset);
+    const all = Promise.all(Array.from({ length: 10 }, (_, i) => submit(alice, sell(alice, { limitPrice: 25_000_000n + BigInt(i) * 1_000_000n }))));
+    while (g.reads < 10) await sleep(5);
+    g.release();
+    const statuses = (await all).map((x) => x.status);
+    expect(statuses.filter((s) => s === 201)).toHaveLength(4);
+    expect(statuses.filter((s) => s === 422)).toHaveLength(6);
+  });
+});
+
+describe("different wallets never block each other", () => {
+  it("while one wallet's chain read is held, other wallets are admitted and matched", async () => {
+    delegate(alice.wallet, solAsset, BIG, BIG);
+    delegate(bob.wallet, solAsset, BIG, BIG);
+    delegate(carol.wallet, solUsdt, BIG, BIG);
+    const g = gate(alice.wallet, solAsset);
+    const held = submit(alice, sell(alice, { limitPrice: 30_000_000n }));
+    while (g.reads < 1) await sleep(5);
+    // Alice's read is in flight (held); bob and carol trade meanwhile.
+    expect((await submit(bob, sell(bob))).status).toBe(201);
+    const m = await submit(carol, buy(carol));
+    expect(m.status).toBe(201);
+    expect(m.body.matches).toHaveLength(1);
+    expect(g.inFlight).toBe(1); // still held
+    g.release();
+    expect((await held).status).toBe(201);
+  });
+
+  it("the same wallet on another mint is another key: not blocked either", async () => {
+    delegate(alice.wallet, solAsset, BIG, BIG);
+    delegate(alice.wallet, solUsdt, BIG, BIG);
+    const g = gate(alice.wallet, solAsset);
+    const held = submit(alice, sell(alice, { limitPrice: 30_000_000n }));
+    while (g.reads < 1) await sleep(5);
+    expect((await submit(alice, buy(alice, { limitPrice: 20_000_000n }))).status).toBe(201); // spends USDT
+    g.release();
+    expect((await held).status).toBe(201);
+  });
+});
+
+describe("an injected 5 s RPC delay on one wallet", () => {
+  it("does not delay matching for the others", async () => {
+    delegate(alice.wallet, solAsset, BIG, BIG);
+    delegate(bob.wallet, solAsset, BIG, BIG);
+    delegate(carol.wallet, solUsdt, BIG, BIG);
+    const slow = ata(alice.wallet, solAsset).toBase58();
+    rpc.beforeRead = async (keys) => {
+      if (keys.some((k) => k.toBase58() === slow)) await sleep(5_000);
+    };
+    const started = performance.now();
+    const held = submit(alice, sell(alice, { limitPrice: 30_000_000n }));
+    await sleep(20); // alice's read is under way
+    const t0 = performance.now();
+    expect((await submit(bob, sell(bob))).status).toBe(201);
+    const m = await submit(carol, buy(carol));
+    const others = performance.now() - t0;
+    expect(m.body.matches).toHaveLength(1);
+    expect(others).toBeLessThan(1_000); // 5 s if they waited for alice
+    expect((await held).status).toBe(201);
+    expect(performance.now() - started).toBeGreaterThanOrEqual(4_900);
+  }, 20_000);
+});
+
+describe("no time-of-check/time-of-use gap", () => {
+  /** Alice sold 5M to bob; the match is unsettled. Alice holds 10M of the asset. */
+  async function unsettledSale(): Promise<Match> {
+    delegate(alice.wallet, solAsset, 10_000_000n, BIG);
+    delegate(bob.wallet, solUsdt, BIG, BIG);
+    expect((await submit(alice, sell(alice))).status).toBe(201);
+    const r = await submit(bob, buy(bob));
+    expect(r.body.matches).toHaveLength(1);
+    const m = r.body.matches[0];
+    return {
+      ...m,
+      quantity: BigInt(m.quantity),
+      lotSize: BigInt(m.lotSize),
+      price: BigInt(m.price),
+      paymentAmount: BigInt(m.paymentAmount),
+      seller: alice.wallet,
+      buyer: bob.wallet,
+    } as Match;
+  }
+
+  async function settle(m: Match): Promise<void> {
+    await settleLikeTheWorker(m);
+  }
+
+  it("a settlement that lands during the read is re-read, never missed", async () => {
+    const m = await unsettledSale();
+    // Alice sells 8M more. Before the settlement: 5M unsettled + 8M > 10M (refused).
+    // After it: balance 5M, nothing unsettled: 8M > 5M (refused). Only a snapshot from
+    // before the settlement checked against the exposure after it would admit it (8M <= 10M).
+    let reads = 0;
+    const key = ata(alice.wallet, solAsset).toBase58();
+    rpc.beforeRead = async (keys) => {
+      if (!keys.some((k) => k.toBase58() === key) || reads++ > 0) return;
+      // The node answered at the old slot (balance 10M); the settlement then lands.
+      delegate(alice.wallet, solAsset, 5_000_000n, BIG);
+      rpc.slot += 10;
+      await settle(m);
+    };
+    const r = await submit(alice, sell(alice, { quantity: 8n * SOL_LOT }));
+    expect(r).toMatchObject({ status: 422, body: { error: "balance_too_low" } });
+    expect(reads).toBe(2);
+    expect(logs.find((l) => l.event === "snapshot_reread")?.data).toMatchObject({ wallet: alice.wallet, mint: SOL_ASSET, reads: 1 });
+  });
+
+  it("the re-read is at the settlement's landing slot or later (a lagging node is refused, 503)", async () => {
+    const m = await unsettledSale();
+    let reads = 0;
+    const key = ata(alice.wallet, solAsset).toBase58();
+    rpc.beforeRead = async (keys) => {
+      if (!keys.some((k) => k.toBase58() === key) || reads++ > 0) return;
+      rpc.slot += 10;
+      await settle(m);
+      rpc.slot -= 10; // every later read comes from a node behind the landing slot
+    };
+    expect(await submit(alice, sell(alice, { quantity: 8n * SOL_LOT }))).toMatchObject({ status: 503, body: { error: "chain_unavailable" } });
+  });
+
+  it("a settlement of another wallet or mint does not force a re-read", async () => {
+    const m = await unsettledSale();
+    let reads = 0;
+    const key = ata(carol.wallet, solAsset).toBase58();
+    delegate(carol.wallet, solAsset, BIG, BIG);
+    rpc.beforeRead = async (keys) => {
+      if (!keys.some((k) => k.toBase58() === key)) return;
+      reads += 1;
+      rpc.slot += 1;
+      await settle(m); // alice's and bob's keys, not carol's
+    };
+    expect((await submit(carol, sell(carol))).status).toBe(201);
+    expect(reads).toBe(1);
+  });
+});
+
+describe("snapshot age", () => {
+  it("a snapshot too many slots behind the newest seen is read again", async () => {
+    delegate(alice.wallet, solAsset, BIG, BIG);
+    let reads = 0;
+    const key = ata(alice.wallet, solAsset).toBase58();
+    rpc.beforeRead = async (keys) => {
+      if (!keys.some((k) => k.toBase58() === key) || reads++ > 0) return;
+      ledger.observe("solana-devnet", BigInt(rpc.slot) + 151n); // the chain moved on meanwhile
+      rpc.slot += 151;
+    };
+    expect((await submit(alice, sell(alice))).status).toBe(201);
+    expect(reads).toBe(2);
+    expect(logs.find((l) => l.event === "snapshot_reread")?.data?.["why"]).toMatch(/151 slots behind/);
+  });
+
+  it("a snapshot that stays too old is refused after the bounded reads (503 chain_unavailable)", async () => {
+    service = await OrderService.start(deps({ ...DEFAULT_SNAPSHOT_LIMITS, maxAgeMs: 1_000, maxReads: 3 }));
+    app = createApp(service, { maxBodyBytes: 16 * 1024 });
+    delegate(alice.wallet, solAsset, BIG, BIG);
+    let reads = 0;
+    const key = ata(alice.wallet, solAsset).toBase58();
+    rpc.beforeRead = async (keys) => {
+      if (!keys.some((k) => k.toBase58() === key)) return;
+      reads += 1;
+      nowMs += 2_000; // every read takes longer than the bound
+    };
+    const r = await submit(alice, sell(alice));
+    expect(r).toMatchObject({ status: 503, body: { error: "chain_unavailable" } });
+    expect(reads).toBe(3);
+    expect(service.state().orders).toHaveLength(0);
+  });
+});
+
+describe("the sweep reads the chain outside the global lock too", () => {
+  function sweeper() {
+    return new Sweeper({
+      service,
+      delegations: { "solana-devnet": splDelegationReader(rpc, program) },
+      maxRpcCalls: 200,
+      clock,
+      nowMs: () => nowMs,
+      log: (event, data) => logs.push({ event, ...(data && { data }) }),
+    });
+  }
+
+  it("a 5 s coverage read in the sweep does not delay matching", async () => {
+    delegate(alice.wallet, solAsset, BIG, BIG);
+    delegate(bob.wallet, solAsset, BIG, BIG);
+    delegate(carol.wallet, solUsdt, BIG, BIG);
+    expect((await submit(alice, sell(alice, { limitPrice: 30_000_000n }))).status).toBe(201);
+    const slow = ata(alice.wallet, solAsset).toBase58();
+    rpc.beforeRead = async (keys) => {
+      if (keys.some((k) => k.toBase58() === slow)) await sleep(5_000);
+    };
+    const run = sweeper().runOnce();
+    await sleep(20);
+    const t0 = performance.now();
+    expect((await submit(bob, sell(bob))).status).toBe(201);
+    expect((await submit(carol, buy(carol))).body.matches).toHaveLength(1);
+    expect(performance.now() - t0).toBeLessThan(1_000);
+    expect((await run).errors).toBe(0);
+  }, 20_000);
+
+  it("a settlement recorded during the sweep's read: the group is skipped this run (nothing decided on a torn view)", async () => {
+    delegate(alice.wallet, solAsset, 10_000_000n, BIG);
+    delegate(bob.wallet, solUsdt, BIG, BIG);
+    const o = (await submit(alice, sell(alice))).body.order; // 5M resting
+    const r = await submit(bob, buy(bob, { quantity: 2n * SOL_LOT })); // 2M of it unsettled
+    const m = { ...r.body.matches[0], quantity: 2n * SOL_LOT, paymentAmount: BigInt(r.body.matches[0].paymentAmount), seller: alice.wallet, buyer: bob.wallet } as Match;
+    const key = ata(alice.wallet, solAsset).toBase58();
+    rpc.beforeRead = async (keys) => {
+      if (!keys.some((k) => k.toBase58() === key)) return;
+      // The node answered with 10M; the 2M settle meanwhile (balance 8M, nothing unsettled):
+      // the view "10M, 0 unsettled" never existed, and nothing must be decided on it.
+      delegate(alice.wallet, solAsset, 8_000_000n, BIG);
+      rpc.slot += 5;
+      await settleLikeTheWorker(m);
+    };
+    const s = await sweeper().runOnce();
+    expect(s.orders_staled).toBe(0);
+    expect(logs.find((l) => l.event === "sweep_snapshot_skipped")).toBeDefined();
+    expect((await loadOrder(t.db, o.id))!.status).toBe("partially_filled");
+  });
+});
+
+describe("KeyedMutex and SettlementLedger", () => {
+  it("serializes one key, runs different keys concurrently, and forgets idle keys", async () => {
+    const m = new KeyedMutex();
+    const order: string[] = [];
+    let releaseA!: () => void;
+    const a1 = m.run("a", () => new Promise<void>((r) => (releaseA = r)).then(() => void order.push("a1")));
+    const a2 = m.run("a", async () => void order.push("a2"));
+    await m.run("b", async () => void order.push("b"));
+    expect(order).toEqual(["b"]); // b did not wait for a
+    releaseA();
+    await Promise.all([a1, a2]);
+    expect(order).toEqual(["b", "a1", "a2"]);
+    await sleep(0);
+    expect(m.size).toBe(0);
+  });
+
+  it("a failing task does not block the next one on its key", async () => {
+    const m = new KeyedMutex();
+    await expect(m.run("k", async () => Promise.reject(new Error("boom")))).rejects.toThrow("boom");
+    expect(await m.run("k", async () => 7)).toBe(7);
+  });
+
+  it("records settlements per key with canonical spellings; marks see only later ones", () => {
+    let now = 0;
+    const l = new SettlementLedger({ retainMs: 1_000, nowMs: () => now });
+    const evmWallet = "0x5e11000000000000000000000000000000000001";
+    const token = "0xa5e7000000000000000000000000000000000002";
+    const before = l.mark("base-sepolia");
+    l.record("base-sepolia", 42n, [{ wallet: evmWallet.toLowerCase(), mint: token.toUpperCase().replace("0X", "0x") }]);
+    expect(l.changedSince("base-sepolia", evmWallet, token, before)).toBe(true);
+    expect(l.changedSince("base-sepolia", evmWallet, token, l.mark("base-sepolia"))).toBe(false);
+    expect(l.mark("base-sepolia").minSlot).toBe(42n);
+    expect(l.changedSince("solana-devnet", evmWallet, token, before)).toBe(false);
+    // Old entries go once past the retention (snapshots older than it are refused anyway).
+    now = 5_000;
+    l.record("base-sepolia", null, []);
+    expect(l.changedSince("base-sepolia", evmWallet, token, before)).toBe(false);
+    expect(l.mark("base-sepolia").minSlot).toBe(42n); // an unknown landing slot never lowers it
+  });
+});

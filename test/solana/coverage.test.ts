@@ -88,8 +88,18 @@ describe("aggregate coverage at admission (spec §3.5, E4a2)", () => {
       balance: 30n,
       expiresAt: null,
       label: "delegation to the vault",
+      slot: BigInt(w.rpc.slot), // E4a3: the slot the token account was read at
     });
     expect(w.rpc.calls.filter((c) => c === "getAccounts")).toHaveLength(2);
+  });
+
+  it("reads at the snapshot's minimum slot or later: a node behind it fails the read (E4a3)", async () => {
+    const w = world();
+    const reader = splDelegationReader(w.rpc, PROGRAM_ID);
+    w.setTokens(w.asset, w.seller.publicKey, 30n, 20n);
+    w.rpc.slot = 500;
+    await expect(reader.read(w.seller.publicKey.toBase58(), w.asset.toBase58(), { minSlot: 501n })).rejects.toThrow(/Minimum context slot/);
+    expect(await reader.read(w.seller.publicKey.toBase58(), w.asset.toBase58(), { minSlot: 500n })).toMatchObject({ ok: true, slot: 500n });
   });
 
   it("refuses another delegate, a revoked one, a missing token account and an unknown mint", async () => {
@@ -100,15 +110,17 @@ describe("aggregate coverage at admission (spec §3.5, E4a2)", () => {
     expect(await reader.read(seller, w.asset.toBase58())).toEqual({
       ok: false,
       reason: `the token account does not delegate to the vault authority ${w.vault.toBase58()}`,
+      slot: BigInt(w.rpc.slot),
     });
     w.setTokens(w.asset, w.seller.publicKey, 30n, 0n, null);
     expect((await reader.read(seller, w.asset.toBase58())).ok).toBe(false);
     expect(await reader.read(Keypair.generate().publicKey.toBase58(), w.asset.toBase58())).toEqual({
       ok: false,
       reason: "the wallet has no token account for this mint",
+      slot: BigInt(w.rpc.slot),
     });
     const unknown = Keypair.generate().publicKey.toBase58();
-    expect(await reader.read(seller, unknown)).toEqual({ ok: false, reason: `mint ${unknown} not found` });
+    expect(await reader.read(seller, unknown)).toEqual({ ok: false, reason: `mint ${unknown} not found`, slot: BigInt(w.rpc.slot) });
   });
 
   it("total <= min(delegated, balance); expiry only for expiring approvals; the order of refusals", () => {

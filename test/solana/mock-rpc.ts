@@ -20,6 +20,10 @@ export interface MockRpc extends SolanaRpc {
   onSend?: (tx: VersionedTransaction) => void;
   /** Throws this on the next getAccounts (once). */
   failNextRead?: Error;
+  /** The slot reads report (getAccountsAt, getSlot); a read asking a higher minContextSlot fails. */
+  slot: number;
+  /** Awaited before every getAccountsAt answers (e.g. a slow RPC for one wallet). */
+  beforeRead?: (keys: readonly PublicKey[]) => Promise<void>;
   transactions: Map<string, TransactionDetails>;
   /** getSignatureStatus results by signature (absent: null, never seen). */
   statuses: Map<string, { err: TransactionError | null; confirmationStatus: string | null }>;
@@ -47,6 +51,7 @@ export function mockRpc(): MockRpc {
     transactions: new Map(),
     statuses: new Map(),
     finalizedHeight: 900,
+    slot: 1000,
     signaturesFor: new Map(),
     calls: [],
     sent: [],
@@ -66,6 +71,26 @@ export function mockRpc(): MockRpc {
         throw e;
       }
       return keys.map((k) => rpc.accounts.get(k.toBase58()) ?? null);
+    },
+    getAccountsAt: async (keys, options = {}) => {
+      rpc.calls.push("getAccounts");
+      if (rpc.failNextRead) {
+        const e = rpc.failNextRead;
+        delete rpc.failNextRead;
+        throw e;
+      }
+      if (options.minContextSlot !== undefined && rpc.slot < options.minContextSlot) {
+        throw new Error(`TEST: Minimum context slot has not been reached (${rpc.slot} < ${options.minContextSlot})`);
+      }
+      // The node answers with the state at its slot now; the answer may then take a while to
+      // arrive (`beforeRead`), while the chain moves on.
+      const answer = { slot: rpc.slot, accounts: keys.map((k) => rpc.accounts.get(k.toBase58()) ?? null) };
+      await rpc.beforeRead?.(keys);
+      return answer;
+    },
+    getSlot: async () => {
+      rpc.calls.push("getSlot");
+      return rpc.slot;
     },
     getProgramAccounts: async (programId, prefix) => {
       rpc.calls.push("getProgramAccounts");

@@ -40,21 +40,27 @@ export function evmCoverageChecker(client: EvmClient, settlement: Address): Cove
 /**
  * The ERC-20 approval of `wallet` on `token` to NiaraSettlement, for the aggregate check at
  * admission (spec §3.5): `allowance(wallet, settlement)` and `balanceOf(wallet)`; an
- * ERC-20 allowance does not expire. Three requests (eth_getCode, two eth_call).
+ * ERC-20 allowance does not expire. Read at ONE block, the snapshot's `slot` (E4a3), so
+ * the allowance and the balance are of the same state. Four requests (eth_blockNumber,
+ * eth_getCode, two eth_call at that block).
  */
 export function evmDelegationReader(client: EvmClient, settlement: Address): DelegationReader {
   return {
-    rpcCallsPerRead: 3,
-    async read(walletText, tokenText) {
+    rpcCallsPerRead: 4,
+    async read(walletText, tokenText, options = {}) {
       const token = getAddress(tokenText);
       const wallet = getAddress(walletText);
-      const code = await client.getCode({ address: token });
-      if (!code || code === "0x") return { ok: false, reason: `token ${token} not found` };
+      const blockNumber = await client.getBlockNumber({ cacheTime: 0 });
+      if (options.minSlot !== undefined && blockNumber < options.minSlot) {
+        throw new Error(`the RPC is behind: block ${blockNumber} < ${options.minSlot}`);
+      }
+      const code = await client.getCode({ address: token, blockNumber });
+      if (!code || code === "0x") return { ok: false, reason: `token ${token} not found`, slot: blockNumber };
       const [allowance, balance] = await Promise.all([
-        client.readContract({ address: token, abi: NATIVE_ASSET_TOKEN_ABI, functionName: "allowance", args: [wallet, settlement] }),
-        client.readContract({ address: token, abi: NATIVE_ASSET_TOKEN_ABI, functionName: "balanceOf", args: [wallet] }),
+        client.readContract({ address: token, abi: NATIVE_ASSET_TOKEN_ABI, functionName: "allowance", args: [wallet, settlement], blockNumber }),
+        client.readContract({ address: token, abi: NATIVE_ASSET_TOKEN_ABI, functionName: "balanceOf", args: [wallet], blockNumber }),
       ]);
-      return { ok: true, delegatedAmount: allowance, balance, expiresAt: null, label: "allowance to the settlement contract" };
+      return { ok: true, delegatedAmount: allowance, balance, expiresAt: null, label: "allowance to the settlement contract", slot: blockNumber };
     },
   };
 }

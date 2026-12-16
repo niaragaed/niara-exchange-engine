@@ -1,0 +1,205 @@
+import type { ChainId } from "../chains.ts";
+import { canonicalAddress } from "./catalog.ts";
+
+/**
+ * Chain reads out of the global matching lock (E4a3). TESTNET ONLY.
+ *
+ * Admission and the coverage sweep read a wallet's on-chain approval on a mint
+ * (delegation or allowance, balance) WITHOUT holding the service's global mutex: the read
+ * is tagged with the slot (Solana) or block (EVM) it reflects. The aggregate is then
+ * recomputed and checked against that snapshot under a per-(chain, wallet, mint) lock
+ * (`KeyedMutex`), and the global mutex is held only for the book mutation and its
+ * database write.
+ *
+ * Why the snapshot cannot miss a pull (no time-of-check/time-of-use gap). What the
+ * wallet's live orders and unsettled matches on the mint may pull ("exposure") changes in
+ * three ways while the snapshot is in flight:
+ *
+ * - New orders of the same (wallet, mint): serialized by the key lock; any admitted
+ *   before ours is in the recomputed exposure.
+ * - Fills (another wallet's order matches one of ours): need moves from a resting order
+ *   to an unsettled match leg (never up: a buy pays at most its limit price). Counted.
+ * - Settlements: the pull lands on-chain, then the worker records the match settled, and
+ *   it leaves the exposure. If it landed after the snapshot's slot, the snapshot still
+ *   holds the tokens and the exposure no longer counts them: a miss. So the worker calls
+ *   `SettlementLedger.record` with the transaction's landing slot BEFORE it writes the
+ *   database, and admission (1) reads the chain at a slot at least the ledger's
+ *   `settledSlot` (every settlement recorded before the read is then in the snapshot),
+ *   and (2) under the key lock, re-reads if a settlement touching the key was recorded
+ *   since (`changedSince`).
+ *
+ * A snapshot older than `maxLagSlots` behind the newest slot seen on the chain, or older
+ * than `maxAgeMs`, is read again too. After a bounded number of reads the order is
+ * refused (503 chain_unavailable); nothing is ever admitted on a snapshot that failed
+ * these checks.
+ */
+
+/** Serializes async work per key; different keys never wait on each other. */
+export class KeyedMutex {
+  private readonly tails = new Map<string, Promise<unknown>>();
+
+  run<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.tails.get(key) ?? Promise.resolve();
+    const result = prev.then(fn, fn);
+    const tail = result.catch(() => undefined);
+    this.tails.set(key, tail);
+    // The last one out removes the key: the map holds only keys with work queued.
+    void tail.then(() => {
+      if (this.tails.get(key) === tail) this.tails.delete(key);
+    });
+    return result;
+  }
+
+  /** Keys with work running or queued (tests, diagnostics). */
+  get size(): number {
+    return this.tails.size;
+  }
+}
+
+/** The key of a wallet's exposure on one mint: canonical spellings, so the worker's and the engine's agree. */
+export function exposureKey(chain: ChainId, wallet: string, mint: string): string {
+  return `${chain}|${canonicalAddress(chain, wallet) ?? wallet}|${canonicalAddress(chain, mint) ?? mint}`;
+}
+
+/** A point in the ledger, taken before a snapshot is read. */
+export interface LedgerMark {
+  /** Settlements recorded on the chain so far. */
+  epoch: number;
+  /** The chain must be read at this slot or later. */
+  minSlot: bigint;
+}
+
+interface ChainLedger {
+  epoch: number;
+  /** Highest landing slot of a recorded settlement. */
+  settledSlot: bigint;
+  /** Highest slot or block any snapshot or settlement has reported (the lag reference). */
+  headSlot: bigint;
+  /** Per exposure key: the epoch of its last settlement, and when (ms) it was recorded. */
+  lastSettled: Map<string, { epoch: number; atMs: number }>;
+}
+
+/**
+ * Settlements as the snapshot check needs them, per chain. In memory: the worker runs in
+ * the order service process (one instance, advisory lock), and a restart has no admission
+ * in flight. On start, `observe` with the chain's current slot (main.ts): every
+ * settlement recorded before the restart landed at or before it.
+ */
+export class SettlementLedger {
+  private readonly chains = new Map<ChainId, ChainLedger>();
+  private readonly retainMs: number;
+  private readonly nowMs: () => number;
+
+  /** `retainMs`: how long a key's last settlement is kept; longer than any snapshot may live. */
+  constructor(options: { retainMs: number; nowMs: () => number }) {
+    this.retainMs = options.retainMs;
+    this.nowMs = options.nowMs;
+  }
+
+  private of(chain: ChainId): ChainLedger {
+    let c = this.chains.get(chain);
+    if (!c) this.chains.set(chain, (c = { epoch: 0, settledSlot: 0n, headSlot: 0n, lastSettled: new Map() }));
+    return c;
+  }
+
+  mark(chain: ChainId): LedgerMark {
+    const c = this.of(chain);
+    return { epoch: c.epoch, minSlot: c.settledSlot };
+  }
+
+  /**
+   * At start: the chain's current slot. Every settlement recorded before a restart landed
+   * at or before it, so snapshots are read at that slot or later.
+   */
+  started(chain: ChainId, slot: bigint): void {
+    const c = this.of(chain);
+    if (slot > c.settledSlot) c.settledSlot = slot;
+    if (slot > c.headSlot) c.headSlot = slot;
+  }
+
+  /** A slot or block the chain reported (snapshots, the start-up read). */
+  observe(chain: ChainId, slot: bigint): void {
+    const c = this.of(chain);
+    if (slot > c.headSlot) c.headSlot = slot;
+  }
+
+  headSlot(chain: ChainId): bigint {
+    return this.of(chain).headSlot;
+  }
+
+  /**
+   * The worker found a match settled on-chain, landed at `slot` (null: unknown, then the
+   * newest slot seen stands in). Call BEFORE the database records it settled.
+   */
+  record(chain: ChainId, slot: bigint | null, legs: readonly { wallet: string; mint: string }[]): void {
+    const c = this.of(chain);
+    const landed = slot ?? c.headSlot;
+    if (landed > c.settledSlot) c.settledSlot = landed;
+    if (landed > c.headSlot) c.headSlot = landed;
+    c.epoch += 1;
+    const now = this.nowMs();
+    for (const l of legs) {
+      const key = exposureKey(chain, l.wallet, l.mint);
+      c.lastSettled.delete(key); // re-inserted: Map order = oldest first
+      c.lastSettled.set(key, { epoch: c.epoch, atMs: now });
+    }
+    // Entries older than any live snapshot can be: a snapshot is refused past maxAgeMs.
+    for (const [key, v] of c.lastSettled) {
+      if (now - v.atMs <= this.retainMs) break;
+      c.lastSettled.delete(key);
+    }
+  }
+
+  /** True if a settlement touching (wallet, mint) was recorded after `mark` was taken. */
+  changedSince(chain: ChainId, wallet: string, mint: string, mark: LedgerMark): boolean {
+    const last = this.of(chain).lastSettled.get(exposureKey(chain, wallet, mint));
+    return last !== undefined && last.epoch > mark.epoch;
+  }
+}
+
+/** How old a snapshot may be when it is checked. */
+export interface SnapshotLimits {
+  /** Slots (Solana) or blocks (EVM) behind the newest one seen on its chain. */
+  maxLagSlots: (chain: ChainId) => number;
+  /** Wall-clock age. */
+  maxAgeMs: number;
+  /** Chain reads per check at most, the first included. */
+  maxReads: number;
+}
+
+export const DEFAULT_SNAPSHOT_LIMITS: SnapshotLimits = {
+  // Solana: 150 slots, about 60 s at 400 ms. EVM: 30 blocks.
+  maxLagSlots: (chain) => (chain === "solana-devnet" ? 150 : 30),
+  maxAgeMs: 30_000,
+  maxReads: 3,
+};
+
+/** Why a snapshot must be read again, or null when it may be used. */
+export function snapshotStale(
+  s: { chain: ChainId; slot: bigint | undefined; readAtMs: number },
+  now: { ms: number; headSlot: bigint },
+  limits: SnapshotLimits,
+): string | null {
+  if (now.ms - s.readAtMs > limits.maxAgeMs) return `read ${now.ms - s.readAtMs} ms ago (at most ${limits.maxAgeMs})`;
+  if (s.slot !== undefined && now.headSlot - s.slot > BigInt(limits.maxLagSlots(s.chain))) {
+    return `${now.headSlot - s.slot} slots behind the newest seen (at most ${limits.maxLagSlots(s.chain)})`;
+  }
+  return null;
+}
+
+/**
+ * The orders to take out so that the rest fits `available` (what the approval still
+ * covers once the unsettled legs are counted): newest (highest seq) first, until the
+ * remaining needs sum to at most `available`. Every order when `available` < 0.
+ */
+export function ordersToStale(orders: readonly { id: string; seq: number; need: bigint }[], available: bigint): string[] {
+  const newestFirst = [...orders].sort((a, b) => b.seq - a.seq);
+  let total = newestFirst.reduce((sum, o) => sum + o.need, 0n);
+  const out: string[] = [];
+  for (const o of newestFirst) {
+    if (total <= available) break;
+    out.push(o.id);
+    total -= o.need;
+  }
+  return out;
+}

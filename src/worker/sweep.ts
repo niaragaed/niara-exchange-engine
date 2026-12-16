@@ -1,9 +1,10 @@
 import type { ChainId } from "../chains.ts";
 import type { PasskeySignedOrder } from "../db/repository.ts";
 import type { OrderView } from "../engine/engine.ts";
-import { NIARA_WALLET_CHAIN, type Reply } from "../service/order-service.ts";
+import type { LedgerMark } from "../service/coverage-snapshot.ts";
+import { NIARA_WALLET_CHAIN, type CoverageVerdict, type Reply } from "../service/order-service.ts";
 import type { AllowanceReader } from "../solana/allowance.ts";
-import { orderNeed, type DelegationReader } from "../solana/coverage.ts";
+import { orderNeed, type DelegationRead, type DelegationReader } from "../solana/coverage.ts";
 import { MAX_WALLETS_PER_READ, type NiaraWalletDirectory } from "../solana/niara-wallet.ts";
 import { scrubUrls } from "./worker.ts";
 
@@ -21,7 +22,11 @@ import { scrubUrls } from "./worker.ts";
  *    expiring allowance (Niara wallets) must not have expired. If it no longer fits
  *    (delegation revoked or expired, balance moved), orders become `stale`, from the
  *    NEWEST to the OLDEST, until the rest fits. Unsettled matches are not touched: the
- *    re-check before settlement handles them.
+ *    re-check before settlement handles them. E4a3: the chain is read outside every
+ *    lock, tagged with its slot; the orders and unsettled legs are recomputed and checked
+ *    against it under the (chain, wallet, mint) lock (`OrderService.staleUncovered`); a
+ *    snapshot during which a settlement of that key was recorded, or too old, changes
+ *    nothing this run (logged `sweep_snapshot_skipped`).
  *
  * Fail-safe: a chain read that fails changes nothing for those wallets (logged). The RPC
  * requests of one run are bounded (`maxRpcCalls`): at the cap the run stops reading and
@@ -34,13 +39,13 @@ import { scrubUrls } from "./worker.ts";
 export interface SweepService {
   passkeySignedOrders(): Promise<PasskeySignedOrder[]>;
   restingOrders(): Promise<OrderView[]>;
-  unsettledOf(chain: ChainId, wallet: string, mint: string): Promise<bigint>;
   cancelOrphanedPasskeyOrders(
     orders: readonly PasskeySignedOrder[],
     devices: ReadonlyMap<string, readonly Uint8Array[] | null>,
     source: "sweep",
   ): Promise<Reply>;
-  markStale(orderIds: readonly string[]): Promise<Reply>;
+  coverageMark(chain: ChainId): LedgerMark;
+  staleUncovered(g: { chain: ChainId; wallet: string; mint: string }, snap: { read: DelegationRead; mark: LedgerMark; readAtMs: number }): Promise<CoverageVerdict>;
 }
 
 export interface SweepOptions {
@@ -69,22 +74,7 @@ export interface SweepSummary {
   rpc_cap_reached: boolean;
 }
 
-/**
- * The orders to take out so that the rest fits `available` (what the approval still
- * covers once the unsettled legs are counted): newest (highest seq) first, until the
- * remaining needs sum to at most `available`. Every order when `available` < 0.
- */
-export function ordersToStale(orders: readonly { id: string; seq: number; need: bigint }[], available: bigint): string[] {
-  const newestFirst = [...orders].sort((a, b) => b.seq - a.seq);
-  let total = newestFirst.reduce((sum, o) => sum + o.need, 0n);
-  const out: string[] = [];
-  for (const o of newestFirst) {
-    if (total <= available) break;
-    out.push(o.id);
-    total -= o.need;
-  }
-  return out;
-}
+export { ordersToStale } from "../service/coverage-snapshot.ts";
 
 const errorText = (e: unknown) => scrubUrls(e instanceof Error ? e.message : String(e));
 
@@ -192,21 +182,18 @@ export class Sweeper {
     const resting = await this.o.service.restingOrders();
     // After the snapshot: every resting order of it that is passkey-signed is listed here.
     const passkeyOrders = new Set((await this.o.service.passkeySignedOrders()).map((o) => o.id));
-    const groups = new Map<string, { chain: ChainId; wallet: string; mint: string; niara: boolean; orders: { id: string; seq: number; need: bigint }[] }>();
+    // The groups to visit; their orders are recomputed under each group's lock.
+    const groups = new Map<string, { chain: ChainId; wallet: string; mint: string; niara: boolean }>();
     for (const o of resting) {
       const need = orderNeed(o);
       const niara = passkeyOrders.has(o.id);
       const key = `${o.chain}|${o.wallet}|${need.mint}|${niara ? "niara" : "delegation"}`;
-      let g = groups.get(key);
-      if (!g) groups.set(key, (g = { chain: o.chain, wallet: o.wallet, mint: need.mint, niara, orders: [] }));
-      g.orders.push({ id: o.id, seq: o.seq, need: need.amount });
+      if (!groups.has(key)) groups.set(key, { chain: o.chain, wallet: o.wallet, mint: need.mint, niara });
     }
     const keys = [...groups.keys()].sort();
     if (keys.length === 0) return;
     const start = this.cursor % keys.length;
     const ordered = [...keys.slice(start), ...keys.slice(0, start)];
-    const now = this.o.clock();
-    const toStale: string[] = [];
     let visited = 0;
     for (const key of ordered) {
       const g = groups.get(key)!;
@@ -218,41 +205,35 @@ export class Sweeper {
       if (!this.budget(s, reader.rpcCallsPerRead, "coverage", ordered.length - visited)) break;
       visited += 1;
       s.rpc_calls += reader.rpcCallsPerRead;
-      let available: bigint;
-      let why: string;
+      // Outside every lock: the ledger mark first, then the chain (coverage-snapshot.ts).
+      const mark = this.o.service.coverageMark(g.chain);
+      const readAtMs = this.o.nowMs();
+      let read: DelegationRead;
       try {
-        const unsettled = await this.o.service.unsettledOf(g.chain, g.wallet, g.mint);
-        const read = await reader.read(g.wallet, g.mint);
+        read = await reader.read(g.wallet, g.mint, mark.minSlot > 0n ? { minSlot: mark.minSlot } : {});
         checked.add(`${g.chain}:${g.wallet}`);
-        if (!read.ok) {
-          available = -1n;
-          why = read.reason;
-        } else if (read.expiresAt !== null && read.expiresAt <= now) {
-          available = -1n;
-          why = `the trading allowance expired at ${read.expiresAt}`;
-        } else {
-          const cap = read.delegatedAmount < read.balance ? read.delegatedAmount : read.balance;
-          available = cap - unsettled;
-          why = `delegated ${read.delegatedAmount}, balance ${read.balance}, unsettled ${unsettled}`;
-        }
       } catch (e) {
         s.errors += 1;
         this.o.log?.("sweep_read_failed", { phase: "coverage", chain: g.chain, wallet: g.wallet, mint: g.mint, error: errorText(e) });
         continue;
       }
-      const ids = ordersToStale(g.orders, available);
-      if (ids.length > 0) {
-        toStale.push(...ids);
-        this.o.log?.("coverage_drift", { chain: g.chain, wallet: g.wallet, mint: g.mint, orders: ids, why: scrubUrls(why) });
+      let verdict: CoverageVerdict;
+      try {
+        verdict = await this.o.service.staleUncovered({ chain: g.chain, wallet: g.wallet, mint: g.mint }, { read, mark, readAtMs });
+      } catch (e) {
+        s.errors += 1;
+        this.o.log?.("sweep_error", { phase: "coverage", chain: g.chain, wallet: g.wallet, mint: g.mint, error: errorText(e) });
+        continue;
+      }
+      if (verdict.skipped) {
+        this.o.log?.("sweep_snapshot_skipped", { chain: g.chain, wallet: g.wallet, mint: g.mint, why: verdict.skipped });
+        continue;
+      }
+      if (verdict.staled.length > 0) {
+        s.orders_staled += verdict.staled.length;
+        this.o.log?.("coverage_drift", { chain: g.chain, wallet: g.wallet, mint: g.mint, orders: verdict.staled, why: scrubUrls(verdict.why) });
       }
     }
     this.cursor = start + visited;
-    if (toStale.length === 0) return;
-    const r = await this.o.service.markStale(toStale);
-    if (r.status !== 200) {
-      s.errors += 1;
-      return;
-    }
-    s.orders_staled += r.body["stale"] as number;
   }
 }

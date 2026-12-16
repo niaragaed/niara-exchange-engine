@@ -254,6 +254,21 @@ change with v2.
   503 to everything and the process exits; the restart rebuilds from the
   database, and the same signed intent can be submitted again (its nonce was
   not consumed).
+- **Chain reads out of the lock (E4a3).** That mutex is held only for the book
+  mutation and its write, never for a chain read: one slow RPC call must not
+  stall matching. An order's aggregate coverage is read on-chain first,
+  tagged with the slot (Solana) or block (EVM) it reflects, then recomputed
+  from the engine and the database and checked under a per-(chain, wallet,
+  mint) lock; the maker checks run outside the mutex and the book is looked at
+  again under it (a maker the order would now reach unchecked is checked
+  first). No time-of-check/time-of-use gap: the settlement worker records each
+  settlement, with its landing slot, in an in-memory ledger before writing it;
+  snapshots are read at that slot or later, and one taken while a settlement
+  of its wallet and mint was recorded is read again, as is one older than
+  `SNAPSHOT_MAX_LAG_SLOTS` / `SNAPSHOT_MAX_LAG_BLOCKS` behind the newest seen
+  or `SNAPSHOT_MAX_AGE_SECS`; after 3 reads the order is refused (503
+  `chain_unavailable`). The sweep uses the same snapshot check
+  (`src/service/coverage-snapshot.ts`).
 - **Server role.** The service connects to Postgres directly and runs every
   transaction after `set local role service_role`, so the migration's grants
   apply to it (insert and update, never delete). The login role must be a

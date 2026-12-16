@@ -28,6 +28,7 @@ import { createApp, createStandbyApp } from "./http.ts";
 import { startWhenLockFree } from "./startup.ts";
 import { clientKey } from "./rate-limit.ts";
 import { NotSingleInstanceError, OrderService, SchemaNotReadyError, ServiceRoleError } from "./order-service.ts";
+import { SettlementLedger, type SnapshotLimits } from "./coverage-snapshot.ts";
 
 /**
  * Order service entry point: `npm start` (node --env-file=.env src/service/main.ts)
@@ -106,6 +107,26 @@ async function main(): Promise<void> {
     log("delegate_check_disabled", { notice: "orders are matched without on-chain delegate checks" });
   }
 
+  // E4a3: chain reads out of the global lock. The worker records each settlement here
+  // (with its landing slot) before writing it; admission checks its snapshots against it.
+  const snapshotLimits: SnapshotLimits = {
+    maxLagSlots: (chain) => (chain === "solana-devnet" ? config.snapshotMaxLagSlots : config.snapshotMaxLagBlocks),
+    maxAgeMs: config.snapshotMaxAgeSecs * 1000,
+    maxReads: 3,
+  };
+  const ledger = new SettlementLedger({ retainMs: 10 * snapshotLimits.maxAgeMs, nowMs: Date.now });
+  ledger.started("solana-devnet", BigInt(await solana.getSlot()));
+  for (const e of evm) ledger.started(e.chain.chain, await e.client.getBlockNumber({ cacheTime: 0 }));
+  const landingSlot: Partial<Record<ChainId, (txHash: string) => Promise<bigint | null>>> = {
+    "solana-devnet": async (signature) => {
+      const st = await solana.getSignatureStatus(signature);
+      return st?.slot === undefined ? null : BigInt(st.slot);
+    },
+  };
+  for (const e of evm) {
+    landingSlot[e.chain.chain] = async (hash) => (await e.client.getTransactionReceipt({ hash: hash as `0x${string}` })).blockNumber;
+  }
+
   // Operator keys: loaded (and checked) before the service answers anything, so a bad
   // key fails the deployment instead of a running service. Never logged.
   const solanaOperator =
@@ -169,6 +190,9 @@ async function main(): Promise<void> {
           delegations,
           ...(niaraAllowances && { niaraAllowances }),
           niaraWallets,
+          settlementLedger: ledger,
+          landingSlot,
+          snapshotLimits,
           webauthnOrigins: origins,
           onFatal: (err) => {
             // Engine and database may differ: exit; the restart rebuilds from the database.
@@ -232,6 +256,7 @@ async function main(): Promise<void> {
       ...(niaraAllowances && { niaraAllowances }),
       niaraWallets,
       failMatch: (failed) => service.failMatch(failed),
+      onSettled: (match, txHash) => service.recordSettled(match, txHash),
       clock: () => Math.floor(Date.now() / 1000),
       sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
       maxAttempts: config.workerMaxAttempts,

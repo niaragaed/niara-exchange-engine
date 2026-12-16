@@ -44,14 +44,14 @@ describe("niaraAllowanceReader", () => {
   }
 
   it("reads the delegated amount, the balance and the record's expiry", async () => {
-    const { set, read } = setup();
+    const { w, set, read } = setup();
     const ata = set();
-    expect(await read()).toEqual({ ok: true, tokenAccount: ata, delegatedAmount: 50n, balance: 900n, expiresAt: T });
+    expect(await read()).toEqual({ ok: true, tokenAccount: ata, delegatedAmount: 50n, balance: 900n, expiresAt: T, slot: BigInt(w.rpc.slot) });
   });
 
   it("refuses a missing token account, a revoked or foreign delegate, and a missing record", async () => {
-    const { set, read } = setup();
-    expect(await read()).toEqual({ ok: false, reason: "the wallet has no token account for this mint" });
+    const { w, set, read } = setup();
+    expect(await read()).toEqual({ ok: false, reason: "the wallet has no token account for this mint", slot: BigInt(w.rpc.slot) });
     set({ delegated: 0n });
     expect(await read()).toMatchObject({ ok: false, reason: "the token account does not delegate to the vault" });
     set({ delegate: Keypair.generate().publicKey });

@@ -95,7 +95,13 @@ approves the running total, not each order's amount alone. Every
 `SWEEP_SECS` (30) a sweep re-reads the chain: orders whose aggregate no
 longer fits become `stale`, newest first, and orders of a passkey removed
 from its wallet are cancelled (`passkey_removed`); at most
-`SWEEP_MAX_RPC_CALLS` (200) RPC requests per run.
+`SWEEP_MAX_RPC_CALLS` (200) RPC requests per run. No chain read holds the
+matching lock: the approval is read first, tagged with its slot (Solana) or
+block (EVM), then checked under a lock of that wallet and mint only; a
+snapshot taken while a settlement of that wallet and mint landed, or older than
+`SNAPSHOT_MAX_LAG_SLOTS` (150) slots, `SNAPSHOT_MAX_LAG_BLOCKS` (30) blocks or
+`SNAPSHOT_MAX_AGE_SECS` (30), is read again (at most 3 reads, then 503
+`chain_unavailable`).
 
 Lists page with `limit` and `before` (the `next` cursor of the previous page).
 Browsers may call the API only from the exact origins in `CORS_ORIGINS`.

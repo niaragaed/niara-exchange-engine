@@ -109,14 +109,32 @@ export type DelegationRead =
       expiresAt: number | null;
       /** How refusals name the approval; "allowance" when absent. */
       label?: string;
+      /**
+       * The slot (Solana) or block (EVM) the read reflects (E4a3: the snapshot check,
+       * src/service/coverage-snapshot.ts). The production readers always set it; a
+       * reader without it is checked by wall-clock age only.
+       */
+      slot?: bigint;
     }
-  | { ok: false; reason: string };
+  | { ok: false; reason: string; slot?: bigint };
+
+export interface ReadOptions {
+  /** Read at this slot (Solana) or block (EVM) or later; a node behind it fails the read. */
+  minSlot?: bigint;
+}
 
 export interface DelegationReader {
   /** Reads the chain on every call (never cached). Throws on RPC trouble. */
-  read(wallet: string, mint: string): Promise<DelegationRead>;
+  read(wallet: string, mint: string, options?: ReadOptions): Promise<DelegationRead>;
   /** RPC requests one `read` costs, for the sweep's per-run budget. */
   readonly rpcCallsPerRead: number;
+}
+
+/** `minContextSlot` for a Solana read: at least `minSlot` and the slot of an earlier read of the same snapshot. */
+export function minContextSlot(minSlot: bigint | undefined, earlier?: number): number | undefined {
+  const m = minSlot === undefined ? undefined : Number(minSlot);
+  if (m === undefined) return earlier;
+  return earlier === undefined ? m : Math.max(m, earlier);
 }
 
 export type ShortfallCode = "allowance_expired" | "allowance_expires_first" | "allowance_exceeded" | "balance_too_low";
@@ -153,25 +171,31 @@ export function aggregateShortfall(
 /**
  * The SPL delegation of a (non-Niara) wallet's associated token account for `mint` to the
  * vault authority of `programId` (84kn8YgJXxTVSRkBuNXLtxmeHDUiBMSSVzfgqzGmuu8U for the
- * devnet program): its delegated amount and balance. Two `getMultipleAccounts` requests
- * (the mint, for its token program; then the token account).
+ * devnet program): its delegated amount and balance, at the slot of the token account's
+ * read. Two `getMultipleAccounts` requests (the mint, for its token program; then the
+ * token account, at a slot no older than the first).
  */
 export function splDelegationReader(rpc: SolanaRpc, programId: PublicKey): DelegationReader {
   const vault = pdas(programId).vaultAuthority();
   return {
     rpcCallsPerRead: 2,
-    async read(walletText, mintText) {
+    async read(walletText, mintText, options = {}) {
       const mint = new PublicKey(mintText);
-      const [mintAccount] = await rpc.getAccounts([mint]);
-      if (!mintAccount || !isTokenProgram(mintAccount.owner)) return { ok: false, reason: `mint ${mintText} not found` };
-      const [account] = await rpc.getAccounts([associatedTokenAddress(mint, new PublicKey(walletText), mintAccount.owner)]);
-      if (!account) return { ok: false, reason: "the wallet has no token account for this mint" };
+      const first = await rpc.getAccountsAt([mint], { minContextSlot: minContextSlot(options.minSlot) });
+      const [mintAccount] = first.accounts;
+      if (!mintAccount || !isTokenProgram(mintAccount.owner)) return { ok: false, reason: `mint ${mintText} not found`, slot: BigInt(first.slot) };
+      const second = await rpc.getAccountsAt([associatedTokenAddress(mint, new PublicKey(walletText), mintAccount.owner)], {
+        minContextSlot: minContextSlot(options.minSlot, first.slot),
+      });
+      const slot = BigInt(second.slot);
+      const [account] = second.accounts;
+      if (!account) return { ok: false, reason: "the wallet has no token account for this mint", slot };
       const t = decodeTokenAccount(account.data);
-      if (t.state !== 1) return { ok: false, reason: "the token account is frozen or not initialized" };
+      if (t.state !== 1) return { ok: false, reason: "the token account is frozen or not initialized", slot };
       if (!t.delegate || !t.delegate.equals(vault)) {
-        return { ok: false, reason: `the token account does not delegate to the vault authority ${vault.toBase58()}` };
+        return { ok: false, reason: `the token account does not delegate to the vault authority ${vault.toBase58()}`, slot };
       }
-      return { ok: true, delegatedAmount: t.delegatedAmount, balance: t.amount, expiresAt: null, label: "delegation to the vault" };
+      return { ok: true, delegatedAmount: t.delegatedAmount, balance: t.amount, expiresAt: null, label: "delegation to the vault", slot };
     },
   };
 }

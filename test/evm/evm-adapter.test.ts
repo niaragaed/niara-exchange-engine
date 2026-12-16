@@ -294,19 +294,24 @@ describe("per-chain gas rules", () => {
 describe("allowance check (spec §3.5 on EVM)", () => {
   it("reads the allowance to NiaraSettlement and the balance for the aggregate check (no expiry)", async () => {
     const reader = evmDelegationReader(client, getAddress(T.settlement));
-    expect(reader.rpcCallsPerRead).toBe(3);
+    // E4a3: eth_blockNumber, then eth_getCode and both eth_call at that block.
+    expect(reader.rpcCallsPerRead).toBe(4);
     expect(await reader.read(T.seller, T.equity)).toEqual({
       ok: true,
       delegatedAmount: 50n * SHARE,
       balance: 100n * SHARE,
       expiresAt: null,
       label: "allowance to the settlement contract",
+      slot: mock.block,
     });
     expect(await reader.read(T.issuer, T.equity)).toMatchObject({ ok: true, delegatedAmount: 0n, balance: 0n });
     expect(await reader.read(T.seller, "0x0000000000000000000000000000000000000bad")).toEqual({
       ok: false,
       reason: expect.stringMatching(/^token 0x0+bad not found$/i),
+      slot: mock.block,
     });
+    // A node behind the snapshot's minimum block is not used.
+    await expect(reader.read(T.seller, T.equity, { minSlot: mock.block + 1n })).rejects.toThrow(/RPC is behind/);
   });
 
   it("names what does not cover a need: allowance, balance, or an unknown token", async () => {

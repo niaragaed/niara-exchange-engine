@@ -53,9 +53,16 @@ Replace the whole bullet (the gap is closed) with:
 >   vault authority (`84kn8YgJXxTVSRkBuNXLtxmeHDUiBMSSVzfgqzGmuu8U` for the devnet
 >   program; classic `approve` has no expiry); for Solana `webauthn` orders, the Niara
 >   wallet's trading allowance (Edit 1, with expiry); for EVM `eip712` orders,
->   `allowance(wallet, NiaraSettlement)` and `balanceOf(wallet)`. The book and the
->   database are read before the chain, under the service's single mutex, so a settlement
->   landing in between is counted twice (refused), never missed. Refusals (422):
+>   `allowance(wallet, NiaraSettlement)` and `balanceOf(wallet)`. The chain is read
+>   first, outside the matching lock, tagged with its slot (Solana) or block (EVM, the
+>   allowance and the balance at that one block); the sum is then recomputed from the book
+>   and the database under a per-(chain, wallet, mint) lock and checked against that
+>   snapshot. A settlement is never missed: the settlement worker records each one, with
+>   its landing slot, before writing it; the snapshot is read at that slot or later, and
+>   one taken while a settlement of the same wallet and mint was recorded is read again,
+>   as is one too old (`SNAPSHOT_MAX_LAG_SLOTS`, `SNAPSHOT_MAX_LAG_BLOCKS`,
+>   `SNAPSHOT_MAX_AGE_SECS`); after 3 reads the order is refused (503
+>   `chain_unavailable`). Refusals (422):
 >   `allowance_not_covered` (no token account, frozen, another delegate or none, unknown
 >   mint or token, or for Niara wallets no valid delegation record), `allowance_exceeded`
 >   (the sum is above the delegated amount or allowance), `balance_too_low` (the sum is

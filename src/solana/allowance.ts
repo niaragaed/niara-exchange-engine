@@ -1,6 +1,7 @@
 import { PublicKey } from "@solana/web3.js";
 import { associatedTokenAddress, decodeTokenAccount, isTokenProgram, pdas } from "./accounts.ts";
 import { NIARA_WALLET_PROGRAM_ID, decodeDelegationRecord, delegationRecordAddress } from "./niara-wallet.ts";
+import { minContextSlot, type ReadOptions } from "./coverage.ts";
 import type { SolanaRpc } from "./rpc.ts";
 
 /**
@@ -28,12 +29,14 @@ export type AllowanceRead =
       balance: bigint;
       /** The delegation record's expiry (unix seconds). */
       expiresAt: number;
+      /** The slot the token account and the record were read at (one request). */
+      slot?: bigint;
     }
-  | { ok: false; reason: string };
+  | { ok: false; reason: string; slot?: bigint };
 
 export interface AllowanceReader {
   /** Reads the chain on every call (never cached). Throws on RPC trouble. */
-  read(wallet: string, mint: string): Promise<AllowanceRead>;
+  read(wallet: string, mint: string, options?: ReadOptions): Promise<AllowanceRead>;
   /** RPC requests one `read` costs (the mint; then the token account and the record). */
   readonly rpcCallsPerRead: number;
 }
@@ -46,29 +49,32 @@ export function niaraAllowanceReader(
   const vault = pdas(options.exchangeProgramId).vaultAuthority();
   return {
     rpcCallsPerRead: 2,
-    async read(walletText, mintText) {
+    async read(walletText, mintText, options = {}) {
       const wallet = new PublicKey(walletText);
       const mint = new PublicKey(mintText);
-      const [mintAccount] = await rpc.getAccounts([mint]);
-      if (!mintAccount || !isTokenProgram(mintAccount.owner)) return { ok: false, reason: `mint ${mintText} not found` };
+      const first = await rpc.getAccountsAt([mint], { minContextSlot: minContextSlot(options.minSlot) });
+      const [mintAccount] = first.accounts;
+      if (!mintAccount || !isTokenProgram(mintAccount.owner)) return { ok: false, reason: `mint ${mintText} not found`, slot: BigInt(first.slot) };
       const tokenAccount = associatedTokenAddress(mint, wallet, mintAccount.owner);
       const recordAddress = delegationRecordAddress(wallet, mint, vault, walletProgram);
-      const [account, record] = await rpc.getAccounts([tokenAccount, recordAddress]);
-      if (!account) return { ok: false, reason: "the wallet has no token account for this mint" };
+      const second = await rpc.getAccountsAt([tokenAccount, recordAddress], { minContextSlot: minContextSlot(options.minSlot, first.slot) });
+      const slot = BigInt(second.slot);
+      const [account, record] = second.accounts;
+      if (!account) return { ok: false, reason: "the wallet has no token account for this mint", slot };
       const t = decodeTokenAccount(account.data);
-      if (t.state !== 1) return { ok: false, reason: "the token account is frozen or not initialized" };
-      if (!t.delegate || !t.delegate.equals(vault)) return { ok: false, reason: "the token account does not delegate to the vault" };
-      if (!record || !record.owner.equals(walletProgram)) return { ok: false, reason: "no trading allowance (delegation record) for this mint" };
+      if (t.state !== 1) return { ok: false, reason: "the token account is frozen or not initialized", slot };
+      if (!t.delegate || !t.delegate.equals(vault)) return { ok: false, reason: "the token account does not delegate to the vault", slot };
+      if (!record || !record.owner.equals(walletProgram)) return { ok: false, reason: "no trading allowance (delegation record) for this mint", slot };
       let d;
       try {
         d = decodeDelegationRecord(record.data);
       } catch {
-        return { ok: false, reason: "the delegation record cannot be read" };
+        return { ok: false, reason: "the delegation record cannot be read", slot };
       }
       if (!d.wallet.equals(wallet) || !d.mint.equals(mint) || !d.delegate.equals(vault) || !d.tokenAccount.equals(tokenAccount)) {
-        return { ok: false, reason: "the delegation record names another wallet, mint, delegate or token account" };
+        return { ok: false, reason: "the delegation record names another wallet, mint, delegate or token account", slot };
       }
-      return { ok: true, tokenAccount, delegatedAmount: t.delegatedAmount, balance: t.amount, expiresAt: d.expiresAt };
+      return { ok: true, tokenAccount, delegatedAmount: t.delegatedAmount, balance: t.amount, expiresAt: d.expiresAt, slot };
     },
   };
 }

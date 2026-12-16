@@ -198,9 +198,9 @@ describe("sweep: removed passkeys", () => {
     const fake: SweepService = {
       passkeySignedOrders: async () => orders,
       restingOrders: async () => [],
-      unsettledOf: async () => 0n,
       cancelOrphanedPasskeyOrders: async (_o, devices) => ({ status: 200, body: { cancelled: [...devices.keys()].slice(0, 2) } }),
-      markStale: async () => ({ status: 200, body: { stale: 0 } }),
+      coverageMark: () => ({ epoch: 0, minSlot: 0n }),
+      staleUncovered: async () => ({ staled: [], why: "" }),
     };
     const dir: NiaraWalletDirectory = {
       passkeys: async () => null,
