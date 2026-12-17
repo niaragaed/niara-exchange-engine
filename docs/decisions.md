@@ -661,11 +661,24 @@ innocent side's quantity was lost: `filled_quantity` cannot decrease.
 
 Production testnet API at `https://api.niaraglobal.com`. Testnet only.
 
-- **Build: a Dockerfile, no `railway.json`.** Railway no longer lets new services
-  opt into config-as-code and stops reading `railway.json` / `railway.toml` on
-  2026-12-01. The Dockerfile pins Node 22.23.4 and the start command; the
-  healthcheck path, the replica count (1) and the restart policy are service
-  settings, documented in the deploy guide.
+- **Build: the Dockerfile, pinned by `railway.json` while Railway reads it
+  (E4a3b).** The service settings showed the builder `RAILPACK`, while these
+  docs said the Dockerfile builds it, and the build log that would have
+  settled it had expired. `railway.json` now sets only `build.builder:
+  "DOCKERFILE"` and `build.dockerfilePath: "Dockerfile"` (Railway's Config as
+  Code reference, "Specify the builder" and "Dockerfile path"). Railway
+  reads a root `railway.json` for a service with no Config File path. Config
+  as Code is deprecated, though, and its files stop being read on 2027-01-01
+  (an earlier note here said 2026-12-01; Railway's docs say 2027-01-01).
+  After that date, what still holds is Railway's rule that a root
+  `Dockerfile` is always built, plus the check after each deploy: the build
+  log's `Using detected Dockerfile!` and the `tls_policy` line with node
+  22.23.4 and openssl 3.5.9. The replacement, Infrastructure as Code
+  (`.railway/railway.ts`, applied with `railway config apply`; the file owns
+  its services' variables by default), is a separate step. The Dockerfile
+  pins Node 22.23.4 and the start command. The healthcheck path, the replica
+  count (1) and the restart policy stay service settings, documented in the
+  deploy guide.
 - **Bind address and port.** Railway is detected by its injected `RAILWAY_*` ids.
   There `HOST` defaults to 0.0.0.0 (a loopback `HOST` is refused) and `PORT` is
   Railway's. Locally the default stays 127.0.0.1:8787.
