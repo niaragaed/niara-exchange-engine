@@ -11,6 +11,7 @@ import type { Match } from "../engine/types.ts";
 import { matchNeeds, type CoverageChecker, type CoverageNeed } from "../solana/coverage.ts";
 import { SettlementFailure } from "../adapters/failure.ts";
 import { EVM_COVERAGE_ERRORS } from "../evm/errors.ts";
+import type { LandingRecord } from "../service/coverage-snapshot.ts";
 
 /** Re-exported: the sweep and the tests import it from here. */
 export { scrubUrls };
@@ -41,6 +42,15 @@ export { scrubUrls };
  *    quantity settled on both orders), or a failure. Transient RPC errors are retried
  *    with an exponential, bounded backoff (`maxAttempts`), each retry starting again
  *    at step 1.
+ *
+ * Before `settled` is written, the settlement goes into the admission ledger with its
+ * real landing slot (`onSettled`, E4a3). If that slot cannot be read, the match is NOT
+ * recorded settled: its rows stay as they are (still unsettled, so still counted in the
+ * wallets' exposure), the result is `deferred`, the rest of this poll's drain skips it,
+ * and the next poll finds it settled on-chain again (step 1) and re-reads the slot. A
+ * transaction that landed is never failed for this. Each poll logs `landing_slot_unknown`
+ * (warn); past `maxAttempts` polls, `landing_slot_unresolved` (error), every poll, until
+ * the slot is read (E4a3b; docs/decisions.md).
  *
  * A failure goes to `failMatch` (OrderService.failMatch) with a fault: `expired`; the
  * side(s) whose delegation or balance does not cover the match (`seller`, `buyer`,
@@ -78,8 +88,11 @@ export interface WorkerOptions {
   /**
    * Called with a match found settled on-chain and its transaction BEFORE the database
    * records it settled (OrderService.recordSettled, E4a3: the admission snapshot check).
+   * `{ recorded: false }`: the landing slot is unknown; the match must stay unsettled.
    */
-  onSettled?: (match: Match, txHash: string) => Promise<void>;
+  onSettled?: (match: Match, txHash: string) => Promise<LandingRecord>;
+  /** Per chain, the RPC's host (never its URL), for the landing slot log lines. */
+  rpcHosts?: Partial<Record<ChainId, string | null>>;
   /** Unix seconds. */
   clock: () => number;
   sleep: (ms: number) => Promise<void>;
@@ -91,7 +104,11 @@ export interface WorkerOptions {
   log?: (event: string, data?: Record<string, unknown>) => void;
 }
 
-export type WorkerResult = "idle" | "settled" | "already_settled" | "failed";
+/**
+ * `deferred`: settled on-chain, but its landing slot is unknown, so it stays unsettled in
+ * the database until a later poll reads the slot.
+ */
+export type WorkerResult = "idle" | "settled" | "already_settled" | "failed" | "deferred";
 
 /**
  * Outcome of one step of a settlement attempt, in the `settlement_attempt` log line:
@@ -127,6 +144,8 @@ export class SettlementWorker {
   private readonly o: WorkerOptions;
   private running = false;
   private timer: NodeJS.Timeout | undefined;
+  /** Per match: consecutive polls that found it settled on-chain with its landing slot unknown. */
+  private readonly landingUnknown = new Map<string, number>();
 
   constructor(options: WorkerOptions) {
     if (options.maxAttempts < 1) throw new RangeError("maxAttempts must be at least 1");
@@ -139,19 +158,32 @@ export class SettlementWorker {
 
   /** Processes the next match to settle, to its end (retries included). */
   async runOnce(): Promise<WorkerResult> {
-    const next = await asServiceRole(this.o.db, (tx) => nextMatchToSettle(tx, this.chains));
-    if (!next) return "idle";
-    return this.process(next);
+    return (await this.step(new Set())).result;
   }
 
-  /** Processes matches until none is left. */
+  /**
+   * Processes matches until none is left. A `deferred` match (landing slot unknown) is
+   * skipped for the rest of the drain: its slot is read once per poll, and it never holds
+   * back the matches behind it.
+   */
   async drain(): Promise<WorkerResult[]> {
     const out: WorkerResult[] = [];
+    const deferred = new Set<string>();
     for (;;) {
-      const r = await this.runOnce();
-      if (r === "idle") return out;
-      out.push(r);
+      const { result, matchId } = await this.step(deferred);
+      if (result === "idle") return out;
+      out.push(result);
+      if (result === "deferred") deferred.add(matchId!);
     }
+  }
+
+  /** The oldest match still to settle that is not in `skip`, processed. */
+  private async step(skip: ReadonlySet<string>): Promise<{ result: WorkerResult; matchId?: string }> {
+    const next = await asServiceRole(this.o.db, (tx) => nextMatchToSettle(tx, this.chains, [...skip]));
+    if (!next) return { result: "idle" };
+    const result = await this.process(next);
+    if (result !== "deferred") this.landingUnknown.delete(next.match.id);
+    return { result, matchId: next.match.id };
   }
 
   start(pollMs: number): void {
@@ -441,8 +473,10 @@ export class SettlementWorker {
   }
 
   private async confirm(match: Match, attempts: number, txHash: string, already: boolean): Promise<WorkerResult> {
-    // First the ledger, then the database (src/service/coverage-snapshot.ts).
-    await this.o.onSettled?.(match, txHash);
+    // First the ledger, then the database (src/service/coverage-snapshot.ts). An unknown
+    // landing slot leaves every row as it is: the match stays unsettled, so still counted.
+    const landed = (await this.o.onSettled?.(match, txHash)) ?? { recorded: true };
+    if (!landed.recorded) return this.deferLanding(match, txHash, landed.why);
     await asServiceRole(this.o.db, async (tx) => {
       await writeSettlement(tx, { matchId: match.id, chain: match.chain, status: "confirmed", attempts, txHash, error: null });
       await setMatchStatus(tx, match.id, "settled");
@@ -450,6 +484,33 @@ export class SettlementWorker {
     });
     this.trace(match, attempts, already ? "already_settled" : "confirmed", { txHash });
     return already ? "already_settled" : "settled";
+  }
+
+  /**
+   * The match is settled on-chain by `txHash`, but its landing slot is unknown: nothing is
+   * written (E4a3b). One line per poll: `landing_slot_unknown` (warn) for the first
+   * `maxAttempts` polls, then `landing_slot_unresolved` (error). The RPC is named by its
+   * host only; the error text has every URL masked.
+   */
+  private deferLanding(match: Match, txHash: string, why: string): WorkerResult {
+    const polls = (this.landingUnknown.get(match.id) ?? 0) + 1;
+    this.landingUnknown.set(match.id, polls);
+    const unresolved = polls > this.o.maxAttempts;
+    this.o.log?.(unresolved ? "landing_slot_unresolved" : "landing_slot_unknown", {
+      level: unresolved ? "error" : "warn",
+      matchId: match.id,
+      chain: match.chain,
+      chainId: CHAINS[match.chain].caip2,
+      txHash,
+      polls,
+      maxAttempts: this.o.maxAttempts,
+      rpcHost: this.o.rpcHosts?.[match.chain] ?? null,
+      error: scrubUrls(why),
+      notice: unresolved
+        ? "settled on-chain, but its landing slot is still unknown: the match stays unsettled (counted in the exposure) and is read again every poll"
+        : "settled on-chain, landing slot unknown: the match stays unsettled and is read again on the next poll",
+    });
+    return "deferred";
   }
 
   private async fail(

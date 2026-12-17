@@ -3,7 +3,7 @@ import { serve } from "@hono/node-server";
 import { getConnInfo } from "@hono/node-server/conninfo";
 import { ConfigError, describeConfig, loadConfig, redactSecrets } from "../config.ts";
 import { connectPg } from "../db/pg.ts";
-import { applyTlsPolicy, probeUpstream, upstreamTls, PQ_GROUP, type UpstreamTls } from "../net/tls-policy.ts";
+import { applyTlsPolicy, hostOf, probeUpstream, upstreamTls, PQ_GROUP, type UpstreamTls } from "../net/tls-policy.ts";
 import { missingMigrations } from "../db/repository.ts";
 import { randomMatchId } from "../engine/random-id.ts";
 import { solanaCoverageChecker, splDelegationReader, type DelegationReader } from "../solana/coverage.ts";
@@ -43,9 +43,16 @@ import { SettlementLedger, type SnapshotLimits } from "./coverage-snapshot.ts";
  * supervisor); it rebuilds its books from the database on start.
  */
 
+/**
+ * Lines that name an RPC by its host (`rpcHost`): the host stays, as in the TLS lines;
+ * every path, query, userinfo and key of a configured URL is still removed.
+ */
+const HOST_EVENTS: ReadonlySet<string> = new Set(["landing_slot_unknown", "landing_slot_unresolved"]);
+
 /** Every log line goes through redactSecrets: driver errors can quote the database URL. */
 function log(event: string, data: Record<string, unknown> = {}): void {
-  console.log(redactSecrets(JSON.stringify({ at: new Date().toISOString(), event, ...data })));
+  const line = JSON.stringify({ at: new Date().toISOString(), event, ...data });
+  console.log(redactSecrets(line, process.env, { keepHosts: HOST_EVENTS.has(event) }));
 }
 
 /**
@@ -282,6 +289,10 @@ async function main(): Promise<void> {
       niaraWallets,
       failMatch: (failed) => service.failMatch(failed),
       onSettled: (match, txHash) => service.recordSettled(match, txHash),
+      rpcHosts: Object.fromEntries([
+        ["solana-devnet", hostOf(config.solanaRpcUrl)],
+        ...evm.map((e) => [e.chain.chain, hostOf(rpcUrlFor(e.chain.chain))]),
+      ]),
       clock: () => Math.floor(Date.now() / 1000),
       sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
       maxAttempts: config.workerMaxAttempts,

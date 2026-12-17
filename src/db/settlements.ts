@@ -37,8 +37,11 @@ export interface MatchToSettle {
   lastAttempt: { txHash: string; sentAt: number } | null;
 }
 
-/** The oldest (lowest seq) match still to settle on one of `chains`, with its parties. */
-export async function nextMatchToSettle(tx: Queryable, chains: readonly ChainId[]): Promise<MatchToSettle | null> {
+/**
+ * The oldest (lowest seq) match still to settle on one of `chains`, with its parties;
+ * matches whose id is in `skip` are passed over (a drain's deferred matches).
+ */
+export async function nextMatchToSettle(tx: Queryable, chains: readonly ChainId[], skip: readonly string[] = []): Promise<MatchToSettle | null> {
   if (chains.length === 0) return null;
   const r = await tx.query<{
     id: string;
@@ -79,10 +82,10 @@ export async function nextMatchToSettle(tx: Queryable, chains: readonly ChainId[
        join public.orders b on b.id = m.buy_order
        join public.orders s on s.id = m.sell_order
        left join public.settlements st on st.match_id = m.id
-      where m.status in ('pending', 'settling') and m.chain_id = any($1)
+      where m.status in ('pending', 'settling') and m.chain_id = any($1) and not (m.id::text = any($2::text[]))
       order by m.seq
       limit 1`,
-    [chains],
+    [chains, skip],
   );
   const row = r.rows[0];
   if (!row) return null;

@@ -269,6 +269,27 @@ change with v2.
   or `SNAPSHOT_MAX_AGE_SECS`; after 3 reads the order is refused (503
   `chain_unavailable`). The sweep uses the same snapshot check
   (`src/service/coverage-snapshot.ts`).
+- **An unknown landing slot is never replaced (E4a3b).** The ledger takes a
+  settlement only at its real landing slot (Solana: `getSignatureStatuses`
+  with `searchTransactionHistory`; EVM: the receipt's block). The E4a3 code
+  used the newest slot seen when that read answered null or failed. That
+  slot can be lower than the real one, and a lagging node's snapshot taken
+  between the two (within the lag bound) still held the settled tokens while
+  the database no longer counted the leg: exposure under-counted, and an
+  order admitted that could not settle. Now an unknown slot records nothing,
+  and the worker does not write the match settled: its rows stay as they were
+  (`pending` or `settling`, still in the exposure). The result is `deferred`,
+  the rest of the poll's drain skips the match (so it neither spins nor holds
+  back the matches behind it), and the next poll finds it settled on-chain
+  again and reads the slot again. A transaction that landed is never marked
+  failed for this. Each poll logs `landing_slot_unknown` (`level: warn`);
+  after `WORKER_MAX_ATTEMPTS` polls it logs `landing_slot_unresolved`
+  (`level: error`) on every poll until the slot is read. The match stays
+  unsettled for as long as that takes, by choice: an unsettled leg makes
+  admission refuse more (safe), while a settled leg on a guessed slot can
+  make it admit what cannot settle. The lines name the RPC by its host only
+  (`rpcHost`, kept by the log redaction like `tls_upstream`); every URL in the
+  error text is masked.
 - **Server role.** The service connects to Postgres directly and runs every
   transaction after `set local role service_role`, so the migration's grants
   apply to it (insert and update, never delete). The login role must be a
@@ -440,7 +461,10 @@ optional peer chain; `vite` and `@types/node` are pinned directly instead.
   Transient errors: exponential backoff 2 s doubling, capped at 60 s, at
   most `WORKER_MAX_ATTEMPTS` (6) rounds, each restarting at (1); after the
   last, one final on-chain check before failing. One match at a time, in
-  order (a retrying match holds the ones behind it).
+  order (a retrying match holds the ones behind it). Before (5) writes
+  `settled`, the landing slot goes into the admission ledger; a match whose
+  slot is unknown is `deferred` instead: left unsettled, skipped for the rest
+  of the poll, read again on the next one (E4a3b, above).
 - **Never twice:** one worker; the record check before every send; the
   adapter's own check; the program's `init` of the record; the unique
   `settlements.match_id`.

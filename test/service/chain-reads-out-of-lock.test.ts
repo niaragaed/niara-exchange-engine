@@ -12,6 +12,10 @@ import { DEFAULT_SNAPSHOT_LIMITS, KeyedMutex, SettlementLedger, type SnapshotLim
 import { createApp } from "../../src/service/http.ts";
 import { OrderService, type OrderServiceDeps } from "../../src/service/order-service.ts";
 import { Sweeper } from "../../src/worker/sweep.ts";
+import { SettlementWorker } from "../../src/worker/worker.ts";
+import type { SettlementAdapter } from "../../src/adapters/settlement-adapter.ts";
+import { loadSettlement } from "../../src/db/settlements.ts";
+import { niaraWalletDirectory } from "../../src/solana/niara-wallet.ts";
 import { resetData, startPglite, type TestDb } from "../db/pglite.ts";
 import { DAY, SOL_ASSET, SOL_PROGRAM, SOL_USDT, solanaIntent, solanaSigner, type SolanaSigner } from "../intents/fixtures.ts";
 import { mintData, mockRpc, tokenAccount, tokenAccountData, type MockRpc } from "../solana/mock-rpc.ts";
@@ -39,6 +43,8 @@ let carol: SolanaSigner;
 let fatal: unknown[] = [];
 let logs: { event: string; data?: Record<string, unknown> }[] = [];
 let nowMs = Date.now();
+/** The landing slot reader the service is given (default: the mocked node's current slot). */
+let landing: (txHash: string) => Promise<bigint | null>;
 const clock = () => Math.floor(Date.now() / 1000);
 const nonce = () => randomBytes(16).toString("hex");
 const program = new PublicKey(SOL_PROGRAM);
@@ -58,7 +64,7 @@ function deps(limits: SnapshotLimits = DEFAULT_SNAPSHOT_LIMITS): OrderServiceDep
     maxOpenOrdersPerWallet: 50,
     delegations: { "solana-devnet": splDelegationReader(rpc, program) },
     settlementLedger: ledger,
-    landingSlot: { "solana-devnet": async () => BigInt(rpc.slot) },
+    landingSlot: { "solana-devnet": (txHash) => landing(txHash) },
     snapshotLimits: limits,
     onFatal: (e) => fatal.push(e),
     log: (event, data) => logs.push({ event, ...(data && { data }) }),
@@ -112,7 +118,7 @@ function gate(owner: string, mint: PublicKey) {
 
 /** What the worker's confirm does when a match lands (at the current slot): the ledger first, then the database. */
 async function settleLikeTheWorker(m: Match): Promise<void> {
-  await service.recordSettled(m, "TEST-SIGNATURE");
+  expect(await service.recordSettled(m, "TEST-SIGNATURE")).toMatchObject({ recorded: true });
   await asServiceRole(t.db, async (tx) => {
     await writeSettlement(tx, { matchId: m.id, chain: m.chain, status: "confirmed", attempts: 1, txHash: "TEST-SIGNATURE", error: null });
     await setMatchStatus(tx, m.id, "settled");
@@ -136,6 +142,7 @@ beforeEach(async () => {
   logs = [];
   nowMs = Date.now();
   rpc = mockRpc();
+  landing = async () => BigInt(rpc.slot);
   ledger = new SettlementLedger({ retainMs: 300_000, nowMs: () => nowMs });
   rpc.set(solAsset, { owner: TOKEN_2022_PROGRAM_ID, lamports: 1, data: mintData(6) });
   rpc.set(solUsdt, { owner: TOKEN_2022_PROGRAM_ID, lamports: 1, data: mintData(6) });
@@ -243,26 +250,26 @@ describe("an injected 5 s RPC delay on one wallet", () => {
   }, 20_000);
 });
 
-describe("no time-of-check/time-of-use gap", () => {
-  /** Alice sold 5M to bob; the match is unsettled. Alice holds 10M of the asset. */
-  async function unsettledSale(): Promise<Match> {
-    delegate(alice.wallet, solAsset, 10_000_000n, BIG);
-    delegate(bob.wallet, solUsdt, BIG, BIG);
-    expect((await submit(alice, sell(alice))).status).toBe(201);
-    const r = await submit(bob, buy(bob));
-    expect(r.body.matches).toHaveLength(1);
-    const m = r.body.matches[0];
-    return {
-      ...m,
-      quantity: BigInt(m.quantity),
-      lotSize: BigInt(m.lotSize),
-      price: BigInt(m.price),
-      paymentAmount: BigInt(m.paymentAmount),
-      seller: alice.wallet,
-      buyer: bob.wallet,
-    } as Match;
-  }
+/** Alice sold 5M to bob; the match is unsettled. Alice holds 10M of the asset. */
+async function unsettledSale(): Promise<Match> {
+  delegate(alice.wallet, solAsset, 10_000_000n, BIG);
+  delegate(bob.wallet, solUsdt, BIG, BIG);
+  expect((await submit(alice, sell(alice))).status).toBe(201);
+  const r = await submit(bob, buy(bob));
+  expect(r.body.matches).toHaveLength(1);
+  const m = r.body.matches[0];
+  return {
+    ...m,
+    quantity: BigInt(m.quantity),
+    lotSize: BigInt(m.lotSize),
+    price: BigInt(m.price),
+    paymentAmount: BigInt(m.paymentAmount),
+    seller: alice.wallet,
+    buyer: bob.wallet,
+  } as Match;
+}
 
+describe("no time-of-check/time-of-use gap", () => {
   async function settle(m: Match): Promise<void> {
     await settleLikeTheWorker(m);
   }
@@ -401,6 +408,139 @@ describe("the sweep reads the chain outside the global lock too", () => {
   });
 });
 
+describe("an unknown landing slot never under-counts the exposure (E4a3b)", () => {
+  let failed: string[] = [];
+  beforeEach(() => {
+    failed = [];
+  });
+
+  /** A chain where each match of `onChain` is settled already (its record exists), by that transaction. */
+  function settledOnChain(onChain: ReadonlyMap<string, string>): SettlementAdapter {
+    return {
+      chain: "solana-devnet",
+      findSettlement: async (m) => onChain.get(m.id) ?? null,
+      settle: async () => {
+        throw new Error("TEST: these matches are settled on-chain; nothing may be sent");
+      },
+      attemptState: async (m) => ({ state: "landed", txHash: onChain.get(m.id)! }),
+      isListed: async () => true,
+    };
+  }
+
+  /** The settlement worker as main.ts wires it: the ledger (with the landing slot) before the database. */
+  function worker(adapter: SettlementAdapter, maxAttempts = 3): SettlementWorker {
+    return new SettlementWorker({
+      db: t.db,
+      adapters: { "solana-devnet": adapter },
+      niaraWallets: niaraWalletDirectory(rpc, { ttlMs: 0, nowMs: Date.now }),
+      failMatch: async (f) => {
+        failed.push(f.match.id);
+        return { status: 200 };
+      },
+      onSettled: (match, txHash) => service.recordSettled(match, txHash),
+      rpcHosts: { "solana-devnet": "rpc.example.test" },
+      clock,
+      sleep: async () => undefined,
+      maxAttempts,
+      backoffBaseMs: 1,
+      backoffMaxMs: 1,
+      deadlineMarginSecs: 60,
+      log: (event, data) => logs.push({ event, ...(data && { data }) }),
+    });
+  }
+
+  const events = (name: string) => logs.filter((l) => l.event === name).map((l) => l.data);
+
+  it("a null landing slot: the match stays unsettled and counted; the next poll, with the slot known, settles it", async () => {
+    const m = await unsettledSale();
+    const w = worker(settledOnChain(new Map([[m.id, "TEST-SIGNATURE"]])));
+    landing = async () => null;
+    expect(await w.runOnce()).toBe("deferred");
+    expect(await loadSettlement(t.db, m.id)).toMatchObject({ matchStatus: "pending", status: null });
+    expect(await service.unsettledOf("solana-devnet", alice.wallet, SOL_ASSET)).toBe(5_000_000n);
+    expect(ledger.mark("solana-devnet").minSlot).toBe(0n); // nothing recorded: no stand-in slot
+    expect(events("landing_slot_unknown")).toEqual([
+      expect.objectContaining({ level: "warn", matchId: m.id, chain: "solana-devnet", txHash: "TEST-SIGNATURE", polls: 1, maxAttempts: 3, rpcHost: "rpc.example.test" }),
+    ]);
+
+    landing = async () => 1100n;
+    expect(await w.runOnce()).toBe("already_settled");
+    expect(await loadSettlement(t.db, m.id)).toMatchObject({ matchStatus: "settled", status: "confirmed", txHash: "TEST-SIGNATURE" });
+    expect(await service.unsettledOf("solana-devnet", alice.wallet, SOL_ASSET)).toBe(0n);
+    expect(ledger.mark("solana-devnet").minSlot).toBe(1100n);
+    expect(failed).toEqual([]);
+    expect(fatal).toEqual([]);
+  });
+
+  it("a landing slot read that throws: the same, and the log line names the RPC host, never its URL or key", async () => {
+    const m = await unsettledSale();
+    const w = worker(settledOnChain(new Map([[m.id, "TEST-SIGNATURE"]])));
+    landing = async () => {
+      throw new Error("TEST: request to https://rpc.example.test/v2/TESTKEY0123456789abcdef failed, reason: socket hang up");
+    };
+    expect(await w.runOnce()).toBe("deferred");
+    expect(await loadSettlement(t.db, m.id)).toMatchObject({ matchStatus: "pending", status: null });
+    expect(await service.unsettledOf("solana-devnet", alice.wallet, SOL_ASSET)).toBe(5_000_000n);
+    const [line] = events("landing_slot_unknown");
+    expect(line).toMatchObject({ level: "warn", matchId: m.id, rpcHost: "rpc.example.test", error: expect.stringMatching(/socket hang up/) });
+    expect(JSON.stringify(line)).not.toMatch(/TESTKEY|https?:\/\//);
+
+    landing = async () => 1100n;
+    expect(await w.runOnce()).toBe("already_settled");
+    expect(await service.unsettledOf("solana-devnet", alice.wallet, SOL_ASSET)).toBe(0n);
+  });
+
+  it("past WORKER_MAX_ATTEMPTS polls: landing_slot_unresolved at error level; never failed, re-read every poll", async () => {
+    const m = await unsettledSale();
+    const w = worker(settledOnChain(new Map([[m.id, "TEST-SIGNATURE"]])), 2);
+    let reads = 0;
+    landing = async () => {
+      reads += 1;
+      return null;
+    };
+    for (let poll = 1; poll <= 4; poll++) expect(await w.runOnce()).toBe("deferred");
+    expect(reads).toBe(4);
+    expect(events("landing_slot_unknown").map((d) => [d!["polls"], d!["level"]])).toEqual([[1, "warn"], [2, "warn"]]);
+    expect(events("landing_slot_unresolved").map((d) => [d!["polls"], d!["level"]])).toEqual([[3, "error"], [4, "error"]]);
+    expect(failed).toEqual([]);
+    expect(await loadSettlement(t.db, m.id)).toMatchObject({ matchStatus: "pending", status: null });
+    expect(await service.unsettledOf("solana-devnet", alice.wallet, SOL_ASSET)).toBe(5_000_000n);
+  });
+
+  it("a drain reads an unknown slot once, then settles the matches behind it (no spin, no blocked queue)", async () => {
+    const first = await unsettledSale();
+    const second = await unsettledSale();
+    const w = worker(settledOnChain(new Map([[first.id, "TEST-SIG-1"], [second.id, "TEST-SIG-2"]])));
+    const asked: string[] = [];
+    landing = async (txHash) => {
+      asked.push(txHash);
+      return txHash === "TEST-SIG-1" ? null : 1100n;
+    };
+    expect(await w.drain()).toEqual(["deferred", "already_settled"]);
+    expect(asked).toEqual(["TEST-SIG-1", "TEST-SIG-2"]);
+    expect((await loadSettlement(t.db, first.id))!.matchStatus).toBe("pending");
+    expect((await loadSettlement(t.db, second.id))!.matchStatus).toBe("settled");
+    expect(await service.unsettledOf("solana-devnet", alice.wallet, SOL_ASSET)).toBe(5_000_000n); // the first leg only
+  });
+
+  it("regression: a lagging snapshot between the old head-slot stand-in and the real landing slot does not admit an order that cannot settle", async () => {
+    // Alice sold 5M to bob (unsettled) and holds 10M; the node is at slot 1000, the
+    // newest slot the service has seen.
+    const m = await unsettledSale();
+    // The settlement lands at slot 1100, but its landing slot cannot be read. The old code
+    // recorded it at the newest slot seen (1000) and the database dropped the 5M leg.
+    landing = async () => null;
+    await worker(settledOnChain(new Map([[m.id, "TEST-SIGNATURE"]]))).runOnce();
+    // A node 50 slots behind the landing slot (within SNAPSHOT_MAX_LAG_SLOTS, and past the
+    // old stand-in) still shows the 10M from before the settlement. Alice really holds 5M,
+    // so 8M must be refused; the old code admitted it (8M <= 10M, nothing unsettled).
+    rpc.slot = 1050;
+    const r = await submit(alice, sell(alice, { quantity: 8n * SOL_LOT }));
+    expect(r).toMatchObject({ status: 422, body: { error: "balance_too_low" } });
+    expect(service.state().orders.filter((o) => o.wallet === alice.wallet && o.status === "open")).toHaveLength(0);
+  });
+});
+
 describe("KeyedMutex and SettlementLedger", () => {
   it("serializes one key, runs different keys concurrently, and forgets idle keys", async () => {
     const m = new KeyedMutex();
@@ -436,8 +576,8 @@ describe("KeyedMutex and SettlementLedger", () => {
     expect(l.changedSince("solana-devnet", evmWallet, token, before)).toBe(false);
     // Old entries go once past the retention (snapshots older than it are refused anyway).
     now = 5_000;
-    l.record("base-sepolia", null, []);
+    l.record("base-sepolia", 40n, []);
     expect(l.changedSince("base-sepolia", evmWallet, token, before)).toBe(false);
-    expect(l.mark("base-sepolia").minSlot).toBe(42n); // an unknown landing slot never lowers it
+    expect(l.mark("base-sepolia").minSlot).toBe(42n); // an older landing slot never lowers it
   });
 });

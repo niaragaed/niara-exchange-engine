@@ -28,6 +28,14 @@ import { canonicalAddress } from "./catalog.ts";
  *   and (2) under the key lock, re-reads if a settlement touching the key was recorded
  *   since (`changedSince`).
  *
+ *   The landing slot must be the real one (E4a3b). When it cannot be read (the RPC
+ *   answers null or fails), nothing stands in for it: no slot seen so far is known to be
+ *   at or after the landing, and a lower stand-in would let a lagging node's snapshot,
+ *   taken between the stand-in and the landing, still hold the settled tokens while the
+ *   database no longer counted the leg. The worker then leaves the match unsettled in the
+ *   database (still in the exposure) and reads the slot again on its next poll
+ *   (`LandingRecord`, src/worker/worker.ts).
+ *
  * A snapshot older than `maxLagSlots` behind the newest slot seen on the chain, or older
  * than `maxAgeMs`, is read again too. After a bounded number of reads the order is
  * refused (503 chain_unavailable); nothing is ever admitted on a snapshot that failed
@@ -128,14 +136,14 @@ export class SettlementLedger {
   }
 
   /**
-   * The worker found a match settled on-chain, landed at `slot` (null: unknown, then the
-   * newest slot seen stands in). Call BEFORE the database records it settled.
+   * The worker found a match settled on-chain, landed at `slot`: its real landing slot,
+   * never a stand-in (an unknown slot is not recorded at all; see above). Call BEFORE the
+   * database records it settled.
    */
-  record(chain: ChainId, slot: bigint | null, legs: readonly { wallet: string; mint: string }[]): void {
+  record(chain: ChainId, slot: bigint, legs: readonly { wallet: string; mint: string }[]): void {
     const c = this.of(chain);
-    const landed = slot ?? c.headSlot;
-    if (landed > c.settledSlot) c.settledSlot = landed;
-    if (landed > c.headSlot) c.headSlot = landed;
+    if (slot > c.settledSlot) c.settledSlot = slot;
+    if (slot > c.headSlot) c.headSlot = slot;
     c.epoch += 1;
     const now = this.nowMs();
     for (const l of legs) {
@@ -156,6 +164,13 @@ export class SettlementLedger {
     return last !== undefined && last.epoch > mark.epoch;
   }
 }
+
+/**
+ * What `OrderService.recordSettled` reports to the worker: the settlement is in the ledger
+ * at its landing slot, and the database may now record it settled; or its landing slot is
+ * unknown, nothing was recorded, and the match must stay unsettled in the database.
+ */
+export type LandingRecord = { recorded: true; slot: bigint } | { recorded: false; why: string };
 
 /** How old a snapshot may be when it is checked. */
 export interface SnapshotLimits {

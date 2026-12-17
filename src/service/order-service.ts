@@ -45,6 +45,7 @@ import {
   exposureKey,
   ordersToStale,
   snapshotStale,
+  type LandingRecord,
   type LedgerMark,
   type SnapshotLimits,
 } from "./coverage-snapshot.ts";
@@ -122,7 +123,9 @@ export interface OrderServiceDeps {
   settlementLedger?: SettlementLedger;
   /**
    * The slot (Solana) or block (EVM) a settlement transaction landed in, per chain, for
-   * the ledger (`recordSettled`). Absent for a chain: the newest slot seen stands in.
+   * the ledger (`recordSettled`); null when the RPC does not know it. Absent for a chain,
+   * or unknown for a transaction: the settlement is not recorded (nothing stands in for
+   * the slot), so the worker leaves the match unsettled (E4a3b).
    */
   landingSlot?: Partial<Record<ChainId, (txHash: string) => Promise<bigint | null>>>;
   /** How old an on-chain snapshot may be when it is checked (defaults: DEFAULT_SNAPSHOT_LIMITS). */
@@ -823,21 +826,25 @@ export class OrderService {
 
   /**
    * The settlement worker found `match` settled on-chain by `txHash`: recorded in the
-   * ledger, with the transaction's landing slot, BEFORE the worker writes it to the
-   * database (coverage-snapshot.ts). Never throws.
+   * ledger, at the transaction's real landing slot, BEFORE the worker writes it to the
+   * database (coverage-snapshot.ts). If that slot cannot be read (null, an error, or no
+   * reader for the chain), nothing is recorded and `{ recorded: false }` tells the worker
+   * to leave the match unsettled, so the exposure keeps counting it (E4a3b): no other
+   * slot may stand in. Never throws; the worker logs the outcome.
    */
-  async recordSettled(match: Match, txHash: string): Promise<void> {
-    let slot: bigint | null = null;
+  async recordSettled(match: Match, txHash: string): Promise<LandingRecord> {
     const landing = this.deps.landingSlot?.[match.chain];
-    if (landing) {
-      try {
-        slot = await landing(txHash);
-      } catch (e) {
-        this.deps.log?.("landing_slot_unknown", { chain: match.chain, matchId: match.id, error: e instanceof Error ? e.message : String(e) });
-      }
+    if (!landing) return { recorded: false, why: `no landing slot reader for ${match.chain}` };
+    let slot: bigint | null;
+    try {
+      slot = await landing(txHash);
+    } catch (e) {
+      return { recorded: false, why: e instanceof Error ? e.message : String(e) };
     }
+    if (slot === null) return { recorded: false, why: "the RPC does not report the transaction's slot" };
     const { seller, buyer } = matchNeeds(match);
     this.ledger.record(match.chain, slot, [seller, buyer]);
+    return { recorded: true, slot };
   }
 
   /** What a wallet's unsettled matches on (chain, mint) will still pull (database). */
