@@ -12,6 +12,7 @@ import { matchNeeds, type CoverageChecker, type CoverageNeed } from "../solana/c
 import { SettlementFailure } from "../adapters/failure.ts";
 import { EVM_COVERAGE_ERRORS } from "../evm/errors.ts";
 import type { LandingRecord } from "../service/coverage-snapshot.ts";
+import { InFlight } from "../service/in-flight.ts";
 
 /** Re-exported: the sweep and the tests import it from here. */
 export { scrubUrls };
@@ -146,6 +147,8 @@ export class SettlementWorker {
   private timer: NodeJS.Timeout | undefined;
   /** Per match: consecutive polls that found it settled on-chain with its landing slot unknown. */
   private readonly landingUnknown = new Map<string, number>();
+  /** `runOnce` and `drain` while they run; `close` waits for them (E4a3c). */
+  private readonly work = new InFlight("settlement worker");
 
   constructor(options: WorkerOptions) {
     if (options.maxAttempts < 1) throw new RangeError("maxAttempts must be at least 1");
@@ -158,7 +161,7 @@ export class SettlementWorker {
 
   /** Processes the next match to settle, to its end (retries included). */
   async runOnce(): Promise<WorkerResult> {
-    return (await this.step(new Set())).result;
+    return this.work.run("runOnce", async () => (await this.step(new Set())).result);
   }
 
   /**
@@ -167,6 +170,10 @@ export class SettlementWorker {
    * back the matches behind it.
    */
   async drain(): Promise<WorkerResult[]> {
+    return this.work.run("drain", () => this.drainAll());
+  }
+
+  private async drainAll(): Promise<WorkerResult[]> {
     const out: WorkerResult[] = [];
     const deferred = new Set<string>();
     for (;;) {
@@ -179,6 +186,7 @@ export class SettlementWorker {
 
   /** The oldest match still to settle that is not in `skip`, processed. */
   private async step(skip: ReadonlySet<string>): Promise<{ result: WorkerResult; matchId?: string }> {
+    this.work.assertOpen("picking the next match");
     const next = await asServiceRole(this.o.db, (tx) => nextMatchToSettle(tx, this.chains, [...skip]));
     if (!next) return { result: "idle" };
     const result = await this.process(next);
@@ -206,6 +214,18 @@ export class SettlementWorker {
     if (this.timer) clearInterval(this.timer);
   }
 
+  /**
+   * Stops the poll, refuses new runs (`ClosedError`), then waits at most `timeoutMs` for
+   * the running one (`DrainTimeoutError` past it). After `close`, no new match is picked
+   * and no new attempt starts: a run in its retry loop stops before its next attempt,
+   * leaving the match for the next start (step 1 resolves it on-chain first). What an
+   * attempt already handed to the chain is still recorded.
+   */
+  async close(timeoutMs: number): Promise<void> {
+    this.stop();
+    await this.work.close(timeoutMs);
+  }
+
   private async process(next: MatchToSettle): Promise<WorkerResult> {
     const { match } = next;
     const adapter = this.o.adapters[match.chain];
@@ -222,6 +242,8 @@ export class SettlementWorker {
     let inFlight = false;
 
     for (;;) {
+      // Outside the try: a closed worker leaves the match as it is, with no write.
+      this.work.assertOpen(`attempt on match ${match.id}`);
       tries += 1;
       inFlight = false;
       try {

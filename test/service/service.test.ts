@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { Database } from "../../src/db/database.ts";
 import { loadMatches, loadOrder } from "../../src/db/repository.ts";
 import { randomMatchId } from "../../src/engine/random-id.ts";
@@ -30,6 +30,7 @@ import {
   type EvmSigner,
   type SolanaSigner,
 } from "../intents/fixtures.ts";
+import { closeAfterTest, closeStarted } from "../helpers/teardown.ts";
 
 /**
  * The order service end to end on PGlite with the real migrations: signed intents
@@ -111,6 +112,10 @@ async function seed(): Promise<void> {
   );
 }
 
+// E4a3c: whatever a test started is closed, and its in-flight work drained, before
+// the next test resets the database (test/helpers/teardown.ts).
+afterEach(closeStarted);
+
 beforeAll(async () => {
   t = await startPglite();
   alice = await solanaSigner();
@@ -128,7 +133,7 @@ beforeEach(async () => {
   offset = 0;
   fatal = [];
   await seed();
-  service = await OrderService.start(deps());
+  service = closeAfterTest(await OrderService.start(deps()));
   app = createApp(service, { maxBodyBytes: MAX_BODY });
 });
 
@@ -297,7 +302,7 @@ describe("cancel an order", () => {
     const intent = sol(alice, { side: "sell", quantity: 2n * SOL_LOT });
     await submit(alice, intent);
     await submit(bob, sol(bob, { side: "buy", quantity: 2n * SOL_LOT }));
-    service = await OrderService.start(deps());
+    service = closeAfterTest(await OrderService.start(deps()));
     app = createApp(service, { maxBodyBytes: MAX_BODY });
     const cancel = cancelOf(intent);
     const r = await call("/v1/orders/cancel", { cancel, signature: await alice.signCancel(cancel) });
@@ -329,7 +334,7 @@ describe("IOC orders (intent v2)", () => {
     expect((await call(`/v1/books/solana-devnet/${SOL_ASSET}`)).body.bids).toEqual([]);
     // A restart rebuilds the same engine (the IOC is not in any book).
     const before = service.state();
-    expect((await OrderService.start(deps())).state()).toEqual(before);
+    expect((closeAfterTest(await OrderService.start(deps()))).state()).toEqual(before);
   });
 
   it("v1 and v2 GTC orders rest as before", async () => {
@@ -348,7 +353,7 @@ describe("restart and failure", () => {
     await submit(bob, sol(bob, { side: "buy", quantity: SOL_LOT, limitPrice: 25_000_000n }));
     await submit(mallory, sol(mallory, { side: "sell", limitPrice: 26_000_000n }));
     const before = service.state();
-    const restarted = await OrderService.start(deps());
+    const restarted = closeAfterTest(await OrderService.start(deps()));
     expect(restarted.state()).toEqual(before);
   });
 
@@ -366,7 +371,7 @@ describe("restart and failure", () => {
           }),
         ),
     };
-    const broken = await OrderService.start(deps(failing));
+    const broken = closeAfterTest(await OrderService.start(deps(failing)));
     app = createApp(broken, { maxBodyBytes: MAX_BODY });
     const intent = sol(bob, { side: "buy", quantity: SOL_LOT });
     const signature = await bob.sign(intent);
@@ -378,7 +383,7 @@ describe("restart and failure", () => {
     expect(await loadMatches(t.db)).toEqual([]);
 
     // Restart: the books come back from the database; the same signed intent goes through.
-    service = await OrderService.start(deps());
+    service = closeAfterTest(await OrderService.start(deps()));
     app = createApp(service, { maxBodyBytes: MAX_BODY });
     const retry = await call("/v1/orders", { intent: json(intent), signature });
     expect(retry.status).toBe(201);
@@ -456,7 +461,7 @@ describe("on-chain delegate check (spec §3.5), with a fake checker", () => {
   beforeEach(async () => {
     uncovered.clear();
     down = false;
-    service = await OrderService.start({ ...deps(), coverage: { "solana-devnet": fake } });
+    service = closeAfterTest(await OrderService.start({ ...deps(), coverage: { "solana-devnet": fake } }));
     app = createApp(service, { maxBodyBytes: MAX_BODY });
   });
 
@@ -475,7 +480,7 @@ describe("on-chain delegate check (spec §3.5), with a fake checker", () => {
       rpcCallsPerRead: 0,
       read: async () => ({ ok: true, delegatedAmount: approved, balance: 10n ** 15n, expiresAt: null }),
     };
-    service = await OrderService.start({ ...deps(), coverage: { "solana-devnet": recording }, delegations: { "solana-devnet": reader } });
+    service = closeAfterTest(await OrderService.start({ ...deps(), coverage: { "solana-devnet": recording }, delegations: { "solana-devnet": reader } }));
     app = createApp(service, { maxBodyBytes: MAX_BODY });
     const ioc = () => sol(bob, { version: 2, timeInForce: "IOC", side: "buy", quantity: 5n * SOL_LOT, limitPrice: 25_250_000n });
     expect(await submit(bob, ioc())).toMatchObject({ status: 422, body: { error: "allowance_exceeded" } });
@@ -500,7 +505,7 @@ describe("on-chain delegate check (spec §3.5), with a fake checker", () => {
           ? { ok: false, reason: "the token account does not delegate to the vault" }
           : { ok: true, delegatedAmount: 10n ** 15n, balance: 10n ** 15n, expiresAt: null },
     };
-    service = await OrderService.start({ ...deps(), coverage: { "solana-devnet": fake }, delegations: { "solana-devnet": reader } });
+    service = closeAfterTest(await OrderService.start({ ...deps(), coverage: { "solana-devnet": fake }, delegations: { "solana-devnet": reader } }));
     app = createApp(service, { maxBodyBytes: MAX_BODY });
     const r = await submit(alice, sol(alice, { side: "sell" }));
     expect([r.status, r.body.error, r.body.detail]).toEqual([422, "allowance_not_covered", "the token account does not delegate to the vault"]);

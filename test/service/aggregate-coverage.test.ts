@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { PublicKey } from "@solana/web3.js";
 import { getAddress, type Address } from "viem";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { connectEvm, type EvmClient } from "../../src/evm/client.ts";
 import { evmDelegationReader } from "../../src/evm/coverage.ts";
 import { loadOrder } from "../../src/db/repository.ts";
@@ -29,6 +29,7 @@ import {
   type SolanaSigner,
 } from "../intents/fixtures.ts";
 import { mintData, mockRpc, tokenAccount, tokenAccountData, type MockRpc } from "../solana/mock-rpc.ts";
+import { closeAfterTest, closeStarted } from "../helpers/teardown.ts";
 
 /**
  * Aggregate coverage at admission (spec §3.5, E4a2) for orders not signed by a passkey:
@@ -111,6 +112,10 @@ const evmSell = (s: EvmSigner, over: Partial<OrderIntent> = {}) => evmIntent(s.w
 const evmBuy = (s: EvmSigner, over: Partial<OrderIntent> = {}) =>
   evmIntent(s.wallet, { side: "buy", nonce: nonce(), expiresAt: clock() + DAY, ...over }); // 125_000_000 USDT
 
+// E4a3c: whatever a test started is closed, and its in-flight work drained, before
+// the next test resets the database (test/helpers/teardown.ts).
+afterEach(closeStarted);
+
 beforeAll(async () => {
   t = await startPglite();
   alice = await solanaSigner();
@@ -149,7 +154,7 @@ beforeEach(async () => {
             ('base-sepolia', $3, 'TEST-ISSUER', 'equity', 'approved', true, repeat('cd', 32), 18, $4)`,
     [SOL_ASSET, SOL_LOT.toString(), EVM_ASSET.toLowerCase(), SHARE.toString()],
   );
-  service = await OrderService.start(deps());
+  service = closeAfterTest(await OrderService.start(deps()));
   app = createApp(service, { maxBodyBytes: 16 * 1024 });
 });
 
@@ -229,7 +234,7 @@ describe("Solana ed25519 orders: aggregate against the SPL delegation to the vau
     const first = (await submit(alice, sell(alice))).body.order;
     const second = (await submit(alice, sell(alice))).body.order;
     delegate(alice.wallet, solAsset, BIG, 12_000_000n); // lowered on-chain
-    service = await OrderService.start(deps());
+    service = closeAfterTest(await OrderService.start(deps()));
     app = createApp(service, { maxBodyBytes: 16 * 1024 });
     expect((await loadOrder(t.db, first.id))!.status).toBe("open");
     expect((await loadOrder(t.db, second.id))!.status).toBe("open");

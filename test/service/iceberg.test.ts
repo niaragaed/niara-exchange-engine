@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { loadOrder } from "../../src/db/repository.ts";
 import { randomMatchId } from "../../src/engine/random-id.ts";
 import type { OrderIntent } from "../../src/intents/types.ts";
@@ -7,6 +7,7 @@ import { createApp } from "../../src/service/http.ts";
 import { OrderService, type OrderServiceDeps } from "../../src/service/order-service.ts";
 import { resetData, startPglite, type TestDb } from "../db/pglite.ts";
 import { DAY, SOL_ASSET, SOL_PROGRAM, SOL_USDT, cancelOf, solanaIntent, solanaSigner, type SolanaSigner } from "../intents/fixtures.ts";
+import { closeAfterTest, closeStarted } from "../helpers/teardown.ts";
 
 /**
  * Iceberg orders through the order service on PGlite (real migrations), signed v3
@@ -77,6 +78,10 @@ async function submit(signer: SolanaSigner, i: OrderIntent) {
   return call("/v1/orders", { intent: json(i), signature: await signer.sign(i) });
 }
 
+// E4a3c: whatever a test started is closed, and its in-flight work drained, before
+// the next test resets the database (test/helpers/teardown.ts).
+afterEach(closeStarted);
+
 beforeAll(async () => {
   t = await startPglite();
   alice = await solanaSigner();
@@ -99,7 +104,7 @@ beforeEach(async () => {
      values ('solana-devnet', $1, 'TEST-ISSUER', 'equity', 'approved', true, repeat('ab', 32), 6, $2)`,
     [SOL_ASSET, LOT.toString()],
   );
-  service = await OrderService.start(deps());
+  service = closeAfterTest(await OrderService.start(deps()));
   app = createApp(service, { maxBodyBytes: 4096 });
 });
 
@@ -148,7 +153,7 @@ describe("placing an iceberg (intent v3)", () => {
     expect(ice).toMatchObject({ visibleQuantity: 3n * LOT, remaining: (TOTAL_LOTS - 6n) * LOT });
     expect(ice.prioritySeq).toBeGreaterThan(ice.seq);
 
-    const restarted = await OrderService.start(deps());
+    const restarted = closeAfterTest(await OrderService.start(deps()));
     expect(restarted.state()).toEqual(before);
     expect(fatal).toEqual([]);
   });

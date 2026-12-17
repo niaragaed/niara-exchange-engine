@@ -7,6 +7,7 @@ import type { AllowanceReader } from "../solana/allowance.ts";
 import { orderNeed, type DelegationRead, type DelegationReader } from "../solana/coverage.ts";
 import { MAX_WALLETS_PER_READ, type NiaraWalletDirectory } from "../solana/niara-wallet.ts";
 import { scrubUrls } from "./worker.ts";
+import { InFlight } from "../service/in-flight.ts";
 
 /**
  * The periodic sweep (E4a2): a backstop for the passkey re-check endpoint and for
@@ -84,6 +85,8 @@ export class Sweeper {
   private timer: NodeJS.Timeout | undefined;
   /** Where the next run starts in the sorted coverage groups (round-robin under the cap). */
   private cursor = 0;
+  /** `runOnce` while it runs; `close` waits for it (E4a3c). */
+  private readonly work = new InFlight("sweep");
 
   constructor(options: SweepOptions) {
     if (!Number.isInteger(options.maxRpcCalls) || options.maxRpcCalls < 1) throw new RangeError("maxRpcCalls must be a positive integer");
@@ -97,6 +100,16 @@ export class Sweeper {
 
   stop(): void {
     if (this.timer) clearInterval(this.timer);
+  }
+
+  /**
+   * Stops the timer, refuses new runs (`ClosedError`), then waits at most `timeoutMs` for
+   * the running one (`DrainTimeoutError` past it). Its writes go through the order
+   * service, which refuses them once the service itself is closed.
+   */
+  async close(timeoutMs: number): Promise<void> {
+    this.stop();
+    await this.work.close(timeoutMs);
   }
 
   private async tick(): Promise<void> {
@@ -113,6 +126,10 @@ export class Sweeper {
 
   /** One run: passkeys, then coverage drift. Logs and returns its summary. */
   async runOnce(): Promise<SweepSummary> {
+    return this.work.run("runOnce", () => this.run());
+  }
+
+  private async run(): Promise<SweepSummary> {
     const started = this.o.nowMs();
     const s: SweepSummary = { wallets_checked: 0, rpc_calls: 0, orders_cancelled: 0, orders_staled: 0, duration_ms: 0, errors: 0, rpc_cap_reached: false };
     const checked = new Set<string>();

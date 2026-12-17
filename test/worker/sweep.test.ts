@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { Keypair, PublicKey } from "@solana/web3.js";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { loadOrder, type PasskeySignedOrder } from "../../src/db/repository.ts";
 import { randomMatchId } from "../../src/engine/random-id.ts";
 import { webauthnIntentChallenge } from "../../src/intents/solana.ts";
@@ -18,6 +18,7 @@ import { DAY, SOL_ASSET, SOL_PROGRAM, SOL_USDT, solanaIntent, solanaSigner, type
 import { testPasskey, type TestPasskey } from "../intents/passkey.ts";
 import { mintData, mockRpc, tokenAccount, tokenAccountData, type MockRpc } from "../solana/mock-rpc.ts";
 import { setAllowance, setWallet, testWallet, walletAccount, type TestWallet } from "../solana/niara-wallet-data.ts";
+import { closeAfterTest, closeStarted } from "../helpers/teardown.ts";
 
 /**
  * The periodic sweep (E4a2): removed passkeys and coverage drift, through the real order
@@ -80,7 +81,7 @@ function sweeper(over: { [K in keyof SweepOptions]?: SweepOptions[K] | undefined
     ...over,
   };
   for (const k of Object.keys(o)) if (o[k] === undefined) delete o[k];
-  return new Sweeper(o as unknown as SweepOptions);
+  return closeAfterTest(new Sweeper(o as unknown as SweepOptions));
 }
 
 function json(i: OrderIntent): Record<string, unknown> {
@@ -128,6 +129,10 @@ const allow = (delegated: bigint, over: { expiresAt?: number; balance?: bigint }
 const status = async (id: string) => (await loadOrder(t.db, id))!;
 const summaries = () => logs.filter((l) => l.event === "sweep").map((l) => l.data);
 
+// E4a3c: whatever a test started is closed, and its in-flight work drained, before
+// the next test resets the database (test/helpers/teardown.ts).
+afterEach(closeStarted);
+
 beforeAll(async () => {
   t = await startPglite();
   phone = testPasskey();
@@ -160,7 +165,7 @@ beforeEach(async () => {
      values ('solana-devnet', $1, 'TEST-ISSUER', 'equity', 'approved', true, repeat('ab', 32), 6, $2)`,
     [SOL_ASSET, SOL_LOT.toString()],
   );
-  service = await OrderService.start(deps());
+  service = closeAfterTest(await OrderService.start(deps()));
   app = createApp(service, { maxBodyBytes: 16 * 1024 });
 });
 

@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { PublicKey } from "@solana/web3.js";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { addSettledQuantity, asServiceRole, loadOrder, loadWebAuthnAssertions } from "../../src/db/repository.ts";
 import { loadSettlement, setMatchStatus } from "../../src/db/settlements.ts";
 import type { SettlementAdapter } from "../../src/adapters/settlement-adapter.ts";
@@ -21,6 +21,7 @@ import { DAY, SOL_ASSET, SOL_PROGRAM, SOL_USDT, cancelOf, solanaIntent, solanaSi
 import { testPasskey, type AssertOptions, type TestPasskey } from "../intents/passkey.ts";
 import { mintData, mockRpc, type MockRpc } from "../solana/mock-rpc.ts";
 import { setAllowance, setWallet, testWallet, type TestWallet } from "../solana/niara-wallet-data.ts";
+import { closeAfterTest, closeStarted } from "../helpers/teardown.ts";
 
 /**
  * Orders and cancellations of Niara Wallet users, signed by a passkey, through the order
@@ -85,6 +86,10 @@ async function cancel(pk: TestPasskey, intent: OrderIntent) {
   return call("/v1/orders/cancel", { cancel: c, signature: webauthnSignatureJson(pk.assert(webauthnCancelChallenge(c))) });
 }
 
+// E4a3c: whatever a test started is closed, and its in-flight work drained, before
+// the next test resets the database (test/helpers/teardown.ts).
+afterEach(closeStarted);
+
 beforeAll(async () => {
   t = await startPglite();
   phone = testPasskey();
@@ -113,7 +118,7 @@ beforeEach(async () => {
      values ('solana-devnet', $1, 'TEST-ISSUER', 'equity', 'approved', true, repeat('ab', 32), 6, $2)`,
     [SOL_ASSET, SOL_LOT.toString()],
   );
-  service = await OrderService.start(deps());
+  service = closeAfterTest(await OrderService.start(deps()));
   app = createApp(service, { maxBodyBytes: 16 * 1024 });
 });
 
@@ -364,7 +369,7 @@ describe("a removed passkey (W6)", () => {
     return a;
   }
   const settlementWorker = (adapter: SettlementAdapter) =>
-    new SettlementWorker({
+    closeAfterTest(new SettlementWorker({
       db: t.db,
       adapters: { "solana-devnet": adapter },
       niaraWallets: niaraWalletDirectory(rpc, { ttlMs: 15_000, nowMs: () => nowMs }),
@@ -375,7 +380,7 @@ describe("a removed passkey (W6)", () => {
       backoffBaseMs: 1,
       backoffMaxMs: 1,
       deadlineMarginSecs: 60,
-    });
+    }));
 
   it("before settlement: the match fails, every live order of that passkey is cancelled, the other device's stay, and the innocent side returns without meeting one of them", async () => {
     const filled = intentOf({ side: "sell" }); // laptop, 5 lots at 25
@@ -449,7 +454,7 @@ async function restart(over: Partial<OrderServiceDeps>, o: { withoutDirectory?: 
   const d = deps(over);
   if (o.withoutDirectory) delete d.niaraWallets;
   // Same session: the single-instance advisory lock is taken again.
-  const s = await OrderService.start(d);
+  const s = closeAfterTest(await OrderService.start(d));
   app = createApp(s, { maxBodyBytes: 16 * 1024 });
   return s;
 }

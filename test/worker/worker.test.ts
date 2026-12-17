@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { AttemptState, SentAttempt, SettleOutcome, SettlementAdapter } from "../../src/adapters/settlement-adapter.ts";
 import { SolanaSettlementAdapter } from "../../src/adapters/solana-adapter.ts";
 import { asServiceRole, insertMatch, insertOrder, insertWebAuthnAssertion, loadOrder } from "../../src/db/repository.ts";
@@ -19,6 +19,7 @@ import { OrderService } from "../../src/service/order-service.ts";
 import { SettlementWorker, scrubUrls, type WorkerOptions } from "../../src/worker/worker.ts";
 import { resetData, startPglite, type TestDb } from "../db/pglite.ts";
 import { world, type World } from "../solana/world.ts";
+import { closeAfterTest, closeStarted } from "../helpers/teardown.ts";
 
 /**
  * Settlement worker on PGlite (real migrations) with a mocked chain: a scripted fake
@@ -141,7 +142,7 @@ function fakeAdapter(): FakeAdapter {
 }
 
 function worker(adapter: SettlementAdapter, over: Partial<WorkerOptions> = {}): SettlementWorker {
-  return new SettlementWorker({
+  return closeAfterTest(new SettlementWorker({
     db: t.db,
     adapters: { "solana-devnet": adapter },
     niaraWallets: niaraWalletDirectory(w.rpc, { ttlMs: 0, nowMs: Date.now }),
@@ -158,10 +159,14 @@ function worker(adapter: SettlementAdapter, over: Partial<WorkerOptions> = {}): 
     backoffMaxMs: 5_000,
     deadlineMarginSecs: 90,
     ...over,
-  });
+  }));
 }
 
 const transient = () => new SettlementFailure("transient", "RPC: 429 Too Many Requests");
+
+// E4a3c: whatever a test started is closed, and its in-flight work drained, before
+// the next test resets the database (test/helpers/teardown.ts).
+afterEach(closeStarted);
 
 beforeAll(async () => {
   t = await startPglite();
@@ -486,7 +491,7 @@ describe("settlement worker with the Solana adapter over a mocked RPC", () => {
 
 describe("a match that fails after both orders were filled (real OrderService)", () => {
   async function serviceAndWorker(coverage: CoverageChecker, adapter: SettlementAdapter = fakeAdapter()) {
-    const service = await OrderService.start({
+    const service = closeAfterTest(await OrderService.start({
       db: t.db,
       clock: now,
       newOrderId: randomUUID,
@@ -496,7 +501,7 @@ describe("a match that fails after both orders were filled (real OrderService)",
       onFatal: (e) => {
         throw e;
       },
-    });
+    }));
     const wk = worker(adapter, {
       coverage: { "solana-devnet": coverage },
       failMatch: (f) => service.failMatch(f),
@@ -530,7 +535,7 @@ describe("a match that fails after both orders were filled (real OrderService)",
       asks: [],
     });
     // The rebuilt engine after a restart holds the same state.
-    const again = await OrderService.start({
+    const again = closeAfterTest(await OrderService.start({
       db: t.db,
       clock: now,
       newOrderId: randomUUID,
@@ -538,7 +543,7 @@ describe("a match that fails after both orders were filled (real OrderService)",
       settlementMarginSecs: 60,
       maxOpenOrdersPerWallet: 50,
       onFatal: () => undefined,
-    });
+    }));
     expect(again.state()).toEqual(service.state());
   });
 

@@ -430,6 +430,25 @@ packages are at least two weeks old when added. vitest's hook timeout is
 `.npmrc` sets `legacy-peer-deps` because npm 10 crashes resolving vitest 5's
 optional peer chain; `vite` and `@types/node` are pinned directly instead.
 
+**Test isolation after a timeout (E4a3c).** When a test times out, vitest moves on
+while the test's promise keeps running. In the E4a3b baseline, a placement from the
+timed-out first test of `service.test.ts` ran into the next test's reset. Each
+engine numbers its orders from seq 1, so the late placement and the next test's
+both wrote seq 1. The second one hit `orders_seq_key`, its service went fatal, and
+the next test got a 503. The fix is in the components, not in the tests:
+`OrderService`, `SettlementWorker` and `Sweeper` count their in-flight operations
+(`src/service/in-flight.ts`) and have `close(timeoutMs)`. `close` refuses new
+operations, waits for the running ones, and throws `DrainTimeoutError`, naming
+them, past the bound. After `close`, the service starts no transaction (503
+`stopping`, rolled back, not fatal, also for a transaction that was already
+waiting for the connection). The worker picks no new match and starts no new
+attempt. Every test file that starts one closes it in `afterEach`
+(`test/helpers/teardown.ts`, 30 s per component). A stall longer than that fails
+the teardown loudly, and the stalled operation can still write nothing.
+`test/service/teardown-isolation.test.ts` proves it with a placement stalled past
+its test's timeout. `src/service/main.ts` does not call `close` yet: production
+shutdown is unchanged.
+
 ## Solana devnet settlement (`src/solana`, `src/adapters`, `src/worker`)
 
 - **The deployed niara_wallet program is checked (E4a3b).** As Niara Wallet

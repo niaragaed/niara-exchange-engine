@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { PublicKey } from "@solana/web3.js";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Database, Queryable } from "../../src/db/database.ts";
 import { addSettledQuantity, asServiceRole, loadOrder } from "../../src/db/repository.ts";
 import { setMatchStatus, writeSettlement } from "../../src/db/settlements.ts";
@@ -20,6 +20,7 @@ import { niaraWalletDirectory } from "../../src/solana/niara-wallet.ts";
 import { resetData, startPglite, type TestDb } from "../db/pglite.ts";
 import { DAY, SOL_ASSET, SOL_PROGRAM, SOL_USDT, solanaIntent, solanaSigner, type SolanaSigner } from "../intents/fixtures.ts";
 import { mintData, mockRpc, tokenAccount, tokenAccountData, type MockRpc } from "../solana/mock-rpc.ts";
+import { closeAfterTest, closeStarted } from "../helpers/teardown.ts";
 
 /**
  * E4a3: chain reads run outside the global matching lock. The aggregate coverage of an
@@ -127,6 +128,10 @@ async function settleLikeTheWorker(m: Match): Promise<void> {
   });
 }
 
+// E4a3c: whatever a test started is closed, and its in-flight work drained, before
+// the next test resets the database (test/helpers/teardown.ts).
+afterEach(closeStarted);
+
 beforeAll(async () => {
   t = await startPglite();
   alice = await solanaSigner();
@@ -157,7 +162,7 @@ beforeEach(async () => {
      values ('solana-devnet', $1, 'TEST-ISSUER', 'equity', 'approved', true, repeat('ab', 32), 6, $2)`,
     [SOL_ASSET, SOL_LOT.toString()],
   );
-  service = await OrderService.start(deps());
+  service = closeAfterTest(await OrderService.start(deps()));
   app = createApp(service, { maxBodyBytes: 16 * 1024 });
 });
 
@@ -340,7 +345,7 @@ describe("snapshot age", () => {
   });
 
   it("a snapshot that stays too old is refused after the bounded reads (503 chain_unavailable)", async () => {
-    service = await OrderService.start(deps({ ...DEFAULT_SNAPSHOT_LIMITS, maxAgeMs: 1_000, maxReads: 3 }));
+    service = closeAfterTest(await OrderService.start(deps({ ...DEFAULT_SNAPSHOT_LIMITS, maxAgeMs: 1_000, maxReads: 3 })));
     app = createApp(service, { maxBodyBytes: 16 * 1024 });
     delegate(alice.wallet, solAsset, BIG, BIG);
     let reads = 0;
@@ -359,14 +364,14 @@ describe("snapshot age", () => {
 
 describe("the sweep reads the chain outside the global lock too", () => {
   function sweeper() {
-    return new Sweeper({
+    return closeAfterTest(new Sweeper({
       service,
       delegations: { "solana-devnet": splDelegationReader(rpc, program) },
       maxRpcCalls: 200,
       clock,
       nowMs: () => nowMs,
       log: (event, data) => logs.push({ event, ...(data && { data }) }),
-    });
+    }));
   }
 
   it("a 5 s coverage read in the sweep does not delay matching", async () => {
@@ -430,7 +435,7 @@ describe("an unknown landing slot never under-counts the exposure (E4a3b)", () =
 
   /** The settlement worker as main.ts wires it: the ledger (with the landing slot) before the database. */
   function worker(adapter: SettlementAdapter, maxAttempts = 3): SettlementWorker {
-    return new SettlementWorker({
+    return closeAfterTest(new SettlementWorker({
       db: t.db,
       adapters: { "solana-devnet": adapter },
       niaraWallets: niaraWalletDirectory(rpc, { ttlMs: 0, nowMs: Date.now }),
@@ -447,7 +452,7 @@ describe("an unknown landing slot never under-counts the exposure (E4a3b)", () =
       backoffMaxMs: 1,
       deadlineMarginSecs: 60,
       log: (event, data) => logs.push({ event, ...(data && { data }) }),
-    });
+    }));
   }
 
   const events = (name: string) => logs.filter((l) => l.event === name).map((l) => l.data);
@@ -606,7 +611,7 @@ describe("the exposure read is atomic against a placement (E4a3b, Database.seria
    */
   async function takerAgainstAdmission(serialize: boolean) {
     const { db, gate } = gatedDb(serialize);
-    service = await OrderService.start({ ...deps(), db });
+    service = closeAfterTest(await OrderService.start({ ...deps(), db }));
     app = createApp(service, { maxBodyBytes: 16 * 1024 });
     delegate(alice.wallet, solAsset, BIG, 10_000_000n);
     delegate(bob.wallet, solUsdt, BIG, BIG);
@@ -642,7 +647,7 @@ describe("the exposure read is atomic against a placement (E4a3b, Database.seria
     // No aggregate check here: the taker's only transaction is its placement.
     const { db, gate } = gatedDb(true);
     const { delegations: _, ...noAggregate } = deps();
-    service = await OrderService.start({ ...noAggregate, db });
+    service = closeAfterTest(await OrderService.start({ ...noAggregate, db }));
     app = createApp(service, { maxBodyBytes: 16 * 1024 });
     // Alice's approval covers exactly her two resting 5M sells.
     delegate(alice.wallet, solAsset, 10_000_000n, 10_000_000n);

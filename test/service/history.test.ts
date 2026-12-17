@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { addSettledQuantity, asServiceRole, loadMatches } from "../../src/db/repository.ts";
 import { setMatchStatus, writeSettlement } from "../../src/db/settlements.ts";
 import { randomMatchId } from "../../src/engine/random-id.ts";
@@ -23,6 +23,7 @@ import {
   type EvmSigner,
   type SolanaSigner,
 } from "../intents/fixtures.ts";
+import { closeAfterTest, closeStarted } from "../helpers/teardown.ts";
 
 /**
  * The site's read endpoints (wallet orders, one order, wallet matches, market trades,
@@ -92,6 +93,10 @@ async function settle(matchId: string, txHash: string): Promise<void> {
   });
 }
 
+// E4a3c: whatever a test started is closed, and its in-flight work drained, before
+// the next test resets the database (test/helpers/teardown.ts).
+afterEach(closeStarted);
+
 beforeAll(async () => {
   t = await startPglite();
   alice = await solanaSigner();
@@ -122,7 +127,7 @@ beforeEach(async () => {
      ('base-sepolia', $3, 'TEST-ISSUER', 'equity', 'approved', true, repeat('cd', 32), 18, $4)`,
     [SOL_ASSET, SOL_LOT.toString(), EVM_ASSET.toLowerCase(), (10n ** 18n).toString()],
   );
-  service = await OrderService.start(deps());
+  service = closeAfterTest(await OrderService.start(deps()));
   app = createApp(service, { maxBodyBytes: 4096 });
 });
 
@@ -249,7 +254,7 @@ describe("GET /v1/orders/:id (one order's current state)", () => {
     const order = (await submit(alice, intent)).body.order;
     const cancel = cancelOf(intent);
     await post("/v1/orders/cancel", { cancel, signature: await alice.signCancel(cancel) });
-    service = await OrderService.start(deps());
+    service = closeAfterTest(await OrderService.start(deps()));
     app = createApp(service, { maxBodyBytes: 4096 });
     expect((await get(`/v1/orders/${order.id}`)).body.order).toMatchObject({ status: "cancelled", cancelReason: "by_wallet" });
   });
@@ -398,7 +403,7 @@ describe("GET /v1/markets (chains and their markets)", () => {
   });
 
   async function start(settlementChains?: () => readonly ("solana-devnet" | "base-sepolia")[]) {
-    service = await OrderService.start({ ...deps(), ...(settlementChains ? { settlementChains } : {}) });
+    service = closeAfterTest(await OrderService.start({ ...deps(), ...(settlementChains ? { settlementChains } : {}) }));
     app = createApp(service, { maxBodyBytes: 4096 });
   }
 

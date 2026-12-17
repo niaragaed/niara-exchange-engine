@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { Keypair } from "@solana/web3.js";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { loadOrder } from "../../src/db/repository.ts";
 import { randomMatchId } from "../../src/engine/random-id.ts";
 import { webauthnIntentChallenge } from "../../src/intents/solana.ts";
@@ -14,6 +14,7 @@ import { DAY, SOL_ASSET, SOL_PROGRAM, SOL_USDT, solanaIntent, solanaSigner, type
 import { testPasskey, type TestPasskey } from "../intents/passkey.ts";
 import { mockRpc, type MockRpc } from "../solana/mock-rpc.ts";
 import { setWallet, testWallet, walletAccount, type TestWallet } from "../solana/niara-wallet-data.ts";
+import { closeAfterTest, closeStarted } from "../helpers/teardown.ts";
 
 /**
  * `POST /v1/wallets/:wallet/passkeys/recheck` (W6 on request): a Niara Wallet user's
@@ -79,6 +80,10 @@ async function recheck(w: string, headers: Record<string, string> = {}): Promise
   return { status: res.status, body: await res.json(), headers: res.headers };
 }
 
+// E4a3c: whatever a test started is closed, and its in-flight work drained, before
+// the next test resets the database (test/helpers/teardown.ts).
+afterEach(closeStarted);
+
 beforeAll(async () => {
   t = await startPglite();
   phone = testPasskey();
@@ -107,7 +112,7 @@ beforeEach(async () => {
      values ('solana-devnet', $1, 'TEST-ISSUER', 'equity', 'approved', true, repeat('ab', 32), 6, $2)`,
     [SOL_ASSET, SOL_LOT.toString()],
   );
-  service = await OrderService.start(deps());
+  service = closeAfterTest(await OrderService.start(deps()));
   app = createApp(service, edge());
 });
 

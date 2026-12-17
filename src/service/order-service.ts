@@ -50,6 +50,7 @@ import {
   type SnapshotLimits,
 } from "./coverage-snapshot.ts";
 import { persistEvents, persistPlacement, persistReversal } from "./persist.ts";
+import { InFlight } from "./in-flight.ts";
 import { rebuildEngine } from "./rebuild.ts";
 
 /**
@@ -448,7 +449,38 @@ function admissionStatus(reason: string): number {
   return reason === "bad_signature" || reason === "webauthn_rejected" ? 401 : 422;
 }
 
+/** Thrown inside a transaction that started after `close`: rolled back, not fatal. */
+const STOPPING = Symbol("stopping");
+
+/**
+ * The public async operations, counted in flight so that `close` can wait for them
+ * (E4a3c). A new public async method belongs here.
+ */
+const TRACKED = [
+  "recheckPasskeys",
+  "cancelOrphanedPasskeyOrders",
+  "passkeySignedOrders",
+  "restingOrders",
+  "staleUncovered",
+  "recordSettled",
+  "unsettledOf",
+  "markStale",
+  "submitOrder",
+  "cancelOrder",
+  "book",
+  "failMatch",
+  "settlementStatus",
+  "walletOrders",
+  "orderStatus",
+  "walletMatches",
+  "trades",
+  "sweepExpired",
+  "refreshMarkets",
+] as const satisfies readonly (keyof OrderService)[];
+
 export class OrderService {
+  /** Every public async operation while it runs; `close` waits for them (E4a3c). */
+  private readonly inFlight = new InFlight("order service");
   /** The global lock: book mutations and their writes only (never a chain read). */
   private readonly mutex = new Mutex();
   /** Per (chain, wallet, mint): the aggregate check of an order or of the sweep. */
@@ -470,6 +502,24 @@ export class OrderService {
     this.limits = deps.snapshotLimits ?? DEFAULT_SNAPSHOT_LIMITS;
     this.nowMs = deps.nowMs ?? Date.now;
     this.ledger = deps.settlementLedger ?? new SettlementLedger({ retainMs: 10 * this.limits.maxAgeMs, nowMs: this.nowMs });
+    for (const name of TRACKED) {
+      const original = this[name] as unknown as (...args: unknown[]) => Promise<unknown>;
+      Object.defineProperty(this, name, {
+        value: (...args: unknown[]) => this.inFlight.run(name, () => original.apply(this, args)),
+      });
+    }
+  }
+
+  /**
+   * Stops the service: refuses new operations (`ClosedError`), then waits at most
+   * `timeoutMs` for the running ones, and throws `DrainTimeoutError` (naming them) if they
+   * are still running then. From the call on, no transaction starts: an operation that
+   * reaches its write after `close` gets 503 `stopping` and writes nothing, so the
+   * database can be closed or reset under it. Does not release the instance lock: that
+   * goes with the database session.
+   */
+  close(timeoutMs: number): Promise<void> {
+    return this.inFlight.close(timeoutMs);
   }
 
   /**
@@ -516,9 +566,17 @@ export class OrderService {
   /** One service_role transaction (caller holds the mutex); any failure is fatal. Engine mutations go inside `fn`. */
   private async inTransaction(fn: (tx: Queryable) => Promise<Reply>): Promise<Reply> {
     if (this.failed) return error(503, "unavailable", "the service stopped after a database failure");
+    const stopping = error(503, "stopping", "the service is stopping; nothing was written");
+    if (this.inFlight.closed) return stopping;
     try {
-      return await asServiceRole(this.deps.db, fn);
+      return await asServiceRole(this.deps.db, async (tx) => {
+        // Checked again once the transaction holds the connection: `close` may have been
+        // called while this waited for it. Thrown, so the transaction rolls back.
+        if (this.inFlight.closed) throw STOPPING;
+        return fn(tx);
+      });
     } catch (e) {
+      if (e === STOPPING) return stopping;
       this.failed = true;
       this.deps.log?.("fatal", { error: e instanceof Error ? e.message : String(e) });
       this.deps.onFatal(e);
