@@ -11,6 +11,14 @@ export interface Queryable {
 }
 
 export interface Database extends Queryable {
+  /**
+   * The implementation runs every query and every transaction one at a time, on one
+   * connection: a `query` or `transaction` called while a transaction is open waits until
+   * that transaction has committed or rolled back, and never sees it half done. The order
+   * service's exposure check depends on it (`OrderService` refuses a Database without
+   * this marker): the invariant is in src/service/coverage-snapshot.ts.
+   */
+  readonly serialized: true;
   /** Runs `fn` in one transaction: COMMIT when it resolves, ROLLBACK when it throws. */
   transaction<T>(fn: (tx: Queryable) => Promise<T>): Promise<T>;
   close(): Promise<void>;

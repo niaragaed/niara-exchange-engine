@@ -290,6 +290,29 @@ describe("single-instance advisory lock", () => {
   });
 });
 
+describe("PGlite, the tests' database, is serialized too", () => {
+  it("a standalone query called while a transaction is open waits until it commits", async () => {
+    expect(t.db.serialized).toBe(true);
+    const log: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const tx = t.db.transaction(async (q) => {
+      await q.query("select 1");
+      log.push("t1");
+      await gate;
+      await q.query("select 2");
+      log.push("t2");
+    });
+    while (!log.includes("t1")) await new Promise((r) => setTimeout(r, 1));
+    const outside = t.db.query("select 3").then(() => log.push("outside"));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(log).toEqual(["t1"]); // the outside query waits for the open transaction
+    release();
+    await Promise.all([tx, outside]);
+    expect(log).toEqual(["t1", "t2", "outside"]);
+  });
+});
+
 describe("pg adapter (fake client, no server)", () => {
   function fakeClient(failOn?: string) {
     const log: string[] = [];
@@ -317,8 +340,9 @@ describe("pg adapter (fake client, no server)", () => {
     expect(bad.log).toEqual(["begin", "b", "rollback"]);
   });
 
-  it("never interleaves a query into a running transaction", async () => {
+  it("never interleaves a query into a running transaction (serialized: true)", async () => {
     const { log, db } = fakeClient();
+    expect(db.serialized).toBe(true);
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
     const tx = db.transaction(async (q) => {

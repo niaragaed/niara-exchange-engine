@@ -44,6 +44,9 @@ export function pgliteDatabase(pglite: PGlite): Database {
     },
   });
   return {
+    // PGlite runs a standalone query under the same lock as a transaction: a query called
+    // while a transaction is open waits for it (test/db/repository.test.ts checks this).
+    serialized: true,
     ...wrap(pglite),
     transaction: (fn) => pglite.transaction((tx) => fn(wrap(tx))),
     // Each test file closes its own PGlite in afterAll.

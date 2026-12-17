@@ -184,6 +184,21 @@ export class ServiceRoleError extends Error {
   }
 }
 
+export class UnserializedDatabaseError extends Error {
+  constructor() {
+    super(
+      "the Database does not declare serialized: true (every query and transaction one at a time, on one connection); " +
+        "the exposure check is atomic only on such a database: see src/service/coverage-snapshot.ts. Refusing to start",
+    );
+    this.name = "UnserializedDatabaseError";
+  }
+}
+
+/** Throws unless `db` declares that it serializes every query and transaction (coverage-snapshot.ts). */
+function requireSerialized(db: Database): void {
+  if ((db as { serialized?: unknown }).serialized !== true) throw new UnserializedDatabaseError();
+}
+
 class Mutex {
   private tail: Promise<unknown> = Promise.resolve();
   run<T>(fn: () => Promise<T>): Promise<T> {
@@ -448,6 +463,7 @@ export class OrderService {
 
   // No parameter properties: Node runs this file with type stripping only.
   private constructor(deps: OrderServiceDeps, engine: MatchingEngine, catalog: Catalog) {
+    requireSerialized(deps.db);
     this.deps = deps;
     this.engine = engine;
     this.catalog = catalog;
@@ -462,6 +478,8 @@ export class OrderService {
    * engine from the database.
    */
   static async start(deps: OrderServiceDeps): Promise<OrderService> {
+    // Before the lock and the rebuild: the constructor would refuse it anyway.
+    requireSerialized(deps.db);
     if (!(await checkServiceRole(deps.db))) throw new ServiceRoleError();
     const missing = await missingMigrations(deps.db);
     if (missing.length > 0) throw new SchemaNotReadyError(missing);
@@ -486,12 +504,16 @@ export class OrderService {
     return this.engine.exportState();
   }
 
-  /** Runs `fn` under the mutex and in one service_role transaction; any failure is fatal. */
+  /**
+   * Runs `fn` under the mutex and in one service_role transaction; any failure is fatal.
+   * Every engine mutation runs inside `fn` here or in `inTransaction`, never outside one:
+   * the exposure read depends on it (coverage-snapshot.ts, "Atomicity").
+   */
   private async exclusive(fn: (tx: Queryable) => Promise<Reply>): Promise<Reply> {
     return this.mutex.run(() => this.inTransaction(fn));
   }
 
-  /** One service_role transaction (caller holds the mutex); any failure is fatal. */
+  /** One service_role transaction (caller holds the mutex); any failure is fatal. Engine mutations go inside `fn`. */
   private async inTransaction(fn: (tx: Queryable) => Promise<Reply>): Promise<Reply> {
     if (this.failed) return error(503, "unavailable", "the service stopped after a database failure");
     try {
@@ -546,15 +568,34 @@ export class OrderService {
   /**
    * What a wallet's live orders (engine: open and partially filled, still matchable at
    * `now`) and unsettled match legs (database: `pending`, `settling`) on (chain, mint) may
-   * still pull, together. Caller holds the (chain, wallet, mint) lock.
+   * still pull, together. Caller holds the (chain, wallet, mint) lock, and `tx` must be a
+   * transaction of the serialized database, so the engine read below and the database
+   * read are one atomic view against every placement (coverage-snapshot.ts, "Atomicity").
    */
   private async committed(tx: Queryable, chain: ChainId, wallet: string, mint: string, now: number): Promise<bigint> {
-    const resting = this.engine
+    const { orders, unsettled } = await this.exposure(tx, chain, wallet, mint, now);
+    return orders.reduce((sum, o) => sum + o.need, 0n) + unsettled;
+  }
+
+  /**
+   * The exposure's two parts, read atomically inside `tx` (coverage-snapshot.ts,
+   * "Atomicity"): the wallet's resting orders on the mint with their needs (engine, a
+   * synchronous read made while `tx` holds the database), and its unsettled legs.
+   */
+  private async exposure(
+    tx: Queryable,
+    chain: ChainId,
+    wallet: string,
+    mint: string,
+    now: number,
+  ): Promise<{ orders: { id: string; seq: number; need: bigint }[]; unsettled: bigint }> {
+    const orders = this.engine
       .restingOrdersOf(chain, wallet, now)
-      .map(orderNeed)
-      .filter((n) => n.mint === mint)
-      .reduce((sum, n) => sum + n.amount, 0n);
-    return resting + (await unsettledPulls(tx, chain, wallet, mint, this.catalog.dbAsset(chain, mint) ?? mint));
+      .map((o) => ({ id: o.id, seq: o.seq, need: orderNeed(o) }))
+      .filter((o) => o.need.mint === mint)
+      .map((o) => ({ id: o.id, seq: o.seq, need: o.need.amount }));
+    const unsettled = await unsettledPulls(tx, chain, wallet, mint, this.catalog.dbAsset(chain, mint) ?? mint);
+    return { orders, unsettled };
   }
 
   /**
@@ -780,12 +821,14 @@ export class OrderService {
 
   /**
    * The sweep's coverage check of one (chain, wallet, mint) (spec §3.5, E4a2), against a
-   * snapshot read outside every lock (E4a3). Under the key's lock: if a settlement of it
-   * was recorded during the read, or the snapshot is too old, nothing changes (`skipped`;
-   * the next run reads again). Otherwise the resting orders on the mint (engine, now) and
-   * the unsettled match legs (database) must fit min(delegated, balance), and an expiring
-   * approval must not have expired; if not, orders become `stale` from the NEWEST to the
-   * OLDEST until the rest fits (global lock, one transaction).
+   * snapshot read outside every lock (E4a3). Under the key's lock, the exposure is read
+   * as admission reads it: the resting orders on the mint (engine, now) and the unsettled
+   * match legs (database) atomically, in one transaction (coverage-snapshot.ts,
+   * "Atomicity"); then, as at admission, if a settlement of the key was recorded since the
+   * snapshot's mark or the snapshot is too old, nothing changes (`skipped`; the next run
+   * reads again). Otherwise the exposure must fit min(delegated, balance), and an
+   * expiring approval must not have expired; if not, orders become `stale` from the
+   * NEWEST to the OLDEST until the rest fits (global lock, one transaction).
    */
   async staleUncovered(
     g: { chain: ChainId; wallet: string; mint: string },
@@ -793,15 +836,12 @@ export class OrderService {
   ): Promise<CoverageVerdict> {
     return this.keyLocks.run(exposureKey(g.chain, g.wallet, g.mint), async () => {
       if (snap.read.slot !== undefined) this.ledger.observe(g.chain, snap.read.slot);
+      const now = this.deps.clock();
+      const { orders, unsettled } = await asServiceRole(this.deps.db, (tx) => this.exposure(tx, g.chain, g.wallet, g.mint, now));
+      // After the exposure, as at admission: a settlement the database no longer counts
+      // was recorded in the ledger before it was written, so it is seen here.
       const skipped = this.snapshotUnusable(g.chain, g.wallet, g.mint, snap);
       if (skipped !== null) return { staled: [], why: "", skipped };
-      const now = this.deps.clock();
-      const orders = this.engine
-        .restingOrdersOf(g.chain, g.wallet, now)
-        .map((o) => ({ id: o.id, seq: o.seq, need: orderNeed(o) }))
-        .filter((o) => o.need.mint === g.mint)
-        .map((o) => ({ id: o.id, seq: o.seq, need: o.need.amount }));
-      const unsettled = await this.unsettledOf(g.chain, g.wallet, g.mint);
       const read = snap.read;
       let available: bigint;
       let why: string;

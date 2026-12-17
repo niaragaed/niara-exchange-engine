@@ -9,7 +9,8 @@ import type { Database, Queryable } from "./database.ts";
  * One connection on purpose: the single-instance advisory lock (`repository.ts`) is a
  * session lock, so it lives exactly as long as this connection. If the connection is
  * lost, the lock is gone too, and `onLost` must stop the process (another instance may
- * take over). Calls are queued, so a transaction never interleaves with another query.
+ * take over). Calls are queued, so a transaction never interleaves with another query
+ * (`serialized: true`, which the order service requires: src/service/coverage-snapshot.ts).
  *
  * Use a direct or session-mode connection string (Supabase port 5432), never the
  * transaction pooler (port 6543): a pooled connection would not keep the session lock.
@@ -53,6 +54,7 @@ export function pgDatabase(client: PgClientLike): Database {
       (await client.query(sql, [...params])) as { rows: T[] },
   };
   return {
+    serialized: true,
     query: (sql, params) => serial(() => raw.query(sql, params)),
     transaction: (fn) =>
       serial(async () => {

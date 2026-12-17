@@ -40,6 +40,40 @@ import { canonicalAddress } from "./catalog.ts";
  * than `maxAgeMs`, is read again too. After a bounded number of reads the order is
  * refused (503 chain_unavailable); nothing is ever admitted on a snapshot that failed
  * these checks.
+ *
+ * Atomicity of the exposure read (E4a3b). The exposure has two halves: the wallet's
+ * resting orders (the engine, in memory) and its unsettled match legs (the database).
+ * `OrderService.committed` reads the engine synchronously and the database with an
+ * awaited query, WITHOUT the global mutex, so a placement can run while it reads. A fill
+ * moves a need from one half to the other: the engine changes first (`engine.place`),
+ * the match row is written after. Read between the two, the need would be in neither
+ * half: an under-count. Two properties together rule that out:
+ *
+ * 1. The database is serialized (`Database.serialized`, required by the OrderService
+ *    constructor): one connection, and a query or transaction called while another
+ *    transaction is open waits until that one has committed or rolled back
+ *    (src/db/pg.ts queues every call; PGlite in the tests locks the same way).
+ * 2. Every engine mutation runs inside a transaction callback (`exclusive` or
+ *    `inTransaction` in order-service.ts), together with the writes of its outcome; and
+ *    the exposure is read inside a transaction callback too (`committed` runs in
+ *    `asServiceRole`; so does the sweep's read in `staleUncovered`).
+ *
+ * So the exposure read and a mutation each hold the connection from start to end, and
+ * one runs wholly before the other. A mutation either committed before the read began
+ * (the engine and the rows both show it) or starts after the read ended (neither does).
+ * Either way each need is counted once. An engine read outside a transaction, a
+ * database that runs queries concurrently (a pool, or the transaction pooler), or an
+ * engine call made before `inTransaction` would break this.
+ *
+ * The mutations, all inside `exclusive` / `inTransaction`: placement (`placeChecked`:
+ * stale makers out, `place`), cancellation (`cancelOrder`), `markStale` (the sweep's
+ * coverage verdicts), expiry (`sweepExpired`), the W6 cancellations
+ * (`cancelRemovedPasskeyOrders` at admission, `cancelOrphanedPasskeyOrders` for the
+ * re-check endpoint and the sweep, the passkey cancels in `failMatch`), match reversal
+ * (`failMatch`), and market updates (`refreshMarkets`). The rebuild (`rebuildEngine`)
+ * reads the database in one transaction and fills a new engine before any `OrderService`
+ * exists, so nothing can read the exposure while it runs. docs/decisions.md has the
+ * same list.
  */
 
 /** Serializes async work per key; different keys never wait on each other. */

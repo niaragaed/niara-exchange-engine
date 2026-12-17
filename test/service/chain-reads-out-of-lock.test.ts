@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { PublicKey } from "@solana/web3.js";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Database, Queryable } from "../../src/db/database.ts";
 import { addSettledQuantity, asServiceRole, loadOrder } from "../../src/db/repository.ts";
 import { setMatchStatus, writeSettlement } from "../../src/db/settlements.ts";
 import { randomMatchId } from "../../src/engine/random-id.ts";
@@ -10,7 +11,7 @@ import { TOKEN_2022_PROGRAM_ID, associatedTokenAddress, pdas } from "../../src/s
 import { splDelegationReader } from "../../src/solana/coverage.ts";
 import { DEFAULT_SNAPSHOT_LIMITS, KeyedMutex, SettlementLedger, type SnapshotLimits } from "../../src/service/coverage-snapshot.ts";
 import { createApp } from "../../src/service/http.ts";
-import { OrderService, type OrderServiceDeps } from "../../src/service/order-service.ts";
+import { OrderService, UnserializedDatabaseError, type OrderServiceDeps } from "../../src/service/order-service.ts";
 import { Sweeper } from "../../src/worker/sweep.ts";
 import { SettlementWorker } from "../../src/worker/worker.ts";
 import type { SettlementAdapter } from "../../src/adapters/settlement-adapter.ts";
@@ -538,6 +539,148 @@ describe("an unknown landing slot never under-counts the exposure (E4a3b)", () =
     const r = await submit(alice, sell(alice, { quantity: 8n * SOL_LOT }));
     expect(r).toMatchObject({ status: 422, body: { error: "balance_too_low" } });
     expect(service.state().orders.filter((o) => o.wallet === alice.wallet && o.status === "open")).toHaveLength(0);
+  });
+});
+
+describe("the exposure read is atomic against a placement (E4a3b, Database.serialized)", () => {
+  it("refuses a Database that does not declare serialized: true, pointing to the invariant", async () => {
+    const { serialized: _, ...unmarked } = t.db;
+    const start = OrderService.start({ ...deps(), db: unmarked as unknown as Database });
+    await expect(start).rejects.toThrow(UnserializedDatabaseError);
+    await expect(start).rejects.toThrow(/src\/service\/coverage-snapshot\.ts/);
+  });
+
+  /**
+   * `t.db` with a gate on the first `insert into public.orders` after `arm()`: the
+   * taker's placement then waits, after `engine.place` and before its rows are written,
+   * until `release()`. `serialize: false` is the control: a transaction's statements run
+   * one by one as autocommit queries, so another query can run between them (a pool, the
+   * transaction pooler); it still claims `serialized: true`, to get past the guard.
+   */
+  function gatedDb(serialize: boolean) {
+    let armed = false;
+    let reached!: () => void;
+    let release!: () => void;
+    const gate = {
+      transactions: 0,
+      reached: Promise.resolve(),
+      opened: Promise.resolve(),
+      arm() {
+        armed = true;
+        gate.reached = new Promise<void>((r) => (reached = r));
+        gate.opened = new Promise<void>((r) => (release = r));
+      },
+      release: () => release(),
+    };
+    const gated = (q: Queryable): Queryable => ({
+      query: async (sql, params) => {
+        if (armed && sql.includes("insert into public.orders")) {
+          armed = false;
+          reached();
+          await gate.opened;
+        }
+        if (!serialize && sql.startsWith("set local role")) return { rows: [] }; // no transaction block to scope it
+        return q.query(sql, params);
+      },
+    });
+    const db: Database = {
+      serialized: true,
+      query: t.db.query,
+      transaction: (fn) => {
+        gate.transactions += 1;
+        return serialize ? t.db.transaction((tx) => fn(gated(tx))) : fn(gated({ query: t.db.query }));
+      },
+      close: async () => undefined,
+    };
+    return { db, gate };
+  }
+
+  type Exposure = { committed(tx: unknown, chain: string, wallet: string, mint: string, now: number): Promise<bigint> };
+
+  /**
+   * Alice rests a 5M sell; her approval covers 10M. Bob's buy fills it; while bob's
+   * placement is paused between `engine.place` and its writes, alice submits a 6M sell.
+   * Alice's true exposure on the asset is 5M throughout (resting, then an unsettled leg),
+   * so 5M + 6M > 10M must be refused. Returns both replies and every exposure that
+   * `committed()` computed for alice's asset meanwhile.
+   */
+  async function takerAgainstAdmission(serialize: boolean) {
+    const { db, gate } = gatedDb(serialize);
+    service = await OrderService.start({ ...deps(), db });
+    app = createApp(service, { maxBodyBytes: 16 * 1024 });
+    delegate(alice.wallet, solAsset, BIG, 10_000_000n);
+    delegate(bob.wallet, solUsdt, BIG, BIG);
+    expect((await submit(alice, sell(alice))).status).toBe(201);
+    const spy = vi.spyOn(service as unknown as Exposure, "committed");
+
+    gate.arm();
+    const taker = submit(bob, buy(bob));
+    await gate.reached; // bob's order is matched in the engine; its rows are not written yet
+    const before = gate.transactions;
+    const admission = submit(alice, sell(alice, { quantity: 6n * SOL_LOT, limitPrice: 26_000_000n }));
+    while (gate.transactions === before) await sleep(1); // alice's exposure read has asked for the database
+    await sleep(30);
+    gate.release();
+    const [takerReply, admissionReply] = await Promise.all([taker, admission]);
+    const exposures = await Promise.all(
+      spy.mock.calls.flatMap((c, i) => (c[2] === alice.wallet && c[3] === SOL_ASSET ? [spy.mock.results[i]!.value as Promise<bigint>] : [])),
+    );
+    return { takerReply, admissionReply, exposures };
+  }
+
+  it("a taker's placement against a same-wallet admission: the exposure never drops below the true value", async () => {
+    const { takerReply, admissionReply, exposures } = await takerAgainstAdmission(true);
+    expect(takerReply.status).toBe(201);
+    expect(takerReply.body.matches).toHaveLength(1);
+    expect(exposures.length).toBeGreaterThan(0);
+    for (const e of exposures) expect(e).toBeGreaterThanOrEqual(5_000_000n);
+    expect(admissionReply).toMatchObject({ status: 422, body: { error: "allowance_exceeded" } });
+    expect(fatal).toEqual([]);
+  });
+
+  it("the sweep reads the exposure atomically too: a placement queued before its read cannot be counted twice (no false stale)", async () => {
+    // No aggregate check here: the taker's only transaction is its placement.
+    const { db, gate } = gatedDb(true);
+    const { delegations: _, ...noAggregate } = deps();
+    service = await OrderService.start({ ...noAggregate, db });
+    app = createApp(service, { maxBodyBytes: 16 * 1024 });
+    // Alice's approval covers exactly her two resting 5M sells.
+    delegate(alice.wallet, solAsset, 10_000_000n, 10_000_000n);
+    delegate(bob.wallet, solUsdt, BIG, BIG);
+    expect((await submit(alice, sell(alice))).status).toBe(201);
+    const newest = (await submit(alice, sell(alice, { limitPrice: 26_000_000n }))).body.order;
+    const mark = service.coverageMark("solana-devnet");
+    const read = await splDelegationReader(rpc, program).read(alice.wallet, SOL_ASSET);
+
+    // Another transaction holds the database; bob's placement queues behind it, its
+    // engine.place not run yet. Then the sweep checks alice's asset.
+    let unblock!: () => void;
+    let holding = false;
+    const blocker = t.db.transaction(async () => {
+      holding = true;
+      await new Promise<void>((r) => (unblock = r));
+    });
+    while (!holding) await sleep(1);
+    const before = gate.transactions;
+    const taker = submit(bob, buy(bob)); // fills alice's 25 sell (5M moves to an unsettled leg)
+    while (gate.transactions === before) await sleep(1);
+    const verdict = service.staleUncovered({ chain: "solana-devnet", wallet: alice.wallet, mint: SOL_ASSET }, { read, mark, readAtMs: nowMs });
+    await sleep(20);
+    unblock();
+    await blocker;
+    expect((await taker).body.matches).toHaveLength(1);
+    // True exposure: the 26 sell (5M) + the unsettled leg (5M) = 10M, covered. Counting
+    // the filled order from before the placement and its leg after it made 15M and
+    // staled the newest order.
+    expect(await verdict).toMatchObject({ staled: [] });
+    expect((await loadOrder(t.db, newest.id))!.status).toBe("open");
+  });
+
+  it("control: on a database that lets a query run inside a placement, the same interleaving under-counts (what the marker guards against)", async () => {
+    const { takerReply, admissionReply, exposures } = await takerAgainstAdmission(false);
+    expect(takerReply.status).toBe(201);
+    expect(exposures).toContain(0n); // the need was in neither half
+    expect(admissionReply.status).toBe(201); // admitted beyond the 10M approval
   });
 });
 

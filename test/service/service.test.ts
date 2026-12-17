@@ -388,6 +388,7 @@ describe("restart and failure", () => {
 
 describe("single instance", () => {
   const stub = (answers: { locked: boolean; member: boolean }): Database => ({
+    serialized: true,
     query: async <T>(sql: string) => {
       if (sql.includes("pg_try_advisory_lock")) return { rows: [{ locked: answers.locked }] as T[] };
       if (sql.includes("pg_has_role")) return { rows: [{ ok: answers.member }] as T[] };

@@ -269,6 +269,34 @@ change with v2.
   or `SNAPSHOT_MAX_AGE_SECS`; after 3 reads the order is refused (503
   `chain_unavailable`). The sweep uses the same snapshot check
   (`src/service/coverage-snapshot.ts`).
+- **The exposure read is atomic, and the database must say it serializes
+  (E4a3b).** An admission's exposure has two halves: resting orders (the
+  in-memory engine) and unsettled legs (the database). `committed()` reads
+  both without the global mutex. A fill moves a need from the first half to
+  the second, so a read made between `engine.place` and the match row's
+  commit would count it in neither. That cannot happen because (1) the
+  database serializes: one connection, and a query or transaction called
+  while a transaction is open waits for it (`pg.ts` queues every call;
+  PGlite in the tests takes the same lock for a query as for a transaction);
+  and (2) every engine mutation runs inside a transaction callback
+  (`exclusive` / `inTransaction`) with its writes, and the exposure is read
+  inside one too. A mutation and an exposure read therefore never overlap.
+  (1) is now explicit: `Database.serialized: true` (pgDatabase, the PGlite
+  test database), and `OrderService` refuses a database without it
+  (`UnserializedDatabaseError`, pointing to
+  `src/service/coverage-snapshot.ts`). Audited mutation paths, all inside a
+  transaction callback: placement (`placeChecked`: stale makers, then
+  `place`), cancellation (`cancelOrder`), `markStale` (the sweep's verdicts),
+  expiry (`sweepExpired`), the W6 cancellations (at admission, the re-check
+  endpoint, the sweep, `failMatch`), match reversal (`failMatch`), market
+  updates (`refreshMarkets`). The rebuild reads in one transaction and fills
+  a new engine before the service exists. The audit found one read that did
+  not follow the rule: the sweep's `staleUncovered` read the engine outside
+  any transaction, then the database. A placement queued ahead of that read
+  could run in between, so the same 5M counted as a resting order and as its
+  unsettled leg, and an innocent order was staled. It now reads both halves
+  in one transaction, like admission, and checks the snapshot after that read
+  (as admission does).
 - **An unknown landing slot is never replaced (E4a3b).** The ledger takes a
   settlement only at its real landing slot (Solana: `getSignatureStatuses`
   with `searchTransactionHistory`; EVM: the receipt's block). The E4a3 code
