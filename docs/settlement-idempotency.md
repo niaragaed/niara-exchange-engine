@@ -126,7 +126,80 @@ duplicated": lands late, expires, RPC error and restart, no expiry while in flig
 race), `test/adapters/solana-adapter.test.ts` ("Solana attempt state"),
 `test/evm/evm-adapter.test.ts` ("EVM attempt state").
 
-## 4. Tracing: one `settlement_attempt` log line per step
+## 4. Killed while sending: the id is recorded before the broadcast (E4a3d)
+
+A SIGKILL (a shutdown drain past its bound, a crash, an OOM kill) can hit the process
+while a settlement transaction is being handed to the chain.
+
+**Before E4a3d:** the worker wrote `settling` with `tx_hash = null`, the adapter
+broadcast, and only then did `onSent` write the id (Solana: `send`, then `onSent`;
+EVM: `sendRawTransaction`, then `onSent`). A kill between the broadcast and that write
+left `tx_hash = null`. The next start reads `lastAttempt` only from a `submitted` row
+with a hash (`src/db/settlements.ts:99-102`), so it had nothing to resolve:
+- If the transaction had already landed, step 1 (`findSettlement`) found it, and the
+  match was recorded correctly.
+- If it was still in flight, the new worker **sent a second transaction**. The chain
+  allows only one settlement, so the loser fails, but it costs a fee.
+
+`test/worker/restart-after-kill.test.ts` reproduced this on both chains before the fix.
+
+**Now:** the transaction's id is fixed once it is signed, so the adapters hand it to the
+worker **before** the broadcast (`SettleHooks.onSigned`), and the worker writes it
+(`submitted`, `tx_hash`, `src/worker/worker.ts:313`). If that write fails, nothing is
+broadcast. How the next start finds the match and its transaction:
+
+1. `nextMatchToSettle` (`src/db/settlements.ts:44`) returns the oldest `pending` or
+   `settling` match, with `lastAttempt = { txHash, sentAt }` (sentAt: the row's
+   `updated_at`) (`:99-102`). The worker takes it as `previous` (`worker.ts:240`).
+2. Step 1, before anything else: `adapter.findSettlement` (`worker.ts:251`). If the
+   match is settled on-chain, it is confirmed with the transaction that settled it.
+3. Step 2: `attemptState(previous)` (`worker.ts:256-258`). `landed`: confirmed with that
+   id. `pending`: no new send, no failure; after `maxAttempts` rounds the match is left
+   `settling` with its id for the next poll (`worker.ts:427-432`). `failed`: it can never
+   land, so a new attempt may be sent.
+4. `confirm` (`worker.ts:501`) first records the landing slot through `onSettled`
+   (`worker.ts:504`; `main.ts:163` reads the Solana signature status slot, `main.ts:169`
+   the EVM receipt's block number), then writes `confirmed` with the id.
+
+Per chain:
+
+- **Solana.** The id is the transaction's first signature, base58
+  (`solana-adapter.ts:171`). It is recorded (`:173`) before `send` (`:174`).
+  `findSettlement` (`:112`) reads the `["settled", match_id]` record, then its oldest
+  successful signature (`settleTransactionOf`, `:202`). `attemptState` (`:119`) reads
+  the signature status with history. Without a status, and after a restart (its
+  `lastValidBlockHeight` unknown), the attempt is `pending` until it is
+  `SOLANA_UNKNOWN_ATTEMPT_MAX_AGE_SECS` (300 s, `:65`) old. Its blockhash has long
+  expired by then, so it can never land: a signature recorded but never broadcast costs
+  at most that wait.
+- **EVM.** The id is keccak256 of the signed bytes (`evm-adapter.ts:267`). It is
+  recorded (`:271`) before `sendRawTransaction` (`:272`). `findSettlement` (`:176`)
+  reads `settledMatches(matchId)` (`isSettled`, `:348`), then the transaction of the
+  match's `Settled` event (`settleTransactionOf`, `:355`). `attemptState` (`:181`):
+  - a receipt means landed or reverted;
+  - otherwise the attempt's nonce against the operator's mined nonce.
+  - If the node does not know the transaction and this process signed it, the same
+    signed bytes are sent again (`:197-201`): same hash, same nonce, never a second
+    transaction.
+  - After a restart the bytes are gone. A transaction unknown to the node is then
+    `pending` until `EVM_UNKNOWN_ATTEMPT_MAX_AGE_SECS` (600 s, `:80`) after it was
+    recorded, since it may never have been broadcast. Then it is `failed`. The new send
+    takes the operator's next free nonce, so it competes with the old transaction if
+    that one still exists somewhere, and the contract's replay guard settles any tie.
+
+The tests in `test/worker/restart-after-kill.test.ts`, per chain, use the real adapter
+over the mocked chain and the real worker on PGlite; the killed worker hangs in its
+send:
+- killed right after the broadcast, the transaction landing before the restart;
+- killed right after the broadcast, still in flight at the restart (no send; recorded
+  once it lands);
+- killed after recording but before the broadcast (no send while it could land, then
+  exactly one).
+
+Each ends with the match `settled` / `confirmed` with the transaction's id, the
+landing slot of that transaction, one transaction on the chain, and no failure.
+
+## 5. Tracing: one `settlement_attempt` log line per step
 
 Every step of every attempt logs one JSON line (`event: "settlement_attempt"`) with
 `matchId`, `chain`, `chainId` (CAIP-2), `attempt`, `txHash` (Solana signature / EVM hash,

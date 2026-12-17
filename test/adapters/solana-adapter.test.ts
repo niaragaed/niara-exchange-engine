@@ -1,3 +1,4 @@
+import { base58 } from "@scure/base";
 import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -34,9 +35,10 @@ describe("Solana settle transaction", () => {
     const adapter = await adapterFor(w);
     const match = w.match();
     const outcome = await adapter.settle(match);
-    expect(outcome).toEqual({ txHash: "TEST-SIG-1", alreadySettled: false });
-
     const tx = w.rpc.sent[0]!;
+    // The transaction's id: its first signature, base58 (E4a3d: known before the send).
+    expect(outcome).toEqual({ txHash: base58.encode(tx.signatures[0]!), alreadySettled: false });
+
     const ix = tx.message.compiledInstructions[0]!;
     const keys = tx.message.staticAccountKeys;
     expect(keys[ix.programIdIndex]!.equals(PROGRAM_ID)).toBe(true);
@@ -164,11 +166,17 @@ describe("Solana attempt state (before any resend)", () => {
     const w = world();
     const adapter = await adapterFor(w);
     const match = w.match();
-    w.rpc.confirmResults = [new Error("Signature TEST-SIG-1 has expired: block height exceeded.")];
-    const sent: string[] = [];
-    expect((await failure(adapter.settle(match, { onSent: async (h) => void sent.push(h) }))).kind).toBe("transient");
-    expect(sent).toEqual(["TEST-SIG-1"]); // reported before the confirmation
-    const attempt = { txHash: "TEST-SIG-1", sentAt: 0 };
+    w.rpc.confirmResults = [new Error("Signature has expired: block height exceeded.")];
+    const steps: string[] = [];
+    const settling = adapter.settle(match, {
+      onSigned: async (h) => void steps.push(`signed ${h} (sends so far: ${w.rpc.sent.length})`),
+      onSent: async (h) => void steps.push(`sent ${h}`),
+    });
+    expect((await failure(settling)).kind).toBe("transient");
+    const signature = base58.encode(w.rpc.sent[0]!.signatures[0]!);
+    // Recorded before the send (E4a3d), reported again after it, both before the confirmation.
+    expect(steps).toEqual([`signed ${signature} (sends so far: 0)`, `sent ${signature}`]);
+    const attempt = { txHash: signature, sentAt: 0 };
     w.rpc.finalizedHeight = 1000; // = lastValidBlockHeight: a leader may still include it
     expect(await adapter.attemptState(match, attempt)).toMatchObject({ state: "pending" });
     w.rpc.finalizedHeight = 1001;

@@ -3,6 +3,7 @@ import {
   encodeFunctionData,
   getAddress,
   isAddressEqual,
+  keccak256,
   toEventSelector,
   type Address,
   type Hex,
@@ -38,15 +39,21 @@ import type { AttemptState, SentAttempt, SettleHooks, SettleOutcome, SettlementA
  * 3. Gas: the node's estimate x the chain's multiplier, refused above the chain's
  *    per-transaction cap; fees per the chain's pricing (EIP-1559, Tempo with its fee
  *    token, or legacy); the operator must be able to pay gas limit x max fee.
- * 4. The transaction is signed locally (the operator's key never leaves the process),
- *    sent once (its hash goes to the worker, `onSent`), and its receipt awaited. A
- *    timeout is transient; the next try starts at 1.
+ * 4. The transaction is signed locally (the operator's key never leaves the process).
+ *    Its hash (keccak256 of the signed bytes, fixed once signed) goes to the worker BEFORE
+ *    the broadcast (`onSigned`, E4a3d), so a kill during or after it leaves the hash
+ *    recorded. It is sent once and its receipt awaited. A timeout is transient; the next
+ *    try starts at 1.
  *
  * An attempt without a receipt is final (`failed`) only once the operator's MINED nonce
  * has passed the attempt's nonce: another transaction used that nonce, so this one can
- * never be mined. A transaction the node no longer knows is not final by itself (another
- * node may still hold it). A new send uses the pending nonce: while an unmined attempt
- * holds it, the new one competes for the same nonce and at most one can be mined.
+ * never be mined. A transaction the node does not know is not final by itself (another
+ * node may still hold it): if this process signed it, the same signed bytes are sent
+ * again (same hash, same nonce: never a second transaction). After a restart the bytes
+ * are gone; such a transaction is final only EVM_UNKNOWN_ATTEMPT_MAX_AGE_SECS after it
+ * was recorded (it may never have been broadcast). A new send uses the pending nonce:
+ * while an unmined attempt holds it, the new one competes for the same nonce and at most
+ * one can be mined. The contract's replay guard stays the real guarantee.
  *
  * `matchId` is the match UUID's 16 bytes (`bytes16`, as NiaraSettlement declares it).
  */
@@ -60,7 +67,17 @@ export interface EvmAdapterOptions {
   receiptPollMs?: number;
   /** Blocks per eth_getLogs query when looking for a Settled event. */
   logChunk?: bigint;
+  /** Unix seconds (tests pass their own). */
+  clock?: () => number;
 }
+
+/**
+ * A recorded transaction this process did not send (a restart) and that the node does
+ * not know: final only once it is this old (E4a3d). The worker records the hash before
+ * the broadcast, so the process may have died before the node ever got it; 10 minutes is
+ * far longer than a healthy broadcast takes to reach the node.
+ */
+export const EVM_UNKNOWN_ATTEMPT_MAX_AGE_SECS = 600;
 
 /** Tempo prices gas in attodollars (1e-18 USD); its fee tokens have 6 decimals. */
 const ATTODOLLARS_PER_FEE_UNIT = 10n ** 12n;
@@ -87,10 +104,13 @@ export class EvmSettlementAdapter implements SettlementAdapter {
   private readonly receiptTimeoutMs: number;
   private readonly receiptPollMs: number;
   private readonly logChunk: bigint;
+  private readonly clock: () => number;
   /** Transactions sent for a match whose outcome is not known yet. */
   private readonly inflight = new Map<string, Hex>();
-  /** The nonce of each transaction this process sent. */
+  /** The nonce of each transaction this process signed. */
   private readonly sentNonces = new Map<string, number>();
+  /** The signed bytes of each transaction this process signed and has not resolved. */
+  private readonly signed = new Map<string, Hex>();
 
   private constructor(o: EvmAdapterOptions) {
     this.client = o.client;
@@ -98,6 +118,7 @@ export class EvmSettlementAdapter implements SettlementAdapter {
     this.chain = o.settings.chain;
     this.operator = o.operator;
     this.receiptTimeoutMs = o.receiptTimeoutMs ?? 120_000;
+    this.clock = o.clock ?? (() => Math.floor(Date.now() / 1000));
     this.receiptPollMs = o.receiptPollMs ?? 2_000;
     this.logChunk = o.logChunk ?? 10_000n;
   }
@@ -168,16 +189,28 @@ export class EvmSettlementAdapter implements SettlementAdapter {
     };
     const receipt = await receiptOf();
     if (receipt) return fromReceipt(receipt);
-    let nonce = this.sentNonces.get(hash);
-    if (nonce === undefined) {
-      const tx = await this.call(() =>
-        this.client.getTransaction({ hash }).catch((e: unknown) => (e instanceof TransactionNotFoundError ? null : Promise.reject(e))),
-      );
-      if (tx) nonce = Number(tx.nonce);
+    const known = await this.call(() =>
+      this.client.getTransaction({ hash }).catch((e: unknown) => (e instanceof TransactionNotFoundError ? null : Promise.reject(e))),
+    );
+    let nonce = this.sentNonces.get(hash) ?? (known ? Number(known.nonce) : undefined);
+    if (!known) {
+      const raw = this.signed.get(hash);
+      if (raw) {
+        // Signed here, unknown to the node (dropped, or the send never reached it): the same
+        // bytes again. A refusal (e.g. its nonce is used) is answered by the nonce check below.
+        await this.call(() => this.client.sendRawTransaction({ serializedTransaction: raw })).catch(() => undefined);
+      } else if (nonce === undefined) {
+        const age = this.clock() - attempt.sentAt;
+        if (age > EVM_UNKNOWN_ATTEMPT_MAX_AGE_SECS) {
+          return {
+            state: "failed",
+            reason: `unknown to the node ${age} s after it was recorded: never broadcast, or dropped (a new send competes for the operator's next free nonce)`,
+          };
+        }
+        return { state: "pending", reason: `unknown to this node and its nonce is unknown, recorded ${age} s ago: it may still be mined` };
+      }
     }
-    if (nonce === undefined) {
-      return { state: "pending", reason: "unknown to this node and its nonce is unknown: it may still be mined" };
-    }
+    if (nonce === undefined) return { state: "pending", reason: "its nonce is unknown: it may still be mined" };
     const mined = await this.call(() => this.client.getTransactionCount({ address: this.operator.address, blockTag: "latest" }));
     if (mined <= nonce) return { state: "pending", reason: `not mined yet (nonce ${nonce}, operator's mined nonce ${mined})` };
     // The nonce is used. By this transaction (the receipt was not indexed a moment ago)?
@@ -190,6 +223,7 @@ export class EvmSettlementAdapter implements SettlementAdapter {
   private forget(matchId: string, hash: Hex): void {
     if (this.inflight.get(matchId) === hash) this.inflight.delete(matchId);
     this.sentNonces.delete(hash);
+    this.signed.delete(hash);
   }
 
   async settle(match: Match, hooks: SettleHooks = {}): Promise<SettleOutcome> {
@@ -229,9 +263,16 @@ export class EvmSettlementAdapter implements SettlementAdapter {
     // 4. Sign, send once, await the receipt.
     const serializer = this.client.chain.serializers?.transaction;
     const raw = await this.operator.signTransaction(tx as never, serializer ? { serializer: serializer as never } : undefined);
-    const hash = await this.call(() => this.client.sendRawTransaction({ serializedTransaction: raw }));
+    // The hash is the transaction's id, fixed once signed: recorded before the broadcast (E4a3d).
+    const hash = keccak256(raw);
     this.inflight.set(match.id, hash);
     this.sentNonces.set(hash, Number(tx["nonce"]));
+    this.signed.set(hash, raw);
+    await hooks.onSigned?.(hash);
+    const accepted = await this.call(() => this.client.sendRawTransaction({ serializedTransaction: raw }));
+    if (accepted.toLowerCase() !== hash) {
+      throw new SettlementFailure("transient", `the node answered hash ${accepted} for transaction ${hash}`);
+    }
     await hooks.onSent?.(hash);
     return this.outcome(match, id, hash);
   }

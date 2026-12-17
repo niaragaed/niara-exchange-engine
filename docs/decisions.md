@@ -549,6 +549,20 @@ shutdown is unchanged.
   `redactSecrets` (URL, user, host, password, a private RPC URL and its
   query values, the service key): driver errors can quote them.
 
+- **The settlement id is recorded before the broadcast (E4a3d).** A kill
+  between the broadcast and the write of the transaction's id left `tx_hash`
+  null, and the next start sent a second transaction for a match whose first
+  one was still in flight. Now the adapters report the id once the transaction
+  is signed (`onSigned`): the Solana signature, or keccak256 of the signed EVM
+  bytes. The worker stores it before anything is broadcast. An id recorded but
+  never broadcast is final once it can no longer land. On Solana that is 300 s
+  after it was recorded, as before. On EVM it is 600 s when the node does not
+  know it and this process no longer holds its bytes
+  (`EVM_UNKNOWN_ATTEMPT_MAX_AGE_SECS`). While this process holds the bytes, a
+  transaction the node forgot is sent again unchanged, so a send that failed
+  in flight cannot stall a match. No migration: `settlements.tx_hash` already
+  existed. Details and file:line evidence: `docs/settlement-idempotency.md` §4.
+
 ## EVM testnet settlement (`src/evm`, `src/adapters/evm-adapter.ts`)
 
 Base Sepolia, Robinhood Chain testnet and Tempo testnet; HyperEVM once

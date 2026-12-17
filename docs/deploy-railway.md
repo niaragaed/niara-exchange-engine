@@ -140,7 +140,7 @@ the database close and the exit.
 |---|---|
 | `stopping` (`signal`, `drainBoundSecs`) | SIGTERM received; the drain starts |
 | `shutdown_drained` (`elapsedMs`) | Everything finished; the database is closed next; exit 0 |
-| `shutdown_drain_timeout` (`level: error`, `stillRunning`, `elapsedMs`) | The bound was hit. `stillRunning` names each operation, such as `order service: submitOrder` or `settlement worker: drain`. The database is closed anyway; exit 1. Nothing is lost: a placement that had not written was refused, and a settlement in flight is resumed by the new deployment, which checks the chain before any send (`docs/settlement-idempotency.md`) |
+| `shutdown_drain_timeout` (`level: error`, `stillRunning`, `elapsedMs`) | The bound was hit. `stillRunning` names each operation, such as `order service: submitOrder` or `settlement worker: drain`. The database is closed anyway; exit 1. Nothing is lost: a placement that had not written was refused, and a settlement in flight is resumed by the new deployment from its transaction id, recorded before the broadcast, and the chain is checked before any send (`docs/settlement-idempotency.md` §4) |
 | `shutdown_signal_ignored` | A second signal during the shutdown: the drain goes on |
 | `shutdown_db_close_failed` | Closing the database failed; exit 1. The lock goes with the connection anyway |
 

@@ -43,6 +43,15 @@ export type AttemptState =
   | { state: "pending"; reason: string };
 
 export interface SettleHooks {
+  /**
+   * Called with the transaction's id (Solana signature, EVM hash) once it is signed and
+   * BEFORE it is broadcast (E4a3d). The worker records it here, so a process killed
+   * during or right after the broadcast leaves the id in the database for the next start
+   * to resolve on-chain. If this throws, nothing is broadcast. An id recorded but never
+   * broadcast (killed in between) resolves as `failed` once it can no longer land:
+   * `attemptState` on each chain.
+   */
+  onSigned?: (txHash: string) => Promise<void>;
   /** Called once the transaction is handed to the chain, before waiting for it. */
   onSent?: (txHash: string) => Promise<void>;
 }

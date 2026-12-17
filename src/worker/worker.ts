@@ -308,12 +308,16 @@ export class SettlementWorker {
         });
         const sentAttempts = attempts;
         const outcome = await adapter.settle(match, {
-          onSent: async (txHash) => {
-            previous = { txHash, sentAt: this.o.clock() };
-            this.trace(match, sentAttempts, "sent", { txHash });
+          // Before the broadcast (E4a3d): a process killed during or after it leaves the
+          // id here, and the next start resolves it on-chain before any new send.
+          onSigned: async (txHash) => {
             await asServiceRole(this.o.db, (tx) =>
               writeSettlement(tx, { matchId: match.id, chain: match.chain, status: "submitted", attempts: sentAttempts, txHash, error: null }),
             );
+            previous = { txHash, sentAt: this.o.clock() };
+          },
+          onSent: async (txHash) => {
+            this.trace(match, sentAttempts, "sent", { txHash });
           },
         });
         previous = null;

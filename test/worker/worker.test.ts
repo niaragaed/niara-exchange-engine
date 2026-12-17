@@ -1,3 +1,4 @@
+import { base58 } from "@scure/base";
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { AttemptState, SentAttempt, SettleOutcome, SettlementAdapter } from "../../src/adapters/settlement-adapter.ts";
@@ -87,7 +88,7 @@ async function seedMatch(over: { expiresIn?: number; passkeys?: { buyer?: TestPa
   return match;
 }
 
-/** A send that reaches the chain (onSent is called) and then throws `error` (e.g. a confirm timeout). */
+/** A send that reaches the chain (onSigned, then onSent, are called) and then throws `error` (e.g. a confirm timeout). */
 interface SentThenThrow {
   sentThenThrow: Error;
 }
@@ -121,10 +122,13 @@ function fakeAdapter(): FakeAdapter {
       a.settleCalls.push(m.id);
       const r = a.script.shift() ?? { txHash: `TEST-TX-${a.settleCalls.length}`, alreadySettled: false };
       if (r instanceof Error) throw r;
+      // As the real adapters: the id is reported before the broadcast (onSigned), then after it (onSent).
       if ("sentThenThrow" in r) {
+        await hooks?.onSigned?.(`TEST-TX-${a.settleCalls.length}`);
         await hooks?.onSent?.(`TEST-TX-${a.settleCalls.length}`);
         throw r.sentThenThrow;
       }
+      await hooks?.onSigned?.(r.txHash);
       await hooks?.onSent?.(r.txHash);
       a.settled.set(m.id, r.txHash);
       return r;
@@ -462,7 +466,7 @@ describe("settlement worker with the Solana adapter over a mocked RPC", () => {
     const coverage = { "solana-devnet": solanaCoverageChecker(w.rpc, PROGRAM_ID) };
     expect(await worker(adapter, { coverage }).runOnce()).toBe("settled");
     expect(w.rpc.calls.filter((c) => c === "simulate" || c === "send")).toEqual(["simulate", "send"]);
-    expect(await loadSettlement(t.db, m.id)).toMatchObject({ status: "confirmed", txHash: "TEST-SIG-1", attempts: 1 });
+    expect(await loadSettlement(t.db, m.id)).toMatchObject({ status: "confirmed", txHash: base58.encode(w.rpc.sent[0]!.signatures[0]!), attempts: 1 });
     // The match is settled: a second run has nothing to do and sends nothing.
     expect(await worker(adapter, { coverage }).runOnce()).toBe("idle");
     expect(w.rpc.sent).toHaveLength(1);

@@ -130,6 +130,11 @@ export class MockEvmChain {
   calls: { method: string; fn?: string }[] = [];
   /** While true, sent transactions stay pending (no receipt). */
   holdReceipts = false;
+  /**
+   * The process "dies" in eth_sendRawTransaction (E4a3d): `before`, the node never gets
+   * the transaction; `after`, the node has it. Either way the call never returns.
+   */
+  freezeOnSend: "before" | "after" | undefined;
   /** Largest eth_getLogs block range accepted (larger: "block range too large"). */
   maxLogRange = 1_000_000n;
   /** Errors to throw once for the next call of a method. */
@@ -265,9 +270,13 @@ export class MockEvmChain {
         this.ethCall(p.from ?? zeroAddress, p.to, p.data, false);
         return hexNum(this.estimate);
       }
-      case "eth_sendRawTransaction":
+      case "eth_sendRawTransaction": {
         this.calls.push({ method });
-        return this.sendRaw(params[0] as Hex);
+        if (this.freezeOnSend === "before") return new Promise(() => undefined);
+        const hash = await this.sendRaw(params[0] as Hex);
+        if (this.freezeOnSend === "after") return new Promise(() => undefined);
+        return hash;
+      }
       case "eth_getTransactionReceipt":
         return this.receiptJson(params[0] as Hex);
       case "eth_getTransactionByHash":

@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { getAddress, type Address } from "viem";
 import { generatePrivateKey, privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
-import { EvmSettlementAdapter, decodeSettled, matchIdBytes16 } from "../../src/adapters/evm-adapter.ts";
+import { EVM_UNKNOWN_ATTEMPT_MAX_AGE_SECS, EvmSettlementAdapter, decodeSettled, matchIdBytes16 } from "../../src/adapters/evm-adapter.ts";
 import { SettlementFailure } from "../../src/adapters/failure.ts";
 import type { Match } from "../../src/engine/types.ts";
 import { WrongChainError, connectEvm, type EvmClient } from "../../src/evm/client.ts";
@@ -212,16 +212,21 @@ describe("EVM attempt state (before any resend)", () => {
     const a = await adapter();
     const m = match("base-sepolia");
     mock.holdReceipts = true;
-    const sent: string[] = [];
-    expect((await failure(a.settle(m, { onSent: async (h) => void sent.push(h) }))).kind).toBe("transient");
+    const steps: string[] = [];
+    const settling = a.settle(m, {
+      onSigned: async (h) => void steps.push(`signed ${h} (sends so far: ${mock.count("eth_sendRawTransaction")})`),
+      onSent: async (h) => void steps.push(`sent ${h}`),
+    });
+    expect((await failure(settling)).kind).toBe("transient");
     const hash = mock.sent()[0]!.hash;
-    expect(sent).toEqual([hash]); // reported before the receipt wait
+    // Recorded before the broadcast (E4a3d), reported again after it, both before the receipt wait.
+    expect(steps).toEqual([`signed ${hash} (sends so far: 0)`, `sent ${hash}`]);
     expect(await a.attemptState(m, { txHash: hash, sentAt: 0 })).toMatchObject({ state: "pending" });
     mock.release();
     expect(await a.attemptState(m, { txHash: hash, sentAt: 0 })).toEqual({ state: "landed", txHash: hash });
   });
 
-  it("a transaction the node forgot is NOT final while its nonce is free: no resend; final once the nonce is used by another", async () => {
+  it("a transaction the node forgot is NOT final while its nonce is free: its same signed bytes go out again, never a second transaction; final once the nonce is used by another", async () => {
     const a = await adapter();
     const m = match("base-sepolia");
     mock.holdReceipts = true;
@@ -229,16 +234,19 @@ describe("EVM attempt state (before any resend)", () => {
     const hash = mock.sent()[0]!.hash;
     mock.forget(hash);
     expect(await a.attemptState(m, { txHash: hash, sentAt: 0 })).toMatchObject({ state: "pending" });
+    // E4a3d: the node knows it again (the same bytes, the same hash and nonce).
+    expect(mock.count("eth_sendRawTransaction")).toBe(2);
+    expect(mock.sent().map((tx) => tx.hash)).toEqual([hash]);
     expect((await failure(a.settle(m))).message).toMatch(/still pending/);
-    expect(mock.count("eth_sendRawTransaction")).toBe(1);
+    expect(mock.sent().map((tx) => tx.hash)).toEqual([hash]);
     mock.mineOtherWithNonce(operator.address, 0);
     expect(await a.attemptState(m, { txHash: hash, sentAt: 0 })).toMatchObject({ state: "failed", reason: expect.stringMatching(/nonce 0 was used/) });
     mock.holdReceipts = false;
     expect((await a.settle(m)).alreadySettled).toBe(false); // now a second send is safe
-    expect(mock.count("eth_sendRawTransaction")).toBe(2);
+    expect(mock.sent()).toHaveLength(2);
   });
 
-  it("after a restart, a transaction the node still knows is resolved through its own nonce; an unknown one stays pending", async () => {
+  it("after a restart, a transaction the node still knows is resolved through its own nonce; an unknown one is pending, final only EVM_UNKNOWN_ATTEMPT_MAX_AGE_SECS after it was recorded", async () => {
     const first = await adapter();
     const m = match("base-sepolia");
     mock.holdReceipts = true;
@@ -247,7 +255,13 @@ describe("EVM attempt state (before any resend)", () => {
     const restarted = await adapter(); // empty in-memory state
     expect(await restarted.attemptState(m, { txHash: hash, sentAt: 0 })).toMatchObject({ state: "pending" });
     mock.forget(hash);
-    expect(await restarted.attemptState(m, { txHash: hash, sentAt: 0 })).toMatchObject({ state: "pending", reason: expect.stringMatching(/nonce is unknown/) });
+    const recordedAt = Math.floor(Date.now() / 1000);
+    expect(await restarted.attemptState(m, { txHash: hash, sentAt: recordedAt })).toMatchObject({ state: "pending", reason: expect.stringMatching(/nonce is unknown/) });
+    expect(await restarted.attemptState(m, { txHash: hash, sentAt: recordedAt - EVM_UNKNOWN_ATTEMPT_MAX_AGE_SECS - 1 })).toMatchObject({
+      state: "failed",
+      reason: expect.stringMatching(/never broadcast, or dropped/),
+    });
+    expect(mock.sent()).toHaveLength(0); // nothing re-sent: after a restart the signed bytes are gone
   });
 
   it("a reverted receipt is final; an RPC error while reading the state is thrown as transient", async () => {

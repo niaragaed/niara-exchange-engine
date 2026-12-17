@@ -19,6 +19,7 @@ import {
 import { concat, encodeFields } from "../solana/borsh.ts";
 import { SettlementFailure, isTransientRpcError, mapTransactionError } from "../solana/errors.ts";
 import { PROGRAM_ID, idlInstruction } from "../solana/idl.ts";
+import { base58 } from "@scure/base";
 import { assertDevnet, type SolanaRpc } from "../solana/rpc.ts";
 import type { AttemptState, SentAttempt, SettleHooks, SettleOutcome, SettlementAdapter } from "./settlement-adapter.ts";
 
@@ -32,8 +33,10 @@ import type { AttemptState, SentAttempt, SettleHooks, SettleOutcome, SettlementA
  * 2. The settle transaction is built (instruction data and account order from the IDL;
  *    `match_id` = the 16 bytes of the match UUID), signed by the settlement operator,
  *    and SIMULATED. A failed simulation is never sent.
- * 3. It is sent once (no RPC-side retries) and confirmed. The signature goes to the
- *    worker (`onSent`) before confirming, and its `lastValidBlockHeight` is kept here.
+ * 3. Its signature (the first signature: the transaction's id, fixed once signed) goes to
+ *    the worker BEFORE the send (`onSigned`, E4a3d), so a kill during or after the send
+ *    leaves it recorded. It is sent once (no RPC-side retries) and confirmed;
+ *    `lastValidBlockHeight` is kept here.
  * 4. Before any new send for the same match, the worker asks `attemptState` for the
  *    previous signature: it is final only once it landed, or once the FINALIZED block
  *    height passed its `lastValidBlockHeight` with no status (its blockhash expired, so
@@ -163,9 +166,15 @@ export class SolanaSettlementAdapter implements SettlementAdapter {
       throw failure;
     }
 
-    // 3. Send once, report the signature, confirm.
-    const signature = await this.rpcCall(() => this.rpc.send(tx.transaction));
+    // 3. Record the signature, send once, confirm. The signature is the transaction's id:
+    // known before the send, so it is recorded before it (E4a3d).
+    const signature = base58.encode(tx.transaction.signatures[0]!);
     this.inflight.set(signature, tx.lastValidBlockHeight);
+    await hooks.onSigned?.(signature);
+    const accepted = await this.rpcCall(() => this.rpc.send(tx.transaction));
+    if (accepted !== signature) {
+      throw new SettlementFailure("transient", `the RPC answered signature ${accepted} for transaction ${signature}`);
+    }
     await hooks.onSent?.(signature);
     const confirmation = await this.rpcCall(() => this.rpc.confirm(signature, tx.blockhash, tx.lastValidBlockHeight));
     this.inflight.delete(signature);

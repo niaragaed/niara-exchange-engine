@@ -1,0 +1,334 @@
+import { randomUUID } from "node:crypto";
+import { base58 } from "@scure/base";
+import { getAddress } from "viem";
+import { generatePrivateKey, privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { EvmSettlementAdapter, EVM_UNKNOWN_ATTEMPT_MAX_AGE_SECS } from "../../src/adapters/evm-adapter.ts";
+import type { SettlementAdapter } from "../../src/adapters/settlement-adapter.ts";
+import { SOLANA_UNKNOWN_ATTEMPT_MAX_AGE_SECS, SolanaSettlementAdapter } from "../../src/adapters/solana-adapter.ts";
+import type { ChainId } from "../../src/chains.ts";
+import { asServiceRole, insertMatch, insertOrder } from "../../src/db/repository.ts";
+import { loadSettlement } from "../../src/db/settlements.ts";
+import type { Match } from "../../src/engine/types.ts";
+import { connectEvm, type EvmClient } from "../../src/evm/client.ts";
+import type { DeployedEvmChain } from "../../src/evm/settings.ts";
+import { niaraWalletDirectory } from "../../src/solana/niara-wallet.ts";
+import { PROGRAM_ID } from "../../src/solana/idl.ts";
+import { pdas } from "../../src/solana/accounts.ts";
+import { uuidToBytes } from "../../src/engine/ids.ts";
+import { SettlementWorker } from "../../src/worker/worker.ts";
+import { resetData, startPglite, type TestDb } from "../db/pglite.ts";
+import { MockEvmChain, T } from "../evm/mock-chain.ts";
+import { closeAfterTest, closeStarted } from "../helpers/teardown.ts";
+import { mockRpc } from "../solana/mock-rpc.ts";
+import { world, type World } from "../solana/world.ts";
+
+/**
+ * E4a3d: the process is KILLED (SIGKILL: drain timeout, crash, OOM) while a settlement
+ * transaction is being handed to the chain, and a new process starts with a new worker
+ * and a new adapter (no memory of the send). Per chain, with the real adapter over a
+ * mocked chain and the real worker on PGlite: the match must end recorded with the
+ * transaction that settled it and that transaction's landing slot, with ONE transaction
+ * ever sent, and never be marked failed.
+ *
+ * A "killed" worker is left hanging in its send (the mocks' `freezeOnSend`): it never
+ * writes again, as a dead process would not. TESTNET ONLY: mocked chains, keys generated
+ * per run, patterned addresses.
+ */
+
+let t: TestDb;
+let seq = 0;
+let failures: string[];
+let landings: { matchId: string; txHash: string; slot: bigint }[];
+const now = () => Math.floor(Date.now() / 1000);
+
+function newWorker(chain: ChainId, adapter: SettlementAdapter, landingSlot: (txHash: string) => Promise<bigint | null>): SettlementWorker {
+  return new SettlementWorker({
+    db: t.db,
+    adapters: { [chain]: adapter },
+    niaraWallets: niaraWalletDirectory(mockRpc(), { ttlMs: 0, nowMs: Date.now }),
+    failMatch: async (f) => {
+      failures.push(`${f.match.id}: ${f.reason}`);
+      return { status: 200 };
+    },
+    // What main.ts passes: the service records the landing slot (OrderService.recordSettled).
+    onSettled: async (match, txHash) => {
+      const slot = await landingSlot(txHash);
+      if (slot === null) return { recorded: false, why: "TEST: no slot yet" };
+      landings.push({ matchId: match.id, txHash, slot });
+      return { recorded: true, slot };
+    },
+    clock: now,
+    sleep: async () => undefined,
+    maxAttempts: 2,
+    backoffBaseMs: 1,
+    backoffMaxMs: 1,
+    deadlineMarginSecs: 90,
+  });
+}
+
+/** A killed process: its worker is left hanging in the send; this waits until it got there. */
+async function killDuringSend(worker: SettlementWorker, reached: () => boolean): Promise<void> {
+  void worker.runOnce().catch(() => undefined);
+  for (let i = 0; i < 500 && !reached(); i += 1) await new Promise((r) => setTimeout(r, 10));
+  expect(reached()).toBe(true);
+  await new Promise((r) => setTimeout(r, 20)); // anything it would still do before the send has happened
+}
+
+async function seed(chain: ChainId, m: Omit<Match, "id" | "sequence" | "buyOrderId" | "sellOrderId" | "makerOrderId">, storedAsset: string): Promise<Match> {
+  const base = {
+    chain,
+    // The listing's stored spelling (the foreign key), as the order service stores it.
+    asset: storedAsset,
+    quantity: m.quantity,
+    lotSize: m.lotSize,
+    limitPrice: m.price,
+    paymentAsset: m.paymentAsset,
+    expiresAt: m.expiresAt,
+    intentVersion: 1,
+    intentSignature: "TEST-SIGNATURE",
+    filledQuantity: m.quantity,
+    status: "filled" as const,
+  };
+  const sell = { ...base, id: randomUUID(), seq: ++seq, side: "sell" as const, wallet: m.seller, nonce: seq.toString(16).padStart(32, "0") };
+  const buy = { ...base, id: randomUUID(), seq: ++seq, side: "buy" as const, wallet: m.buyer, nonce: seq.toString(16).padStart(32, "0") };
+  const match: Match = { ...m, id: randomUUID(), sequence: seq, buyOrderId: buy.id, sellOrderId: sell.id, makerOrderId: sell.id };
+  await asServiceRole(t.db, async (tx) => {
+    await insertOrder(tx, sell);
+    await insertOrder(tx, buy);
+    await insertMatch(tx, match, storedAsset);
+  });
+  return match;
+}
+
+beforeAll(async () => {
+  t = await startPglite();
+});
+
+afterEach(closeStarted);
+
+afterAll(async () => {
+  await t.pglite.close();
+});
+
+beforeEach(async () => {
+  await resetData(t.pglite);
+  failures = [];
+  landings = [];
+});
+
+describe("Solana: killed while sending, a new worker reconciles", () => {
+  let w: World;
+  let m: Match;
+
+  /** The sent transaction lands: its record, its signature on the record, its status and slot. */
+  function land(signature: string, slot: number): void {
+    w.rpc.set(pdas().settlementRecord(uuidToBytes(m.id)), { owner: PROGRAM_ID, lamports: 695_960, data: new Uint8Array(9) });
+    w.rpc.signaturesFor.set(pdas().settlementRecord(uuidToBytes(m.id)).toBase58(), [signature]);
+    w.rpc.statuses.set(signature, { err: null, confirmationStatus: "confirmed", slot });
+  }
+  const solanaSlot = async (signature: string) => {
+    const st = await w.rpc.getSignatureStatus(signature);
+    return st?.slot === undefined ? null : BigInt(st.slot);
+  };
+  const adapter = (clock?: () => number) => SolanaSettlementAdapter.create({ rpc: w.rpc, operator: w.operator, ...(clock && { clock }) });
+  const signatureOf = (i: number) => base58.encode(w.rpc.sent[i]!.signatures[0]!);
+
+  beforeEach(async () => {
+    w = world();
+    delete w.rpc.onSend; // a send lands only when the test says so (land)
+    await t.pglite.query(`update public.chains set settlement_program = $1, quote_asset = $2 where id = 'solana-devnet'`, [PROGRAM_ID.toBase58(), w.usdt.toBase58()]);
+    await t.pglite.query(
+      `insert into public.listings (chain_id, asset, issuer, asset_class, status, cashback_eligible, doc_hash, asset_decimals, lot_size)
+       values ('solana-devnet', $1, 'TEST-ISSUER', 'equity', 'approved', true, repeat('ab', 32), 0, 1)`,
+      [w.asset.toBase58()],
+    );
+    const proto = w.match();
+    m = await seed("solana-devnet", { ...proto, expiresAt: now() + 3600 }, w.asset.toBase58());
+  });
+
+  it("killed right after the node took the transaction, which then lands: recorded with that signature and its slot, sent once", async () => {
+    w.rpc.freezeOnSend = "after";
+    await killDuringSend(newWorker("solana-devnet", await adapter(), solanaSlot), () => w.rpc.sent.length === 1);
+    const signature = signatureOf(0);
+    // The signature was in the database before the send: the restart can find it.
+    expect(await loadSettlement(t.db, m.id)).toMatchObject({ status: "submitted", txHash: signature });
+    land(signature, 4242);
+
+    delete w.rpc.freezeOnSend;
+    const restarted = closeAfterTest(newWorker("solana-devnet", await adapter(), solanaSlot));
+    expect(await restarted.runOnce()).toBe("already_settled");
+    expect(await loadSettlement(t.db, m.id)).toMatchObject({ matchStatus: "settled", status: "confirmed", txHash: signature });
+    expect(landings).toEqual([{ matchId: m.id, txHash: signature, slot: 4242n }]);
+    expect(w.rpc.sent).toHaveLength(1);
+    expect(failures).toEqual([]);
+  });
+
+  it("killed right after the send, the transaction still in flight at the restart: nothing is sent again; it is recorded once it lands", async () => {
+    w.rpc.freezeOnSend = "after";
+    await killDuringSend(newWorker("solana-devnet", await adapter(), solanaSlot), () => w.rpc.sent.length === 1);
+    const signature = signatureOf(0);
+
+    delete w.rpc.freezeOnSend;
+    const restarted = closeAfterTest(newWorker("solana-devnet", await adapter(), solanaSlot));
+    await expect(restarted.runOnce()).rejects.toThrow(/may still land.*will retry on the next run/);
+    expect(w.rpc.sent).toHaveLength(1);
+    expect(await loadSettlement(t.db, m.id)).toMatchObject({ matchStatus: "settling", status: "submitted", txHash: signature });
+
+    land(signature, 4243);
+    expect(await restarted.runOnce()).toBe("already_settled");
+    expect(await loadSettlement(t.db, m.id)).toMatchObject({ matchStatus: "settled", status: "confirmed", txHash: signature });
+    expect(landings).toEqual([{ matchId: m.id, txHash: signature, slot: 4243n }]);
+    expect(w.rpc.sent).toHaveLength(1);
+    expect(failures).toEqual([]);
+  });
+
+  it("killed after recording the signature but before the node got it: no resend while it could land, then exactly one send", async () => {
+    w.rpc.freezeOnSend = "before";
+    const calls = () => w.rpc.calls.filter((c) => c === "send").length;
+    await killDuringSend(newWorker("solana-devnet", await adapter(), solanaSlot), () => calls() === 1);
+    expect(w.rpc.sent).toHaveLength(0);
+    const recorded = (await loadSettlement(t.db, m.id))!.txHash!;
+    expect(recorded).toMatch(/^[1-9A-HJ-NP-Za-km-z]{64,88}$/);
+
+    delete w.rpc.freezeOnSend;
+    // Within the window where that signature could still land (its blockhash unknown after a restart): no send.
+    const early = closeAfterTest(newWorker("solana-devnet", await adapter(), solanaSlot));
+    await expect(early.runOnce()).rejects.toThrow(/may still land/);
+    expect(w.rpc.sent).toHaveLength(0);
+
+    // Past it: the recorded signature can never land; one new transaction is sent and lands.
+    w.rpc.onSend = (tx) => land(base58.encode(tx.signatures[0]!), 4244);
+    const later = closeAfterTest(newWorker("solana-devnet", await adapter(() => now() + SOLANA_UNKNOWN_ATTEMPT_MAX_AGE_SECS + 60), solanaSlot));
+    expect(await later.runOnce()).toBe("settled");
+    expect(w.rpc.sent).toHaveLength(1);
+    const signature = signatureOf(0);
+    expect(signature).not.toBe(recorded);
+    expect(await loadSettlement(t.db, m.id)).toMatchObject({ matchStatus: "settled", status: "confirmed", txHash: signature });
+    expect(landings).toEqual([{ matchId: m.id, txHash: signature, slot: 4244n }]);
+    expect(failures).toEqual([]);
+  });
+});
+
+describe("EVM (Base Sepolia): killed while sending, a new worker reconciles", () => {
+  let chain: MockEvmChain;
+  let client: EvmClient;
+  let operator: PrivateKeyAccount;
+  let m: Match;
+  const SHARE = 10n ** 18n;
+  const USDT = 1_000_000n;
+
+  const settings = (): DeployedEvmChain => ({
+    chain: "base-sepolia",
+    evmChainId: 84532,
+    deployed: true,
+    reviewed: true,
+    contracts: { listingRegistry: getAddress(T.registry), settlement: getAddress(T.settlement), cashbackDistributor: getAddress(T.distributor) },
+    quoteAsset: getAddress(T.usdt),
+    operator: operator.address,
+    fromBlock: 1n,
+    gas: { pricing: "eip1559", multiplierPct: 130, maxGasPerTx: null, feeToken: null },
+    explorer: null,
+    lotSizes: {},
+  });
+  const adapter = (clock?: () => number) =>
+    EvmSettlementAdapter.create({ client, settings: settings(), operator, receiptTimeoutMs: 60, receiptPollMs: 5, logChunk: 1_000n, ...(clock && { clock }) });
+  const evmSlot = async (hash: string) => (await client.getTransactionReceipt({ hash: hash as `0x${string}` })).blockNumber;
+
+  beforeEach(async () => {
+    operator = privateKeyToAccount(generatePrivateKey());
+    chain = new MockEvmChain(84532);
+    chain.operators.add(operator.address.toLowerCase());
+    chain.nativeBalances.set(operator.address.toLowerCase(), 10n ** 18n);
+    chain.fund(T.equity, T.seller, 100n * SHARE);
+    chain.fund(T.usdt, T.buyer, 1_000n * USDT);
+    chain.approve(T.equity, T.seller, T.settlement, 50n * SHARE);
+    chain.approve(T.usdt, T.buyer, T.settlement, 1_000n * USDT);
+    client = await connectEvm("base-sepolia", chain.transport());
+    await t.pglite.query(`update public.chains set settlement_program = $1, quote_asset = $2 where id = 'base-sepolia'`, [T.settlement, T.usdt]);
+    await t.pglite.query(
+      `insert into public.listings (chain_id, asset, issuer, asset_class, status, cashback_eligible, doc_hash, asset_decimals, lot_size)
+       values ('base-sepolia', $1, 'TEST-ISSUER', 'equity', 'approved', true, repeat('cd', 32), 18, $2)`,
+      [T.equity, SHARE.toString()],
+    );
+    m = await seed(
+      "base-sepolia",
+      {
+        chain: "base-sepolia",
+        asset: getAddress(T.equity),
+        paymentAsset: getAddress(T.usdt),
+        buyer: getAddress(T.buyer),
+        seller: getAddress(T.seller),
+        takerSide: "buy",
+        quantity: 10n * SHARE,
+        lotSize: SHARE,
+        price: 25n * USDT,
+        paymentAmount: 250n * USDT,
+        expiresAt: now() + 3600,
+      },
+      T.equity,
+    );
+  });
+
+  it("killed right after the node took the transaction, which is then mined: recorded with that hash and its block, sent once", async () => {
+    chain.holdReceipts = true;
+    chain.freezeOnSend = "after";
+    await killDuringSend(newWorker("base-sepolia", await adapter(), evmSlot), () => chain.sent().length === 1);
+    const hash = chain.sent()[0]!.hash;
+    expect(await loadSettlement(t.db, m.id)).toMatchObject({ status: "submitted", txHash: hash });
+    chain.release();
+
+    chain.freezeOnSend = undefined;
+    const restarted = closeAfterTest(newWorker("base-sepolia", await adapter(), evmSlot));
+    expect(await restarted.runOnce()).toBe("already_settled");
+    expect(await loadSettlement(t.db, m.id)).toMatchObject({ matchStatus: "settled", status: "confirmed", txHash: hash });
+    expect(landings).toEqual([{ matchId: m.id, txHash: hash, slot: chain.txs.get(hash)!.blockNumber! }]);
+    expect(chain.sent()).toHaveLength(1);
+    expect(failures).toEqual([]);
+  });
+
+  it("killed right after the send, the transaction still pending at the restart: nothing is sent again; it is recorded once mined", async () => {
+    chain.holdReceipts = true;
+    chain.freezeOnSend = "after";
+    await killDuringSend(newWorker("base-sepolia", await adapter(), evmSlot), () => chain.sent().length === 1);
+    const hash = chain.sent()[0]!.hash;
+
+    chain.freezeOnSend = undefined;
+    const restarted = closeAfterTest(newWorker("base-sepolia", await adapter(), evmSlot));
+    await expect(restarted.runOnce()).rejects.toThrow(/may still land.*will retry on the next run/);
+    expect(chain.sent()).toHaveLength(1);
+    expect(await loadSettlement(t.db, m.id)).toMatchObject({ matchStatus: "settling", status: "submitted", txHash: hash });
+
+    chain.release();
+    expect(await restarted.runOnce()).toBe("already_settled");
+    expect(await loadSettlement(t.db, m.id)).toMatchObject({ matchStatus: "settled", status: "confirmed", txHash: hash });
+    expect(landings).toEqual([{ matchId: m.id, txHash: hash, slot: chain.txs.get(hash)!.blockNumber! }]);
+    expect(chain.sent()).toHaveLength(1);
+    expect(failures).toEqual([]);
+  });
+
+  it("killed after recording the hash but before the node got it: no resend while it could still be mined, then exactly one send", async () => {
+    chain.freezeOnSend = "before";
+    await killDuringSend(newWorker("base-sepolia", await adapter(), evmSlot), () => chain.count("eth_sendRawTransaction") === 1);
+    expect(chain.sent()).toHaveLength(0);
+    const recorded = (await loadSettlement(t.db, m.id))!.txHash!;
+    expect(recorded).toMatch(/^0x[0-9a-f]{64}$/);
+
+    chain.freezeOnSend = undefined;
+    const early = closeAfterTest(newWorker("base-sepolia", await adapter(), evmSlot));
+    await expect(early.runOnce()).rejects.toThrow(/may still land/);
+    expect(chain.sent()).toHaveLength(0);
+
+    const later = closeAfterTest(newWorker("base-sepolia", await adapter(() => now() + EVM_UNKNOWN_ATTEMPT_MAX_AGE_SECS + 60), evmSlot));
+    expect(await later.runOnce()).toBe("settled");
+    expect(chain.sent()).toHaveLength(1);
+    const hash = chain.sent()[0]!.hash;
+    // Two broadcast calls in all (the one the kill cut off, and this one), one transaction on
+    // the chain. Same nonce and fees here, and deterministic signing: its hash may even be
+    // the recorded one.
+    expect(chain.count("eth_sendRawTransaction")).toBe(2);
+    expect(await loadSettlement(t.db, m.id)).toMatchObject({ matchStatus: "settled", status: "confirmed", txHash: hash });
+    expect(landings).toEqual([{ matchId: m.id, txHash: hash, slot: chain.txs.get(hash)!.blockNumber! }]);
+    expect(failures).toEqual([]);
+  });
+});

@@ -2,6 +2,7 @@
  * TEST ONLY: an in-memory SolanaRpc (no network) and encoders for the accounts the
  * code reads. Keys are generated per run; addresses are not devnet accounts.
  */
+import { base58 } from "@scure/base";
 import { Keypair, PublicKey, type TransactionError, type VersionedTransaction } from "@solana/web3.js";
 import { SOLANA_DEVNET_GENESIS } from "../../src/chains.ts";
 import { concat, encodeFields, type BorshValue } from "../../src/solana/borsh.ts";
@@ -18,6 +19,11 @@ export interface MockRpc extends SolanaRpc {
   confirmResults: ({ err: TransactionError | null } | Error)[];
   /** Applied when a send succeeds (e.g. create the settlement record). */
   onSend?: (tx: VersionedTransaction) => void;
+  /**
+   * The process "dies" in the send (E4a3d): `before`, the node never gets the transaction;
+   * `after`, the node has it (in `sent`, `onSend` applied). Either way the call never returns.
+   */
+  freezeOnSend?: "before" | "after";
   /** Throws this on the next getAccounts (once). */
   failNextRead?: Error;
   /** The slot reads report (getAccountsAt, getSlot); a read asking a higher minContextSlot fails. */
@@ -26,7 +32,7 @@ export interface MockRpc extends SolanaRpc {
   beforeRead?: (keys: readonly PublicKey[]) => Promise<void>;
   transactions: Map<string, TransactionDetails>;
   /** getSignatureStatus results by signature (absent: null, never seen). */
-  statuses: Map<string, { err: TransactionError | null; confirmationStatus: string | null }>;
+  statuses: Map<string, { err: TransactionError | null; confirmationStatus: string | null; slot?: number }>;
   /** getFinalizedBlockHeight (getLatestBlockhash hands out lastValidBlockHeight 1000). */
   finalizedHeight: number;
   signaturesFor: Map<string, string[]>;
@@ -111,10 +117,13 @@ export function mockRpc(): MockRpc {
     },
     send: async (tx) => {
       rpc.calls.push("send");
-      const r = rpc.sendResults.length ? next(rpc.sendResults) : `TEST-SIG-${rpc.sent.length + 1}`;
+      if (rpc.freezeOnSend === "before") return new Promise<string>(() => undefined);
+      // A node answers with the transaction's own id: its first signature, base58.
+      const r = rpc.sendResults.length ? next(rpc.sendResults) : base58.encode(tx.signatures[0]!);
       if (r instanceof Error) throw r;
       rpc.sent.push(tx);
       rpc.onSend?.(tx);
+      if (rpc.freezeOnSend === "after") return new Promise<string>(() => undefined);
       return r;
     },
     confirm: async () => {
