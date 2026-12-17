@@ -13,6 +13,10 @@ E4a2 closes the "aggregate delegations are not summed" gap for every scheme (Edi
 10, 11, 12) and adds two ways to take a removed passkey's orders out of the book (Edit 6)
 and a sweep for coverage that drifts after admission (Edit 12).
 
+E4a3b (5c3184b, 8320bda) sharpens Edit 2 and Edit 12. An unknown landing slot is never
+replaced by a stand-in: the match stays unsettled until the slot can be read. The sum is
+read atomically against fills, at admission and in the sweep.
+
 ---
 
 ## §3.5 Custody model
@@ -57,12 +61,27 @@ Replace the whole bullet (the gap is closed) with:
 >   first, outside the matching lock, tagged with its slot (Solana) or block (EVM, the
 >   allowance and the balance at that one block); the sum is then recomputed from the book
 >   and the database under a per-(chain, wallet, mint) lock and checked against that
->   snapshot. A settlement is never missed: the settlement worker records each one, with
->   its landing slot, before writing it; the snapshot is read at that slot or later, and
->   one taken while a settlement of the same wallet and mint was recorded is read again,
->   as is one too old (`SNAPSHOT_MAX_LAG_SLOTS`, `SNAPSHOT_MAX_LAG_BLOCKS`,
->   `SNAPSHOT_MAX_AGE_SECS`); after 3 reads the order is refused (503
->   `chain_unavailable`). Refusals (422):
+>   snapshot. A settlement is never missed. The settlement worker records each one, with
+>   the slot (Solana) or block (EVM) it landed in, before writing it settled. The snapshot
+>   must be read at that slot or later. A snapshot taken while a settlement of the same
+>   wallet and mint was recorded is read again, and so is one that is too old
+>   (`SNAPSHOT_MAX_LAG_SLOTS`, `SNAPSHOT_MAX_LAG_BLOCKS`, `SNAPSHOT_MAX_AGE_SECS`). After
+>   3 reads the order is refused (503 `chain_unavailable`).
+>   The landing slot is never guessed. If the RPC does not report it, or the read fails,
+>   nothing stands in for it: neither the chain head nor the last slot seen. The match is
+>   not written settled. It stays `settling`, so its legs remain in the sum, and the
+>   worker reads the landing slot again on each later poll. Meanwhile the chain has
+>   already lowered the delegated amount, so the sum counts that settlement twice and can
+>   only refuse more, never admit more. Past the worker's attempt limit the worker logs it
+>   at error level and keeps reading; such a match is never marked failed, because its
+>   settlement did land.
+>   The sum is read atomically. Its two halves are the book (the wallet's live orders) and
+>   the database (its unsettled legs), and a fill moves a need from the first to the
+>   second. Every change to the book is made in the same database transaction that writes
+>   its outcome, the sum is read inside a transaction too, and the service runs on a
+>   database connection that runs one transaction at a time. So each read sees a fill
+>   either wholly before it or wholly after it, never half done. The same holds for the
+>   sweep's read (Edit 12). Refusals (422):
 >   `allowance_not_covered` (no token account, frozen, another delegate or none, unknown
 >   mint or token, or for Niara wallets no valid delegation record), `allowance_exceeded`
 >   (the sum is above the delegated amount or allowance), `balance_too_low` (the sum is
@@ -116,7 +135,9 @@ carried over." with:
 >   are cancelled (`passkey_removed`, §3.6). A chain read that fails changes nothing for
 >   that wallet. One run makes at most `SWEEP_MAX_RPC_CALLS` (200 by default) RPC
 >   requests; at the cap it stops and logs it, and the next run carries on where it
->   stopped.
+>   stopped. Step (a) reads the sum atomically, as admission does (Edit 2). It checks the
+>   snapshot's freshness after that read, so a settlement recorded during the read is
+>   caught. A snapshot that fails the check stales nothing for that wallet in this run.
 
 ---
 

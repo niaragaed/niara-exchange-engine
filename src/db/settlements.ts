@@ -124,7 +124,9 @@ export async function nextMatchToSettle(tx: Queryable, chains: readonly ChainId[
 /**
  * What `wallet`'s unsettled matches (`pending` or `settling`) on `chain` will still pull
  * from `mint`: its sell legs of that asset (quantity) and its buy legs paid in it
- * (payment amount, fee included). Part of the aggregate checked at admission
+ * (payment amount: the whole of what `settle` takes from the buyer on both chains; the
+ * protocol fee is carved out of it on the way to the seller, never added on top: see
+ * docs/webauthn-intent-spec.md §7, "What settle pulls from the buyer"). Part of the aggregate checked at admission
  * (`aggregateShortfall`, src/solana/coverage.ts). `storedAsset`: the listing's stored
  * spelling of `mint` (`matches.asset` keeps it; EVM addresses may differ in case from the
  * engine's checksummed spelling); payment assets are stored in the engine's spelling.

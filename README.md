@@ -22,7 +22,8 @@ npm test
 ```
 
 See `CLAUDE.md` for the repo rules and `docs/decisions.md` for the design
-decisions made on top of the spec.
+decisions made on top of the spec. What must happen before any mainnet use is in
+`docs/pre-mainnet-checklist.md`.
 
 ## Database
 

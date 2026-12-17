@@ -316,12 +316,29 @@ payment asset):
 | The chain cannot be read | 503 `chain_unavailable` |
 
 An order's need is what `settle` may still pull for it: a sell, its remaining quantity;
-a buy, `remaining / lotSize * limitPrice` (the most it can pay, fee included). A match leg's
+a buy, `remaining / lotSize * limitPrice` (the most it can pay). A match leg's
 is its quantity (seller) or payment amount (buyer). The delegated amount is the token
 account's current `delegated_amount`, which goes down as settlements pull from it: so a
 settled match is no longer counted, and an unsettled one is. The book and the database are
 read before the chain, so a settlement landing in between is counted twice (refused), never
 missed. A wallet's orders on other mints are not counted against this one.
+
+**What settle pulls from the buyer.** On both chains a buy leg takes exactly its payment
+amount from the buyer, no more: the protocol fee comes out of that amount on the way to
+the seller and is never charged to the buyer on top. The seller, who receives the USDT,
+bears the fee. So the buyer's need above is the whole of its exposure, and the seller's
+need is its asset quantity alone. Each chain handles the rest in its own way. The code
+read: `~/niara-exchange-solana` at `ed7d32c` and `niara-contracts` at `ffbfa68`, whose
+two settlement files have no uncommitted changes.
+
+| | Solana: `niara_exchange::settle` | EVM: `NiaraSettlement.settle` |
+|---|---|---|
+| Buyer's authorization | SPL delegation of the payment account to the vault PDA, which must cover `payment_amount` (`settle.rs:185`) | ERC-20 allowance to NiaraSettlement |
+| Fee | `ceil(payment_amount * fee_bps / 10_000)`, `fee_bps <= MAX_FEE_BPS` = 50 (`math.rs:18-25`, `constants.rs:15`) | `ceil(paymentAmount * feeBps / 10_000)`, `feeBps <= MAX_FEE_BPS` = 50, immutable cap; changes are timelocked (`NiaraSettlement.sol:44`, `:174`) |
+| Seller receives | `payment_amount - fee`, which must be > 0 (`ZeroSellerProceeds`, `settle.rs:195`) | `paymentAmount - feeCharged`, which must be > 0 (`ZeroSellerProceeds`, `:176`) |
+| Where the fee goes | The program's fee vault, pulled from the buyer's account by a second `transfer_checked` (`settle.rs:221-230`) | The CashbackDistributor, pulled from the buyer by a second `transferFrom`, then `recordFee` (`:191-195`) |
+| Cashback | `floor(fee * cashback_bps / 10_000)` when the asset's `Listing.cashback_eligible`. Bookkeeping only: it stays in the fee vault, recorded in the fee ledger and the listing's cashback ledger (`settle.rs:232-241`), and the issuer withdraws it later (`withdraw.rs`) | `floor(fee * cashbackBps / 10_000)` (the distributor's rate) when the asset token's `cashbackEligible()`. Credited to `cashbackBalance[asset][USDT]` (`CashbackDistributor.sol:98-115`), and the issuer wallet withdraws it later (`withdraw`, `:173`) |
+| Short delivery | `transfer_checked` with the mint's decimals | Every leg is checked by balance delta, so a fee-on-transfer token reverts |
 
 The balance is checked in aggregate too (E4a2): the sum must fit min(delegated amount,
 balance).

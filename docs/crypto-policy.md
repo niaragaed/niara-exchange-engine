@@ -161,13 +161,57 @@ the boundary and never after it (`test/net/url-secrets.test.ts`).
 | Railway edge → browsers (inbound) | Unknown | Ask Railway, or measure from a browser | Before mainnet |
 | Signatures (§3.1) | Ed25519, secp256k1, P-256 | Follow Solana, Ethereum and WebAuthn/FIDO post-quantum work. Nothing deployable is confirmed **(unconfirmed)** | When the chains or authenticators ship it |
 | EVM operator keystore | AES-128-CTR (keystore v3) | Testnet key. Before mainnet, keep the operator key in a KMS/HSM or a 256-bit envelope (AES-256-GCM) instead of keystore v3 | Before mainnet |
-| Runtime | Node.js 22.23.4, OpenSSL 3.5.9, pinned in the `Dockerfile` | Any move to another Node.js version is a reviewed commit. The service refuses to start if the runtime cannot offer X25519MLKEM768 | Each image change |
+| Runtime | Node.js 22.23.4, OpenSSL 3.5.9, pinned in the `Dockerfile` | Any move to another Node.js version is a reviewed commit. The service refuses to start if the runtime cannot offer X25519MLKEM768. Move to Node.js 26 LTS before Node.js 22's end of life (§4.1) | Each image change; §4.1 before 2027-04-30 |
+
+### 4.1 Pre-mainnet: Node.js 22's end of life, and the move to Node.js 26 LTS
+
+**Node.js 22 ("Jod") reaches end of life on 2027-04-30.** After that date it gets no
+security fixes, including fixes to the OpenSSL it bundles. That OpenSSL is the TLS stack of
+every outbound connection in §2. Sources, read on 2026-12-17:
+
+- nodejs.org, Previous Releases, row `| v22 | Jod | Apr 24, 2024 | Dec 07, 2026 | LTS |`.
+  The columns are first released, last updated and status. The page gives no end-of-life date.
+- The Node.js Release working group's schedule gives the dates:
+  `"v22": { … "lts": "2024-10-29", "maintenance": "2025-10-21", "end": "2027-04-30",
+  "codename": "Jod" }`. So Node.js 22 has been in Maintenance LTS since 2025-10-21, with
+  security fixes only.
+
+**Plan: Node.js 26 LTS ("Lithium").** The schedule gives `"lts": "2026-10-28"`,
+`"maintenance": "2027-10-20"` and `"end": "2029-04-30"`, so Node.js 26 is in Active LTS
+today. nodejs.org lists `v26.15.1` as the latest LTS. Node.js 24 is not the target: it has
+been in maintenance since 2026-10-20 and ends on 2028-04-30.
+
+niara-wallet already runs Node.js 26 in production: Node.js 26.x on Vercel, 26.15.0 with
+OpenSSL 3.5.10, offering X25519MLKEM768 by default (niara-wallet `docs/crypto-policy.md`).
+One runtime for both services also means one TLS stack to watch.
+
+**A separate step after the E4d deploy, never folded into it.** E4d ships the image tested
+in this repository: Node.js 22.23.4 with OpenSSL 3.5.9. The move to Node.js 26 is its own
+reviewed commit and its own deploy:
+
+1. Pin `node:26.<x>.<y>-bookworm-slim` in the `Dockerfile`, with an exact version.
+   `engines.node` (`^22.20.0 || >=24.5.0`) already admits it.
+2. Locally on Node.js 26, under `mem-cap.sh`: `npm ci --ignore-scripts`, the typecheck and
+   the full test suite. The suite covers PGlite, `@solana/web3.js`, viem, and the bundled
+   undici behind `fetch`, whose version changes with Node.
+3. Deploy. Check the build log line, then the `tls_policy` line: it must show the new
+   `"node"` and `"openssl"` with `"pq":true`. Every `tls_upstream` line must give the same
+   verdict as before. If X25519MLKEM768 regressed, the service would refuse to start
+   (§1), so a regression fails the deploy and cannot pass unnoticed.
+4. Update §2, this table, `docs/deploy-railway.md` (the expected `tls_policy` values) and
+   `docs/decisions.md`.
+
+Until then, Node.js 22 patch releases stay within policy. nodejs.org shows that v22 was
+last updated on 2026-12-07 (v22.24.0). Its release notes were not read for this document:
+read them before E4d to decide whether the pin must move from 22.23.4 first.
 
 ## 5. Sources
 
 - OpenSSL 3.5 release notes: https://openssl-library.org/news/openssl-3.5-notes/
 - Node.js 22 TLS documentation (`ecdhCurve`, `tls.DEFAULT_ECDH_CURVE`, `getEphemeralKeyInfo`): https://nodejs.org/docs/latest-v22.x/api/tls.html
 - Node.js 22.20.0 release (bundles OpenSSL 3.5.2): https://nodejs.org/en/blog/release/v22.20.0
+- Node.js Previous Releases (status of v22, v24 and v26): https://nodejs.org/en/about/previous-releases
+- Node.js Release working group schedule (LTS, maintenance and end-of-life dates): https://github.com/nodejs/Release (`schedule.json`)
 - node-postgres, SSL: https://node-postgres.com/features/ssl
 - Hybrid ML-KEM in TLS, draft-ietf-tls-ecdhe-mlkem: https://datatracker.ietf.org/doc/draft-ietf-tls-ecdhe-mlkem/
 - NIST FIPS 203 (ML-KEM): https://csrc.nist.gov/pubs/fips/203/final
