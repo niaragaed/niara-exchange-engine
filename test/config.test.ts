@@ -51,6 +51,7 @@ describe("loadConfig", () => {
       rateLimitWritesPerMin: 30,
       trustProxy: "none",
       instanceLockWaitSecs: 0,
+      shutdownDrainSecs: 20,
     });
     expect(() => loadConfig({ DATABASE_URL: URL_OK })).toThrow(/SOLANA_OPERATOR_KEYPAIR/);
     expect(loadConfig({ DATABASE_URL: URL_OK, SOLANA_OPERATOR_KEYPAIR: "/outside/operator.json" })).toMatchObject({
@@ -114,6 +115,19 @@ describe("loadConfig", () => {
     expect(loadConfig({ ...base, RAILWAY_ENVIRONMENT_ID: "test-env-id" }).instanceLockWaitSecs).toBe(600);
     expect(loadConfig({ ...base, INSTANCE_LOCK_WAIT_SECS: "30" }).instanceLockWaitSecs).toBe(30);
     expect(() => loadConfig({ ...base, INSTANCE_LOCK_WAIT_SECS: "7200" })).toThrow(/between/);
+  });
+
+  it("bounds the shutdown drain (E4a3d): 20 s by default, 1-300, and below Railway's SIGTERM-to-SIGKILL time when it is set", () => {
+    const base = { ...NO_WORKER, DATABASE_URL: URL_OK };
+    expect(loadConfig(base).shutdownDrainSecs).toBe(20);
+    expect(loadConfig({ ...base, SHUTDOWN_DRAIN_SECS: "5" }).shutdownDrainSecs).toBe(5);
+    expect(() => loadConfig({ ...base, SHUTDOWN_DRAIN_SECS: "0" })).toThrow(/between 1 and 300/);
+    expect(() => loadConfig({ ...base, SHUTDOWN_DRAIN_SECS: "2.5" })).toThrow(/whole number/);
+    expect(loadConfig({ ...base, RAILWAY_DEPLOYMENT_DRAINING_SECONDS: "30" }).shutdownDrainSecs).toBe(20);
+    expect(() => loadConfig({ ...base, RAILWAY_DEPLOYMENT_DRAINING_SECONDS: "20" })).toThrow(
+      /SHUTDOWN_DRAIN_SECS \(20\) must stay below RAILWAY_DEPLOYMENT_DRAINING_SECONDS \(20\)/,
+    );
+    expect(() => loadConfig({ ...base, SHUTDOWN_DRAIN_SECS: "25", RAILWAY_DEPLOYMENT_DRAINING_SECONDS: "10" })).toThrow(/must stay below/);
   });
 
   it("requires a postgres DATABASE_URL and refuses the transaction pooler", () => {

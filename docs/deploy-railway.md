@@ -114,6 +114,39 @@ process exits, Railway restarts it, and it rebuilds from the database. This is a
 Expect a few seconds of 503s on each redeploy. Set `RAILWAY_DEPLOYMENT_DRAINING_SECONDS`
 (section 3) so that the previous deployment shuts down cleanly rather than being killed.
 
+**How the previous deployment shuts down (E4a3d).** Railway sends it SIGTERM, then
+SIGKILL `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` later (Railway's variable reference: "The
+SIGTERM to SIGKILL buffer time (in seconds), its default value is 0"). On SIGTERM (or
+SIGINT) the service, in this order (`src/service/shutdown.ts`):
+
+1. Stops accepting HTTP: no new connection, and idle keep-alive connections are closed.
+   A request that still arrives on a busy connection gets `503 {"error":"stopping"}`.
+2. Lets the order service, the settlement worker and the sweep finish what they are
+   doing, under one bound, `SHUTDOWN_DRAIN_SECS` (default 20). A placement that is
+   running completes and is stored. The worker starts no new attempt; a settlement
+   transaction already handed to the chain is still recorded.
+3. Closes the database connection, which releases the single-instance lock, so the new
+   deployment can take over.
+4. Exits 0 once everything drained, 1 if the bound was hit.
+
+`SHUTDOWN_DRAIN_SECS` must stay below `RAILWAY_DEPLOYMENT_DRAINING_SECONDS`, so the
+database is closed before the SIGKILL. The service refuses to start otherwise, when that
+variable is visible to it. With the recommended 30 and the default 20, 10 s are left for
+the database close and the exit.
+
+**Logs to look for** in the previous deployment's log:
+
+| Line | Meaning |
+|---|---|
+| `stopping` (`signal`, `drainBoundSecs`) | SIGTERM received; the drain starts |
+| `shutdown_drained` (`elapsedMs`) | Everything finished; the database is closed next; exit 0 |
+| `shutdown_drain_timeout` (`level: error`, `stillRunning`, `elapsedMs`) | The bound was hit. `stillRunning` names each operation, such as `order service: submitOrder` or `settlement worker: drain`. The database is closed anyway; exit 1. Nothing is lost: a placement that had not written was refused, and a settlement in flight is resumed by the new deployment, which checks the chain before any send (`docs/settlement-idempotency.md`) |
+| `shutdown_signal_ignored` | A second signal during the shutdown: the drain goes on |
+| `shutdown_db_close_failed` | Closing the database failed; exit 1. The lock goes with the connection anyway |
+
+Neither `shutdown_drained` nor `shutdown_drain_timeout` after a `stopping` means that the
+process was killed first: `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` is too short, or unset.
+
 **If a second replica were configured,** it would stay in standby while still receiving
 its share of traffic, so those requests would get 503s. After 600 s it would exit and be
 restarted, over and over. It would never serve or settle, because the lock still refuses
@@ -171,7 +204,8 @@ repository or in a `NEXT_PUBLIC_*` variable. The service refuses to start if a
 | `MAX_BODY_BYTES` | no | `16384` (default) | Larger bodies get 413 |
 | `MAX_OPEN_ORDERS_PER_WALLET` | no | `50` (default) | Per wallet, per chain |
 | `INSTANCE_LOCK_WAIT_SECS` | no | *unset* (600) | How long a new deployment waits in standby for the previous one to release the lock (section 2). 0–3600 |
-| `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` | no | `30` | Railway's own: the time between SIGTERM and SIGKILL for the previous deployment. Railway's default is 0, an immediate kill. 30 s lets it stop the worker and close the database connection cleanly |
+| `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` | no | `30` | Railway's own: the time between SIGTERM and SIGKILL for the previous deployment. Railway's default is 0, an immediate kill. 30 s lets it drain and close the database connection cleanly (section 2) |
+| `SHUTDOWN_DRAIN_SECS` | no | *unset* (20) | How long a shutdown waits for in-flight work before closing the database anyway and exiting 1 (section 2). 1–300. **Must stay below `RAILWAY_DEPLOYMENT_DRAINING_SECONDS`**: the service refuses to start otherwise when that variable is set |
 | `RAILWAY_DEPLOYMENT_OVERLAP_SECONDS` | no | `0` | Railway's own: how long the previous deployment stays up after the new one is live. The new one cannot serve before the previous one stops, so any overlap only lengthens the 503 window |
 
 ### Matching, settlement and chains (defaults are fine)

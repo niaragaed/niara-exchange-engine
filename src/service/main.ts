@@ -27,6 +27,7 @@ import { SettlementWorker } from "../worker/worker.ts";
 import { Sweeper } from "../worker/sweep.ts";
 import type { Context, Hono } from "hono";
 import { createApp, createStandbyApp } from "./http.ts";
+import { createShutdown } from "./shutdown.ts";
 import { startWhenLockFree } from "./startup.ts";
 import { clientKey } from "./rate-limit.ts";
 import { NotSingleInstanceError, OrderService, SchemaNotReadyError, ServiceRoleError } from "./order-service.ts";
@@ -194,26 +195,33 @@ async function main(): Promise<void> {
   const server = serve({ fetch: (req, env) => current.fetch(req, env), hostname: config.host, port: config.port }, (info) =>
     log("listening", { host: info.address, port: info.port, mode: "standby until the instance lock is held" }),
   );
-  const close = () =>
-    server.close(() => {
-      // Closing the connection ends the session and releases the advisory lock.
-      void db.close().finally(() => process.exit(0));
-    });
   let timers: NodeJS.Timeout[] = [];
+  let live: OrderService | undefined;
   let worker: SettlementWorker | undefined;
   let sweeper: Sweeper | undefined;
-  const shutdown = (signal: string) => {
-    if (stopping) return;
+  // E4a3d: stop accepting HTTP, drain the service, the worker and the sweep under one
+  // bound (SHUTDOWN_DRAIN_SECS), then close the database (releasing the advisory lock)
+  // and exit: 0 if everything drained, 1 if not (src/service/shutdown.ts).
+  const { shutdown } = createShutdown({
+    server,
+    components: () => [live, worker, sweeper].filter((c) => c !== undefined),
+    stopTimers: () => {
+      for (const t of timers) clearInterval(t);
+      programGuard.stop();
+    },
+    db,
+    boundMs: config.shutdownDrainSecs * 1000,
+    nowMs: Date.now,
+    log,
+    exit: (code) => process.exit(code),
+  });
+  const onSignal = (signal: string) => {
+    // The database closing under the drain is expected: not a lost connection.
     stopping = true;
-    log("stopping", { signal });
-    for (const t of timers) clearInterval(t);
-    programGuard.stop();
-    worker?.stop();
-    sweeper?.stop();
-    close();
+    void shutdown(signal);
   };
-  process.on("SIGINT", () => shutdown("SIGINT"));
-  process.on("SIGTERM", () => shutdown("SIGTERM"));
+  process.on("SIGINT", () => onSignal("SIGINT"));
+  process.on("SIGTERM", () => onSignal("SIGTERM"));
 
   // The chains the worker holds an adapter for, set once the worker is built (GET /v1/markets).
   let settlementChains: ChainId[] = [];
@@ -264,6 +272,7 @@ async function main(): Promise<void> {
   }
   if (!started) return; // stopping while in standby
   const service = started;
+  live = service;
 
   const program = service.chainConfig("solana-devnet")?.settlementProgram;
   if (program !== PROGRAM_ID.toBase58()) {

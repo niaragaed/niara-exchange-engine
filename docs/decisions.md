@@ -439,9 +439,10 @@ the next test got a 503. The fix is in the components, not in the tests:
 `OrderService`, `SettlementWorker` and `Sweeper` count their in-flight operations
 (`src/service/in-flight.ts`) and have `close(timeoutMs)`. `close` refuses new
 operations, waits for the running ones, and throws `DrainTimeoutError`, naming
-them, past the bound. After `close`, the service starts no transaction (503
-`stopping`, rolled back, not fatal, also for a transaction that was already
-waiting for the connection). The worker picks no new match and starts no new
+them, past the bound. Once the drain has timed out (E4a3d: not before, so that a
+graceful shutdown lets the running placements finish), the service starts no
+transaction (503 `stopping`, rolled back, not fatal, also for a transaction that
+was already waiting for the connection). The worker picks no new match and starts no new
 attempt. Every test file that starts one closes it in `afterEach`
 (`test/helpers/teardown.ts`, 30 s per component). A stall longer than that fails
 the teardown loudly, and the stalled operation can still write nothing.
@@ -742,6 +743,18 @@ Production testnet API at `https://api.niaraglobal.com`. Testnet only.
   (pre-mainnet checklist, item 7). The expected `tls_policy` line is now node
   22.24.0, openssl 3.5.10. The E4a3b entry above keeps its 22.23.4 values as
   history.
+- **Graceful shutdown (E4a3d).** Before, SIGTERM stopped the worker's and the
+  sweep's timers without waiting, then closed the server and the database, so a
+  placement or a settlement in flight could run into a closed connection. Now
+  (`src/service/shutdown.ts`): stop accepting HTTP (`server.close()` and
+  `closeIdleConnections()`); close the order service, the worker and the sweep
+  at once under one bound, `SHUTDOWN_DRAIN_SECS` (default 20, 1–300, refused
+  unless below `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` when that is set); close the
+  database, which releases the advisory lock; exit 0 (`shutdown_drained`) or, past
+  the bound, 1 (`shutdown_drain_timeout`, naming what was still running). Running
+  operations finish normally, writes included. Only a drain that timed out stops
+  their writes. A second signal is logged and ignored. A request that reaches the
+  closed service gets 503 `stopping`, not 500.
 - **Bind address and port.** Railway is detected by its injected `RAILWAY_*` ids.
   There `HOST` defaults to 0.0.0.0 (a loopback `HOST` is refused) and `PORT` is
   Railway's. Locally the default stays 127.0.0.1:8787.

@@ -119,6 +119,13 @@ export interface ServiceConfig {
    * once (the local default); 600 on Railway.
    */
   instanceLockWaitSecs: number;
+  /**
+   * The one bound on a graceful shutdown (SIGTERM/SIGINT): the time the order service, the
+   * settlement worker and the sweep get to finish their in-flight work before the database
+   * is closed anyway and the process exits 1 (src/service/shutdown.ts). Must stay below
+   * RAILWAY_DEPLOYMENT_DRAINING_SECONDS, Railway's SIGTERM-to-SIGKILL time.
+   */
+  shutdownDrainSecs: number;
 }
 
 export class ConfigError extends Error {
@@ -191,6 +198,25 @@ function keyMaterialValues(env: Env): string[] {
     }
   }
   return out.filter((v) => v !== "");
+}
+
+/**
+ * SHUTDOWN_DRAIN_SECS (default 20, 1-300). When RAILWAY_DEPLOYMENT_DRAINING_SECONDS is
+ * visible to the process, the drain must end before Railway's SIGKILL: it is refused
+ * unless strictly below it.
+ */
+function shutdownDrainSecs(env: Env): number {
+  const secs = int(env, "SHUTDOWN_DRAIN_SECS", 20, 1, 300);
+  const draining = env["RAILWAY_DEPLOYMENT_DRAINING_SECONDS"];
+  if (draining !== undefined && draining !== "") {
+    if (!/^[0-9]+$/.test(draining)) throw new ConfigError("RAILWAY_DEPLOYMENT_DRAINING_SECONDS must be a whole number");
+    if (secs >= Number(draining)) {
+      throw new ConfigError(
+        `SHUTDOWN_DRAIN_SECS (${secs}) must stay below RAILWAY_DEPLOYMENT_DRAINING_SECONDS (${draining}): Railway kills the process when that time is up`,
+      );
+    }
+  }
+  return secs;
 }
 
 function int(env: Env, name: string, fallback: number, min: number, max: number): number {
@@ -299,6 +325,7 @@ export function loadConfig(env: Env = process.env): ServiceConfig {
     rateLimitWritesPerMin: int(env, "RATE_LIMIT_WRITES_PER_MIN", 30, 1, 10_000),
     trustProxy: trustProxy(env["TRUST_PROXY"], platform),
     instanceLockWaitSecs: int(env, "INSTANCE_LOCK_WAIT_SECS", platform === "railway" ? 600 : 0, 0, 3_600),
+    shutdownDrainSecs: shutdownDrainSecs(env),
     ...workerConfig(env),
     ...evmConfig(env),
   };

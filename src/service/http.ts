@@ -5,6 +5,7 @@ import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { isSolanaAddress } from "../intents/validate.ts";
 import { WALLET_ORIGIN } from "../intents/webauthn.ts";
 import type { ProgramHealth } from "../solana/niara-wallet-program.ts";
+import { ClosedError } from "./in-flight.ts";
 import type { OrderService, Reply } from "./order-service.ts";
 import { NO_CLIENT_IP, RateLimiter } from "./rate-limit.ts";
 import { deployedCommit } from "./version.ts";
@@ -159,6 +160,8 @@ export function createApp(service: OrderService, options: EdgeOptions & { maxBod
   app.notFound((c) => c.json({ error: "not_found" }, 404));
   // Never leak internals in an error response.
   app.onError((err, c) => {
+    // The service is shutting down (E4a3d): a request that reached it after the signal.
+    if (err instanceof ClosedError) return c.json({ error: "stopping", detail: "the service is shutting down; try again shortly" }, 503);
     options.log?.("http_error", { error: err.message });
     return c.json({ error: "internal_error" }, 500);
   });

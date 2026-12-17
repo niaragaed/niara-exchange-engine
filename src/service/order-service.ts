@@ -449,7 +449,7 @@ function admissionStatus(reason: string): number {
   return reason === "bad_signature" || reason === "webauthn_rejected" ? 401 : 422;
 }
 
-/** Thrown inside a transaction that started after `close`: rolled back, not fatal. */
+/** Thrown inside a transaction that started after a timed-out drain: rolled back, not fatal. */
 const STOPPING = Symbol("stopping");
 
 /**
@@ -512,11 +512,11 @@ export class OrderService {
 
   /**
    * Stops the service: refuses new operations (`ClosedError`), then waits at most
-   * `timeoutMs` for the running ones, and throws `DrainTimeoutError` (naming them) if they
-   * are still running then. From the call on, no transaction starts: an operation that
-   * reaches its write after `close` gets 503 `stopping` and writes nothing, so the
-   * database can be closed or reset under it. Does not release the instance lock: that
-   * goes with the database session.
+   * `timeoutMs` for the running ones, which finish normally, their writes included (a
+   * graceful shutdown, E4a3d). Past the bound it throws `DrainTimeoutError` (naming them),
+   * and from then on no transaction starts: an operation that reaches its write later gets
+   * 503 `stopping` and writes nothing, so the database can be closed or reset under it.
+   * Does not release the instance lock: that goes with the database session.
    */
   close(timeoutMs: number): Promise<void> {
     return this.inFlight.close(timeoutMs);
@@ -567,12 +567,12 @@ export class OrderService {
   private async inTransaction(fn: (tx: Queryable) => Promise<Reply>): Promise<Reply> {
     if (this.failed) return error(503, "unavailable", "the service stopped after a database failure");
     const stopping = error(503, "stopping", "the service is stopping; nothing was written");
-    if (this.inFlight.closed) return stopping;
+    if (this.inFlight.abandoned) return stopping;
     try {
       return await asServiceRole(this.deps.db, async (tx) => {
-        // Checked again once the transaction holds the connection: `close` may have been
-        // called while this waited for it. Thrown, so the transaction rolls back.
-        if (this.inFlight.closed) throw STOPPING;
+        // Checked again once the transaction holds the connection: the drain may have
+        // timed out while this waited for it. Thrown, so the transaction rolls back.
+        if (this.inFlight.abandoned) throw STOPPING;
         return fn(tx);
       });
     } catch (e) {

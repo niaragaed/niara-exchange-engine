@@ -3,11 +3,12 @@
  * the sweep), so that whoever stops it can wait for that work, with a bound, before the
  * database goes away or is reset (E4a3c).
  *
- * `run` counts an operation until it settles. `close(timeoutMs)` refuses new operations,
- * then waits for the running ones; past the bound it throws `DrainTimeoutError`, naming
- * what is still running, instead of returning as if the component had stopped. After
- * `close` has been called, `closed` is true: a component checks it before every database
- * write, so an operation that resumes after a timed-out drain writes nothing.
+ * `run` counts an operation until it settles. `close(timeoutMs)` refuses new operations
+ * (`closed`), then waits for the running ones, which carry on normally, writes included:
+ * a graceful shutdown lets them finish (E4a3d). Past the bound it throws
+ * `DrainTimeoutError`, naming what is still running, and the component is `abandoned`: a
+ * component checks that before every database write, so an operation that resumes after
+ * a timed-out drain writes nothing.
  */
 
 export class ClosedError extends Error {
@@ -18,10 +19,12 @@ export class ClosedError extends Error {
 }
 
 export class DrainTimeoutError extends Error {
+  readonly component: string;
   readonly pending: readonly string[];
   constructor(component: string, timeoutMs: number, pending: readonly string[]) {
     super(`${component}: ${pending.length} operation(s) still running ${timeoutMs} ms after close: ${pending.join(", ")}`);
     this.name = "DrainTimeoutError";
+    this.component = component;
     this.pending = pending;
   }
 }
@@ -30,16 +33,23 @@ export class InFlight {
   private readonly component: string;
   private readonly running = new Map<Promise<unknown>, string>();
   private isClosed = false;
+  private isAbandoned = false;
 
   constructor(component: string) {
     this.component = component;
   }
 
+  /** No new operation is accepted (`close` was called). */
   get closed(): boolean {
     return this.isClosed;
   }
 
-  /** Throws `ClosedError` once closed: the guard before a database write. */
+  /** The drain timed out: what still runs must not write any more. */
+  get abandoned(): boolean {
+    return this.isAbandoned;
+  }
+
+  /** Throws `ClosedError` once closed: the guard before a component starts new work. */
   assertOpen(operation: string): void {
     if (this.isClosed) throw new ClosedError(this.component, operation);
   }
@@ -67,6 +77,9 @@ export class InFlight {
     const all = Promise.all([...this.running.keys()]).then(() => "drained" as const);
     const outcome = await Promise.race([all, timedOut]);
     clearTimeout(timer);
-    if (outcome === "timeout") throw new DrainTimeoutError(this.component, timeoutMs, [...this.running.values()]);
+    if (outcome === "timeout") {
+      this.isAbandoned = true;
+      throw new DrainTimeoutError(this.component, timeoutMs, [...this.running.values()]);
+    }
   }
 }

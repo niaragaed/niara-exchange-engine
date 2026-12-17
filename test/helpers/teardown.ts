@@ -3,8 +3,8 @@
  * after it, before the next test resets the database (E4a3c). A test that timed out may
  * leave an operation running: `closeStarted` refuses new operations and waits for the
  * running ones, at most DRAIN_TIMEOUT_MS each; past that it fails the teardown, loudly,
- * naming what still runs. A closed component writes nothing more, so even a stall longer
- * than the bound cannot write into the next test's data.
+ * naming what still runs. A component whose drain timed out writes nothing more, so even
+ * a stall longer than the bound cannot write into the next test's data.
  *
  * Usage, in every test file that starts one:
  *   afterEach(closeStarted);
