@@ -698,6 +698,19 @@ Production testnet API at `https://api.niaraglobal.com`. Testnet only.
   pins Node 22.23.4 and the start command. The healthcheck path, the replica
   count (1) and the restart policy stay service settings, documented in the
   deploy guide.
+- **Runtime pinned by tag and digest: Node 22.24.0 (E4a3c).** 22.24.0 is
+  the 2026-12-09 security release of the 22.x line (OpenSSL 3.5.10; high- and
+  medium-severity `tls`, `https` and `http2` fixes). 22.23.4 predated both the
+  November (22.23.5) and the December rounds. The `Dockerfile` now pins
+  `node:22.24.0-bookworm-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070`,
+  the multi-arch index digest that Docker Hub and the registry both served on
+  2026-12-17 (linux/amd64 manifest
+  `sha256:7d44e1134e45410e9d513b5b0ca605e0d5b2140eee40fcf77e85f3dded87e4ce`,
+  config `NODE_VERSION=22.24.0`). A tag alone can be moved; the digest
+  cannot. Each Node.js 22 security release is followed by a repin
+  (pre-mainnet checklist, item 7). The expected `tls_policy` line is now node
+  22.24.0, openssl 3.5.10. The E4a3b entry above keeps its 22.23.4 values as
+  history.
 - **Bind address and port.** Railway is detected by its injected `RAILWAY_*` ids.
   There `HOST` defaults to 0.0.0.0 (a loopback `HOST` is refused) and `PORT` is
   Railway's. Locally the default stays 127.0.0.1:8787.

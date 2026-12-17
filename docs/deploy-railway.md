@@ -6,7 +6,7 @@ holds no regulatory authorization. Nothing here applies to a mainnet deployment.
 
 What runs: one Railway service built from this repository's `Dockerfile`:
 
-- Node 22.23.4.
+- Node 22.24.0 (OpenSSL 3.5.10), pinned by tag and digest.
 - Started with `node src/service/main.ts`.
 - One process holding three things:
   - the HTTP API;
@@ -50,9 +50,9 @@ migrations applied by hand; a deploy never applies one.
    None of this is proof of what ran. **After every deploy, check first:**
 
    1. The build log shows Railway's line `Using detected Dockerfile!`, then the
-      `FROM node:22.23.4-bookworm-slim` step.
+      `FROM node:22.24.0-bookworm-slim@sha256:bb1bfa8e…` step.
    2. The deploy log's `tls_policy` line, right after `starting`, shows
-      `"node":"22.23.4"` and `"openssl":"3.5.9"` (with `"pq":true`). Railpack would
+      `"node":"22.24.0"` and `"openssl":"3.5.10"` (with `"pq":true`). Railpack would
       bring another Node build and another OpenSSL. If the versions differ, the image
       was not built from this `Dockerfile`: stop and find out why before going on.
 
@@ -383,7 +383,7 @@ wait, for example a local `npm start` against the same database.
    - `DATABASE_URL` without the local `sslrootcert` path.
    - The two Railway deployment variables.
 4. **Deploy.** First check the build log for `Using detected Dockerfile!` and the
-   deploy log's `tls_policy` line for `"node":"22.23.4"` and `"openssl":"3.5.9"`
+   deploy log's `tls_policy` line for `"node":"22.24.0"` and `"openssl":"3.5.10"`
    (section 1, step 2). Then watch for `serving` and `worker_starting`.
 5. **Set up the custom domain** with its CNAME and TXT records (section 5), DNS only if on
    Cloudflare.

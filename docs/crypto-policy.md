@@ -28,15 +28,15 @@ where it is used. Anything not confirmed by one is marked **(unconfirmed)**.
 ## 2. Outbound TLS connections
 
 The engine opens exactly three kinds of outbound connection, all through Node.js's own
-OpenSSL. The image pins `node:22.23.4-bookworm-slim` (`Dockerfile`), which bundles
-OpenSSL 3.5.9 (`process.versions.openssl`). `src/sync/metadata.ts` makes no network call,
+OpenSSL. The image pins `node:22.24.0-bookworm-slim` by tag and digest (`Dockerfile`), which
+bundles OpenSSL 3.5.10 (`process.versions.openssl`). `src/sync/metadata.ts` makes no network call,
 and the engine opens no websocket.
 
-| Connection | Client library (version) | TLS stack | Can it offer X25519MLKEM768? | Enabled | Server's answer (measured 2026-12-16) |
+| Connection | Client library (version) | TLS stack | Can it offer X25519MLKEM768? | Enabled | Server's answer (measured 2026-12-16 on Node 22.23.4, again 2026-12-17 on 22.24.0 with `scripts/pq-tls-check.ts`: same verdicts) |
 |---|---|---|---|---|---|
-| Solana devnet RPC (`SOLANA_RPC_URL`, default `https://api.devnet.solana.com`) | `@solana/web3.js` 1.98.4 → `node-fetch` 2.7.0 → `node:https` | `node:tls`, OpenSSL 3.5.9 | **Yes** (OpenSSL 3.5, below) | yes | `api.devnet.solana.com`: **X25519MLKEM768** |
-| EVM testnet RPCs (`BASE_SEPOLIA_RPC_URL`, `ROBINHOOD_TESTNET_RPC_URL`, `TEMPO_TESTNET_RPC_URL`, `HYPEREVM_TESTNET_RPC_URL`; public defaults in `src/evm/client.ts`) | `viem` 2.57.14, `http` transport → Node's global `fetch` (undici 6.29.1, bundled with Node) | `node:tls`, OpenSSL 3.5.9 | **Yes** | yes | `sepolia.base.org`, `rpc.testnet.chain.robinhood.com`, `rpc.moderato.tempo.xyz`, `rpc.hyperliquid-testnet.xyz`: **X25519MLKEM768** |
-| Supabase Postgres (`DATABASE_URL`, session pooler, `sslmode=verify-full` against `config/supabase-ca.crt`) | `pg` 8.23.1, SSLRequest then `tls.connect` (`pg/lib/stream.js`) | `node:tls`, OpenSSL 3.5.9 | **Yes** (client side) | yes | `aws-0-us-west-2.pooler.supabase.com`: **X25519, classical**. A handshake offering only X25519MLKEM768 is refused with alert 71 (`insufficient_security`, `openssl s_client -groups X25519MLKEM768`) |
+| Solana devnet RPC (`SOLANA_RPC_URL`, default `https://api.devnet.solana.com`) | `@solana/web3.js` 1.98.4 → `node-fetch` 2.7.0 → `node:https` | `node:tls`, OpenSSL 3.5.10 | **Yes** (OpenSSL 3.5, below) | yes | `api.devnet.solana.com`: **X25519MLKEM768** |
+| EVM testnet RPCs (`BASE_SEPOLIA_RPC_URL`, `ROBINHOOD_TESTNET_RPC_URL`, `TEMPO_TESTNET_RPC_URL`, `HYPEREVM_TESTNET_RPC_URL`; public defaults in `src/evm/client.ts`) | `viem` 2.57.14, `http` transport → Node's global `fetch` (undici 6.29.2, bundled with Node) | `node:tls`, OpenSSL 3.5.10 | **Yes** | yes | `sepolia.base.org`, `rpc.testnet.chain.robinhood.com`, `rpc.moderato.tempo.xyz`, `rpc.hyperliquid-testnet.xyz`: **X25519MLKEM768** |
+| Supabase Postgres (`DATABASE_URL`, session pooler, `sslmode=verify-full` against `config/supabase-ca.crt`) | `pg` 8.23.1, SSLRequest then `tls.connect` (`pg/lib/stream.js`) | `node:tls`, OpenSSL 3.5.10 | **Yes** (client side) | yes | `aws-0-us-west-2.pooler.supabase.com`: **X25519, classical**. A handshake offering only X25519MLKEM768 is refused with alert 71 (`insufficient_security`, `openssl s_client -groups X25519MLKEM768`) |
 
 **Why every client can offer it.** OpenSSL 3.5.0 added ML-KEM ("Support for PQC algorithms
 (ML-KEM, ML-DSA and SLH-DSA)"). It also changed the defaults: "The default TLS supported
@@ -72,7 +72,7 @@ classical.
 
 At startup, before the first connection, the service logs the policy:
 
-    {"event":"tls_policy","pq":true,"groups":"*X25519MLKEM768:*X25519:P-256:P-384:P-521","node":"22.23.4","openssl":"3.5.9"}
+    {"event":"tls_policy","pq":true,"groups":"*X25519MLKEM768:*X25519:P-256:P-384:P-521","node":"22.24.0","openssl":"3.5.10"}
 
 Then it logs one line per upstream:
 
@@ -161,7 +161,7 @@ the boundary and never after it (`test/net/url-secrets.test.ts`).
 | Railway edge → browsers (inbound) | Unknown | Ask Railway, or measure from a browser | Before mainnet |
 | Signatures (§3.1) | Ed25519, secp256k1, P-256 | Follow Solana, Ethereum and WebAuthn/FIDO post-quantum work. Nothing deployable is confirmed **(unconfirmed)** | When the chains or authenticators ship it |
 | EVM operator keystore | AES-128-CTR (keystore v3) | Testnet key. Before mainnet, keep the operator key in a KMS/HSM or a 256-bit envelope (AES-256-GCM) instead of keystore v3 | Before mainnet |
-| Runtime | Node.js 22.23.4, OpenSSL 3.5.9, pinned in the `Dockerfile` | Any move to another Node.js version is a reviewed commit. The service refuses to start if the runtime cannot offer X25519MLKEM768. Move to Node.js 26 LTS before Node.js 22's end of life (§4.1) | Each image change; §4.1 before 2027-04-30 |
+| Runtime | Node.js 22.24.0, OpenSSL 3.5.10, pinned by tag and digest in the `Dockerfile` | Any move to another Node.js version is a reviewed commit. Each Node.js 22 security release is followed by a repin, by digest (pre-mainnet checklist, item 7). The service refuses to start if the runtime cannot offer X25519MLKEM768. Move to Node.js 26 LTS before Node.js 22's end of life (§4.1) | Each image change; §4.1 before 2027-04-30 |
 
 ### 4.1 Pre-mainnet: Node.js 22's end of life, and the move to Node.js 26 LTS
 
@@ -186,7 +186,7 @@ OpenSSL 3.5.10, offering X25519MLKEM768 by default (niara-wallet `docs/crypto-po
 One runtime for both services also means one TLS stack to watch.
 
 **A separate step after the E4d deploy, never folded into it.** E4d ships the image tested
-in this repository: Node.js 22.23.4 with OpenSSL 3.5.9. The move to Node.js 26 is its own
+in this repository: Node.js 22.24.0 with OpenSSL 3.5.10. The move to Node.js 26 is its own
 reviewed commit and its own deploy:
 
 1. Pin `node:26.<x>.<y>-bookworm-slim` in the `Dockerfile`, with an exact version.
@@ -201,15 +201,23 @@ reviewed commit and its own deploy:
 4. Update §2, this table, `docs/deploy-railway.md` (the expected `tls_policy` values) and
    `docs/decisions.md`.
 
-Until then, Node.js 22 patch releases stay within policy. nodejs.org shows that v22 was
-last updated on 2026-12-07 (v22.24.0). Its release notes were not read for this document:
-read them before E4d to decide whether the pin must move from 22.23.4 first.
+Until then, Node.js 22 patch releases stay within policy, and the security ones are
+mandatory. The pin moved from 22.23.4 to 22.24.0 in E4a3c: 22.24.0 is the 2026-12-09
+security release of the 22.x line ("This is a security release"), with OpenSSL 3.5.10 and
+high- and medium-severity fixes in `tls`, `https` and `http2`, among them
+CVE-2026-143942 "tls: reset authorized when renegotiating" (High), CVE-2026-143943 "tls:
+handle bracketed IPv6 server identities" (High) and CVE-2026-144276 "https: prevent
+per-request identity check reuse" (Medium) (nodejs.org, Node.js 22.24.0 release notes).
+22.23.4 also missed the November round, 22.23.5 (2026-11-11, `"security": true` in
+nodejs.org's `dist/index.json`). The bundled undici moves to 6.29.2 with it.
 
 ## 5. Sources
 
 - OpenSSL 3.5 release notes: https://openssl-library.org/news/openssl-3.5-notes/
 - Node.js 22 TLS documentation (`ecdhCurve`, `tls.DEFAULT_ECDH_CURVE`, `getEphemeralKeyInfo`): https://nodejs.org/docs/latest-v22.x/api/tls.html
 - Node.js 22.20.0 release (bundles OpenSSL 3.5.2): https://nodejs.org/en/blog/release/v22.20.0
+- Node.js 22.24.0 security release (OpenSSL 3.5.10): https://nodejs.org/en/blog/release/v22.24.0
+- Node.js security releases: https://nodejs.org/en/blog/vulnerability
 - Node.js Previous Releases (status of v22, v24 and v26): https://nodejs.org/en/about/previous-releases
 - Node.js Release working group schedule (LTS, maintenance and end-of-life dates): https://github.com/nodejs/Release (`schedule.json`)
 - node-postgres, SSL: https://node-postgres.com/features/ssl

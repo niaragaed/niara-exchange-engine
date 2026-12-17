@@ -7,8 +7,12 @@
 # Run exactly ONE replica: the service holds a Postgres advisory lock that lets only
 # one instance serve and settle (docs/deploy-railway.md, "Why exactly one replica").
 
-# Node 22, pinned (>= 22.18 runs the TypeScript sources directly, type stripping).
-FROM node:22.23.4-bookworm-slim
+# Node 22, pinned by tag AND digest (>= 22.18 runs the TypeScript sources directly,
+# type stripping). 22.24.0 is the 2026-12-09 security release (OpenSSL 3.5.10). The
+# digest is the multi-arch index of the official image as Docker Hub and the registry
+# served it on 2026-12-17; a moved tag cannot change what builds. Repin by digest on
+# every Node.js 22 security release (docs/pre-mainnet-checklist.md, item 7).
+FROM node:22.24.0-bookworm-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070
 
 ENV NODE_ENV=production
 WORKDIR /app

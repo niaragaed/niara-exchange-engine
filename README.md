@@ -178,7 +178,7 @@ running exits with `refused_to_start` (the advisory lock).
 
 See [docs/deploy-railway.md](docs/deploy-railway.md), which covers:
 
-- the `Dockerfile` (Node 22, `node src/service/main.ts`);
+- the `Dockerfile` (Node 22.24.0 with OpenSSL 3.5.10, pinned by tag and digest; `node src/service/main.ts`);
 - the service settings, including exactly 1 replica and why;
 - every environment variable, secret or not;
 - the custom domain (CNAME and TXT records);
