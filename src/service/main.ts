@@ -9,6 +9,7 @@ import { randomMatchId } from "../engine/random-id.ts";
 import { solanaCoverageChecker, splDelegationReader, type DelegationReader } from "../solana/coverage.ts";
 import { niaraAllowanceReader, type AllowanceReader } from "../solana/allowance.ts";
 import { niaraWalletDirectory } from "../solana/niara-wallet.ts";
+import { NiaraWalletProgramGuard, checkNiaraWalletProgram } from "../solana/niara-wallet-program.ts";
 import { webauthnOrigins } from "../intents/webauthn.ts";
 import { PROGRAM_ID } from "../solana/idl.ts";
 import { connectDevnet } from "../solana/rpc.ts";
@@ -116,6 +117,14 @@ async function main(): Promise<void> {
     ...config.evmSettlementChains.map((id) => probeUpstream(`evm-rpc:${id}`, rpcUrlFor(id))),
   ]).then((records) => records.forEach(logTls));
 
+  // The deployed niara_wallet program against the builds this engine knows (E4a3b): once
+  // now, before listening, then every NIARA_WALLET_PROGRAM_CHECK_SECS. Report only: an
+  // unknown or unreadable program is logged and shown on /health, and the service serves
+  // on (the account decoders refuse layouts they do not know).
+  const programGuard = new NiaraWalletProgramGuard({ check: () => checkNiaraWalletProgram(solana), log });
+  await programGuard.run();
+  programGuard.start(config.niaraWalletProgramCheckSecs * 1000);
+
   // Niara Wallet devices, for passkey-signed orders (docs/webauthn-intent-spec.md).
   const niaraWallets = niaraWalletDirectory(solana, { ttlMs: config.niaraWalletCacheSecs * 1000, nowMs: Date.now });
   const origins = webauthnOrigins({ allowLocalhost: config.webauthnAllowLocalhost });
@@ -177,6 +186,7 @@ async function main(): Promise<void> {
       key: (c: Context) => clientKey(config.trustProxy, c.req.header("x-real-ip"), getConnInfo(c).remote.address),
     },
     log,
+    programHealth: () => programGuard.health(),
   };
   // Listen at once, in standby (health "standby", API 503) until the service has the
   // single-instance lock and has rebuilt its books; then the real API takes over.
@@ -197,6 +207,7 @@ async function main(): Promise<void> {
     stopping = true;
     log("stopping", { signal });
     for (const t of timers) clearInterval(t);
+    programGuard.stop();
     worker?.stop();
     sweeper?.stop();
     close();

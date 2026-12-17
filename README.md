@@ -63,7 +63,7 @@ The order service refuses to start while a migration it writes through is missin
 | `GET /v1/markets` | | Chains (orders accepted? settlement enabled?) and their approved equity markets |
 | `GET /v1/books/:chain/:asset` | | Public book: price levels only |
 | `POST /v1/wallets/:wallet/passkeys/recheck` | (none) | Cancel a Niara wallet's live orders signed by a passkey no longer on it, read on-chain now; `{ cancelled: [ids] }`. No auth; 6/min per wallet, 30/min per IP; CORS also allows `https://wallet.niaraglobal.com` on this route only |
-| `GET /health` | | Liveness, with the testnet notice |
+| `GET /health` | | Liveness, with the testnet notice; `niaraWalletProgram` while the deployed niara_wallet program is not a known build (status unchanged) |
 
 **Order types.** Plain orders sign intent v2 (v1 is still accepted, as GTC),
 which carries a `timeInForce`; icebergs sign v3 (below):

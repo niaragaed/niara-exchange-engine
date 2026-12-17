@@ -431,6 +431,11 @@ describe("public endpoints", () => {
 
   it("answers health with the testnet notice, and 404 for unknown chains, markets and routes", async () => {
     expect((await call("/health")).body).toMatchObject({ status: "ok", testnet: true, commit: expect.stringMatching(/^([0-9a-f]{7}|unknown)$/) });
+    expect((await call("/health")).body).not.toHaveProperty("niaraWalletProgram");
+    // The niara_wallet program guard's field while the deployed program is not a known build: status unchanged.
+    const unknown = { status: "unknown" as const, sha256: "ab".repeat(32), size: 123, checkedAt: "2026-12-17T12:00:00.000Z" };
+    app = createApp(service, { maxBodyBytes: MAX_BODY, programHealth: () => unknown });
+    expect(await call("/health")).toMatchObject({ status: 200, body: { status: "ok", niaraWalletProgram: unknown } });
     expect((await call(`/v1/books/sepolia/${SOL_ASSET}`)).status).toBe(404);
     expect((await call(`/v1/books/solana-devnet/${SOL_USDT}`)).body.error).toBe("unknown_market");
     expect((await call("/v1/nothing")).status).toBe(404);

@@ -37,6 +37,7 @@ describe("loadConfig", () => {
       delegateCheck: true,
       webauthnAllowLocalhost: false,
       niaraWalletCacheSecs: 15,
+      niaraWalletProgramCheckSecs: 3_600,
       workerEnabled: false,
       solanaOperatorKeypair: null,
       workerPollSecs: 5,
@@ -70,6 +71,9 @@ describe("loadConfig", () => {
     expect(() => loadConfig({ ...base, WEBAUTHN_ALLOW_LOCALHOST: "on", NODE_ENV: "production" })).toThrow(/local development only/);
     expect(loadConfig({ ...base, RAILWAY_ENVIRONMENT_ID: "test-env-id" }).webauthnAllowLocalhost).toBe(false);
     expect(loadConfig({ ...base, NIARA_WALLET_CACHE_SECS: "0" }).niaraWalletCacheSecs).toBe(0);
+    expect(loadConfig({ ...base, NIARA_WALLET_PROGRAM_CHECK_SECS: "60" }).niaraWalletProgramCheckSecs).toBe(60);
+    expect(() => loadConfig({ ...base, NIARA_WALLET_PROGRAM_CHECK_SECS: "59" })).toThrow("NIARA_WALLET_PROGRAM_CHECK_SECS must be between 60 and 86400");
+    expect(() => loadConfig({ ...base, NIARA_WALLET_PROGRAM_CHECK_SECS: "86401" })).toThrow(/NIARA_WALLET_PROGRAM_CHECK_SECS/);
     expect(() => loadConfig({ ...base, NIARA_WALLET_CACHE_SECS: "301" })).toThrow(/NIARA_WALLET_CACHE_SECS/);
   });
 

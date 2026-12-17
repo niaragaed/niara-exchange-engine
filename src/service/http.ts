@@ -4,6 +4,7 @@ import { cors } from "hono/cors";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { isSolanaAddress } from "../intents/validate.ts";
 import { WALLET_ORIGIN } from "../intents/webauthn.ts";
+import type { ProgramHealth } from "../solana/niara-wallet-program.ts";
 import type { OrderService, Reply } from "./order-service.ts";
 import { NO_CLIENT_IP, RateLimiter } from "./rate-limit.ts";
 import { deployedCommit } from "./version.ts";
@@ -23,7 +24,9 @@ import { deployedCommit } from "./version.ts";
  *   POST /v1/wallets/:wallet/passkeys/recheck        (no body, no auth) cancel the wallet's live orders signed by a
  *                                                    passkey no longer on it, read on-chain now; {cancelled: [ids]}
  *   GET  /health                                     {status: "ok", commit}; "standby" while waiting for the instance lock
- *                                                    (commit: the deployed git commit's short SHA, or "unknown")
+ *                                                    (commit: the deployed git commit's short SHA, or "unknown";
+ *                                                    niaraWalletProgram: present only while the deployed niara_wallet
+ *                                                    program is not a known build; status unchanged)
  *
  * Bodies above `maxBodyBytes` are refused with 413 before they are parsed.
  *
@@ -57,6 +60,12 @@ export interface EdgeOptions {
   log?: (event: string, data?: Record<string, unknown>) => void;
   /** The deployed commit /health reports; default: `deployedCommit()` (RAILWAY_GIT_COMMIT_SHA). */
   commit?: string;
+  /**
+   * The niara_wallet program guard's /health field (src/solana/niara-wallet-program.ts):
+   * shown as `niaraWalletProgram` while the deployed program is not a known build, never
+   * changing `status`. Absent (or null): no field.
+   */
+  programHealth?: () => ProgramHealth | null;
   /**
    * Limits of `POST /v1/wallets/:wallet/passkeys/recheck` (defaults: 6 per minute per
    * wallet, 30 per minute per client IP). The IP key and clock default to `rateLimit`'s.
@@ -144,7 +153,7 @@ export function createApp(service: OrderService, options: EdgeOptions & { maxBod
   });
 
   app.get("/health", (c) =>
-    c.json({ status: "ok", testnet: true, commit: options.commit ?? deployedCommit(), notice: TESTNET_NOTICE }),
+    c.json({ status: "ok", testnet: true, commit: options.commit ?? deployedCommit(), notice: TESTNET_NOTICE, ...programField(options) }),
   );
 
   app.notFound((c) => c.json({ error: "not_found" }, 404));
@@ -208,6 +217,12 @@ function installEdge(app: Hono, options: EdgeOptions): void {
  * platform can switch traffic and stop the previous deployment, and every other path
  * answers 503 `starting` with Retry-After. Nothing is read or written.
  */
+/** `{ niaraWalletProgram }` while the guard reports the program unknown or unreadable, else nothing. */
+function programField(options: EdgeOptions): { niaraWalletProgram?: ProgramHealth } {
+  const field = options.programHealth?.() ?? null;
+  return field === null ? {} : { niaraWalletProgram: field };
+}
+
 export function createStandbyApp(options: EdgeOptions): Hono {
   const app = new Hono();
   installEdge(app, options);
@@ -218,6 +233,7 @@ export function createStandbyApp(options: EdgeOptions): Hono {
       commit: options.commit ?? deployedCommit(),
       notice: TESTNET_NOTICE,
       detail: "waiting for the previous instance to stop and release the single-instance lock; not serving yet",
+      ...programField(options),
     }),
   );
   app.all("*", (c) => {

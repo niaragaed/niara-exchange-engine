@@ -184,6 +184,7 @@ repository or in a `NEXT_PUBLIC_*` variable. The service refuses to start if a
 | `SNAPSHOT_MAX_AGE_SECS` | no | `30` | A snapshot older than this is read again; after 3 reads the order is refused (503 `chain_unavailable`) |
 | `WEBAUTHN_ALLOW_LOCALHOST` | no | `off` | Development only: refused on Railway. Production accepts passkey assertions from `https://wallet.niaraglobal.com` only |
 | `NIARA_WALLET_CACHE_SECS` | no | `15` | How long a Niara wallet's devices read on-chain answer admission checks; settlement always reads the chain |
+| `NIARA_WALLET_PROGRAM_CHECK_SECS` | no | `3600` | How often the deployed niara_wallet program is checked against the builds the engine knows (also once at start; 2 RPC calls each). 60–86400 |
 | `WORKER_ENABLED` | no | `on` | `off` = matches stay pending (no keys needed) |
 | `WORKER_POLL_SECS` | no | `5` | |
 | `WORKER_MAX_ATTEMPTS` | no | `6` | |
@@ -277,6 +278,14 @@ exchange. The Supabase pooler answered `X25519` (classical) on 2026-12-16; that 
 expected until Supabase supports the hybrid. A private RPC URL that shows `"pq":false`
 should be replaced (docs/crypto-policy.md §4). The lines name hosts only, never a path,
 query or key.
+
+**Niara Wallet program (deploy logs).** After `tls_policy` and the first
+`tls_upstream` lines, expect `niara_wallet_program` with `"label":"w7j-2026-12-16"`.
+`niara_wallet_program_unknown` means the program on devnet is a build this engine has
+not been checked against, or could not be read. `/health` then also carries a
+`niaraWalletProgram` field, while its status stays `ok`. Passkey orders keep working
+only while their accounts decode. Check the wallet's recorded builds and vendor the new
+one (`src/solana/niara-wallet-programs.json`) after reviewing its account layouts.
 
 **Markets.**
 

@@ -432,6 +432,25 @@ optional peer chain; `vite` and `@types/node` are pinned directly instead.
 
 ## Solana devnet settlement (`src/solana`, `src/adapters`, `src/worker`)
 
+- **The deployed niara_wallet program is checked (E4a3b).** As Niara Wallet
+  does (`GET /api/program`), the engine reads the program's ProgramData at
+  start (after the TLS policy, before listening) and every
+  `NIARA_WALLET_PROGRAM_CHECK_SECS` (default 3600 s; 2 RPC calls per check,
+  about 650 KB, its own setting rather than the sweep's budget). It hashes
+  the binary exactly as the wallet's `scripts/record-program-binary.ts`
+  records builds: skip the 45-byte header, trim the trailing zero padding,
+  sha256. It compares the result with `src/solana/niara-wallet-programs.json`
+  (vendored from the wallet's `program-binaries.json`; today
+  `w7j-2026-12-16`, `e74be95a…45ee`, 648249 bytes; the wallet repo's own
+  build hashes to it). A known build logs `niara_wallet_program` with its
+  label. An unknown build, or a read that fails or times out (15 s), logs
+  `niara_wallet_program_unknown` (`level: warn`, with the hash and size when
+  read) and adds `niaraWalletProgram` to `/health`, whose status does not
+  change. The service keeps serving because the Wallet and DelegationRecord
+  decoders already answer 503 for a layout they do not know. A new wallet
+  build means a new entry in the vendored list, after its layouts are
+  checked.
+
 - **IDL, not hand-written layouts.** The `niara_exchange` IDL is vendored in
   `src/solana/idl` (a test checks it equals the Solana repo's build, whose
   bytes match the program deployed on devnet). A small Borsh codec driven by

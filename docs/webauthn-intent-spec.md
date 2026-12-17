@@ -234,6 +234,14 @@ passkeys:
   is NOT taken as "not a Niara wallet" (that would cancel its orders): it answers 503
   `chain_unavailable`, and the re-check, the sweep and the settlement worker cancel
   nothing for it.
+- The deployed program itself is checked too (E4a3b, `src/solana/niara-wallet-program.ts`):
+  at start and every `NIARA_WALLET_PROGRAM_CHECK_SECS` (default 3600), the sha256 of its
+  ProgramData (after the 45-byte header, trailing zeros trimmed, the method of the
+  wallet's `scripts/record-program-binary.ts`) is compared with the builds the engine
+  knows (`src/solana/niara-wallet-programs.json`: `w7j-2026-12-16`). A build it does not
+  know, or a program it cannot read, is logged (`niara_wallet_program_unknown`) and
+  shown on `/health` (`niaraWalletProgram`). Nothing else changes: the decoders above
+  already refuse what they cannot read.
 - `publicKey` must equal, byte for byte, one of `Wallet.passkeys[].pubkey` (compressed).
   Otherwise 401 `unknown_passkey`. Any current device may sign an order or cancel any of
   the wallet's orders.

@@ -73,6 +73,12 @@ export interface ServiceConfig {
    * (NIARA_WALLET_CACHE_SECS). Settlement always reads the chain.
    */
   niaraWalletCacheSecs: number;
+  /**
+   * How often the deployed niara_wallet program is read again and checked against the
+   * builds this engine knows (NIARA_WALLET_PROGRAM_CHECK_SECS, 60..86400, default 3600;
+   * 2 RPC calls per check, outside the sweep's budget). Also checked once at start.
+   */
+  niaraWalletProgramCheckSecs: number;
   /** The settlement worker runs in this process (it needs the operator keypair). */
   workerEnabled: boolean;
   /**
@@ -287,6 +293,7 @@ export function loadConfig(env: Env = process.env): ServiceConfig {
     delegateCheck: bool(env, "DELEGATE_CHECK", true),
     webauthnAllowLocalhost: webauthnAllowLocalhost(env, platform),
     niaraWalletCacheSecs: int(env, "NIARA_WALLET_CACHE_SECS", 15, 0, 300),
+    niaraWalletProgramCheckSecs: int(env, "NIARA_WALLET_PROGRAM_CHECK_SECS", 3_600, 60, 86_400),
     corsOrigins: corsOrigins(env["CORS_ORIGINS"]),
     rateLimitReadsPerMin: int(env, "RATE_LIMIT_READS_PER_MIN", 300, 1, 100_000),
     rateLimitWritesPerMin: int(env, "RATE_LIMIT_WRITES_PER_MIN", 30, 1, 10_000),
