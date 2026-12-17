@@ -10,10 +10,12 @@ import { closeAfterTest, closeStarted } from "../helpers/teardown.ts";
 import { DAY, SOL_ASSET, SOL_PROGRAM, SOL_USDT, solanaIntent, solanaSigner, type SolanaSigner } from "../intents/fixtures.ts";
 
 /**
- * A timed-out test must not affect the next one (E4a3c). The first test's placement is
- * stalled, on purpose, before its transaction, until after the test has timed out; the
- * next test must still start on an empty database with a healthy service, and the
- * stalled placement must never land in it. TESTNET ONLY: patterned test addresses.
+ * A timed-out test must not affect the next one (E4a3c). What a timeout leaves behind is a
+ * test that has ended while its work still runs: the first test below ends, on purpose,
+ * while its placement is stalled before its transaction (E4a3d: a plain test asserting
+ * exactly that, no expected failure). The teardown must wait for it; the next test must
+ * start on an empty database with a healthy service, and the stalled placement must never
+ * land in it. TESTNET ONLY: patterned test addresses.
  *
  * Before E4a3c the next test failed: each engine numbers its orders from seq 1, so the
  * stalled placement and the next test's both wrote seq 1, and the later one hit
@@ -29,6 +31,8 @@ let alice: SolanaSigner;
 let fatal: unknown[] = [];
 /** While set, every transaction waits for it before it starts (the artificial stall). */
 let gate: Promise<void> | undefined;
+/** The first test's placement, still running when that test ends. */
+let leftBehind: Promise<number> | undefined;
 
 function gated(db: Database): Database {
   return {
@@ -97,14 +101,20 @@ function deps(): OrderServiceDeps {
 }
 
 describe("a timed-out test does not leak into the next one", () => {
-  // Expected to fail by timing out: its placement is stalled for STALL_MS, past the
-  // 300 ms timeout. The placement keeps running after vitest gives up on the test.
-  it.fails("a placement stalled past the test timeout (times out on purpose)", { timeout: 300 }, async () => {
+  it("a test ends while its placement is still running (what a timeout leaves behind)", async () => {
     gate = new Promise((release) => setTimeout(release, STALL_MS));
-    expect(await submitSell(service)).toBe(201);
+    leftBehind = submitSell(service);
+    const after300ms = await Promise.race([
+      leftBehind.then((status) => `finished ${status}`),
+      new Promise<string>((r) => setTimeout(() => r("still running"), 300)),
+    ]);
+    expect(after300ms).toBe("still running");
+    expect(await orderRows()).toBe(0);
   });
 
   it("the next test starts on an empty database, its service answers, and the stalled placement never lands", async () => {
+    // The teardown waited for it: it finished and was stored before this test's reset.
+    expect(await leftBehind).toBe(201);
     expect(await orderRows()).toBe(0);
     expect(await submitSell(service)).toBe(201);
     // Longer than the stall: had the previous test's placement still been running, it
