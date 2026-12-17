@@ -22,39 +22,42 @@ migrations applied by hand; a deploy never applies one.
    Pick `niara-exchange-engine` and the branch to deploy. Railway builds from GitHub,
    so the commits must be pushed first. The alternative is `railway up` from a local
    checkout with the Railway CLI.
-2. **Builder: the `Dockerfile`.** The service settings may show the builder as
-   `RAILPACK`, the default for new services. What decides the build:
+2. **Builder: the `Dockerfile`, by detection.** The service settings may show the builder
+   as `RAILPACK`, the default for new services. That does not decide the build:
 
-   - **`railway.json`** at the repository root sets only `build.builder: "DOCKERFILE"`
-     and `build.dockerfilePath: "Dockerfile"`. Railway's Config as Code reference,
-     "Configurable settings": "Specify the builder" (`RAILPACK` (default) or
-     `DOCKERFILE`) and "Dockerfile path". A root `railway.json` is read for a service
-     whose settings show no Config File path (Infrastructure as Code, "Migrating from
-     Config as Code", "No Config File path set"), and "Configuration defined in code
-     will always override values from the dashboard". Nothing else is in the file:
-     deploy, healthcheck, region and replicas stay dashboard settings (the table
-     below).
-   - **Its limit.** Railway has deprecated Config as Code: "Existing Config as Code
-     files stop being read on 2027-01-01 (hard cutoff)", and "New services cannot opt
-     into Config as Code". After that date `railway.json` is ignored. Its replacement
-     is Infrastructure as Code (`.railway/railway.ts`, `build: { builder: "DOCKERFILE",
-     dockerfilePath: "Dockerfile" }`). Railway does not read it during deploys: it is
-     applied with `railway config plan` / `railway config apply`. "By default the file
-     owns every variable on its services", so a file without the service's variables
-     would remove them. That migration is a separate, reviewed step, not done here.
-   - **Detection,** independent of both: "Railway will always build with a Dockerfile
-     if it finds one" (Config as Code reference, "Specify the builder"). It looks for a
-     file named exactly `Dockerfile` at the root of the source directory (Dockerfiles,
-     "How it works").
+   - **Detection.** "Railway will always build with a Dockerfile if it finds one"
+     (Config as Code reference, "Specify the builder"). "When building a service,
+     Railway will look for and use a Dockerfile at the root of the source directory",
+     and "the Dockerfile must be named Dockerfile with a capital D" (Dockerfiles, "How it
+     works"). This repository has exactly that file, and nothing else selects the
+     builder: there is no `railway.json`, no `railway.toml` and no `.railway/` here, and
+     `RAILWAY_DOCKERFILE_PATH` is not set.
+   - **No Config File path.** The service settings must show no Config File path. A
+     stored path survives the file: "Deleting the file in git does not clear the stored
+     path", and "If the path is still set and the file is gone from the deployed commit,
+     the build reports that the config file was not found" (Infrastructure as Code,
+     "Migrating from Config as Code"). If one is shown, clear it in the service settings
+     before the next deploy. Clearing it changes no other setting.
 
-   None of this is proof of what ran. **After every deploy, check first:**
+   **After every deploy, check first,** in this order:
 
-   1. The build log shows Railway's line `Using detected Dockerfile!`, then the
+   1. The build log shows Railway's detection line, `Using detected Dockerfile!`
+      (Dockerfiles: "Railway notifies you when it's using the Dockerfile in the build
+      process with the following message in the logs"), then the
       `FROM node:22.24.0-bookworm-slim@sha256:bb1bfa8e…` step.
    2. The deploy log's `tls_policy` line, right after `starting`, shows
       `"node":"22.24.0"` and `"openssl":"3.5.10"` (with `"pq":true`). Railpack would
       bring another Node build and another OpenSSL. If the versions differ, the image
       was not built from this `Dockerfile`: stop and find out why before going on.
+
+   **Background: Config as Code is deprecated.** Railway's Config as Code page: "Existing
+   railway.json / railway.toml files continue to work for services that already use them
+   until 2027-01-01 (hard cutoff). New services cannot opt into Config as Code." E4a3b
+   added a `railway.json` that only set the builder; it was never pushed, and E4a3c
+   removed it, so the cutoff does not touch this service. Its successor, Infrastructure as
+   Code (`.railway/railway.ts`, applied with `railway config plan` / `apply`), is not
+   used here. "By default the file owns every variable on its services", so adopting it
+   is a separate decision, and never one that takes over the production variables.
 
    The other settings below are service settings in the dashboard.
 3. **Service settings** (the service's Settings tab):

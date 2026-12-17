@@ -698,6 +698,18 @@ Production testnet API at `https://api.niaraglobal.com`. Testnet only.
   pins Node 22.23.4 and the start command. The healthcheck path, the replica
   count (1) and the restart policy stay service settings, documented in the
   deploy guide.
+- **No `railway.json`: the build relies on Dockerfile detection (E4a3c).**
+  The file added in E4a3b was removed before it was ever pushed. Railway's
+  Config as Code is deprecated: existing files work only for services that
+  already use them, until 2027-01-01, and new services cannot opt in. A
+  Config File path, once stored, blocks `railway config plan` and is not
+  cleared by deleting the file in git. What decides the build is Railway's
+  rule that a root `Dockerfile` is always built. The post-deploy checks are
+  the build log's `Using detected Dockerfile!`, then the `tls_policy` line.
+  The service settings must show no Config File path (deploy guide §1).
+  Infrastructure as Code (`.railway/railway.ts`) is not adopted. Adopting it
+  is a separate decision, and it must never take over the production
+  variables. The E4a3b entry above describes the superseded state.
 - **Runtime pinned by tag and digest: Node 22.24.0 (E4a3c).** 22.24.0 is
   the 2026-12-09 security release of the 22.x line (OpenSSL 3.5.10; high- and
   medium-severity `tls`, `https` and `http2` fixes). 22.23.4 predated both the
