@@ -554,14 +554,57 @@ shutdown is unchanged.
   null, and the next start sent a second transaction for a match whose first
   one was still in flight. Now the adapters report the id once the transaction
   is signed (`onSigned`): the Solana signature, or keccak256 of the signed EVM
-  bytes. The worker stores it before anything is broadcast. An id recorded but
-  never broadcast is final once it can no longer land. On Solana that is 300 s
-  after it was recorded, as before. On EVM it is 600 s when the node does not
-  know it and this process no longer holds its bytes
-  (`EVM_UNKNOWN_ATTEMPT_MAX_AGE_SECS`). While this process holds the bytes, a
-  transaction the node forgot is sent again unchanged, so a send that failed
-  in flight cannot stall a match. No migration: `settlements.tx_hash` already
-  existed. Details and file:line evidence: `docs/settlement-idempotency.md` §4.
+  bytes. The worker stores it before anything is broadcast. No migration:
+  `settlements.tx_hash` already existed. (E4a3d decided a restarted attempt's
+  finality by its age, 300 s on Solana and 600 s on EVM; E4a3e replaced that
+  with chain data only, below.) Details and file:line evidence:
+  `docs/settlement-idempotency.md` §4.
+- **Restart rules from chain data only, never the wall clock (E4a3e).** What
+  decides an attempt's finality lived only in memory, so after a restart the
+  adapters fell back on the clock; a chain halted for longer would have had a
+  live attempt declared failed and a second one sent. Now:
+  - **The attempt's metadata is stored before its broadcast.** Migration
+    `20261217120000_settlement_attempts` adds `settlements.signed_tx`,
+    `last_valid_block_height` (Solana) and `evm_nonce` (EVM). A check applies
+    only when signed bytes are set, so rows written before stay valid.
+    `onSigned` writes the id, the bytes and the chain's field in one
+    statement; if it fails, nothing is broadcast. The columns are internal
+    (no grant, policy, view, function or route; proven by a test). The
+    service refuses to start without the migration.
+  - **Solana: block height only.** A status decides as before. With no status,
+    the attempt is failed once the FINALIZED block height passes the stored
+    last valid height; until then the stored bytes are sent again (same
+    signature) and it stays pending, so a halted chain keeps it pending. The
+    finalized height is read before the status. A row written before the
+    migration is bounded at first sight by H0 = the confirmed block height,
+    final once finalized passes H0 + 150 (Agave's `MAX_PROCESSING_AGE`), and
+    logged `legacy_attempt`.
+  - **EVM: nonce only.** A receipt decides; landed needs the match's `Settled`
+    event. Without one, the stored bytes are sent again (same hash and nonce).
+    Any refusal only leads to the nonce check. The attempt is failed only once
+    the mined nonce has passed its nonce and the match is not settled; a
+    same-nonce sibling that settled it counts as landed. As the operator's
+    next nonce, unmined for `EVM_REPLACE_AFTER_BLOCKS` blocks (default 50,
+    5 to 100000), it is replaced with the SAME nonce and both fees raised 15%;
+    geth and reth refuse less than 10% (`--txpool.pricebump`). It is replaced
+    by a 0-value cancellation instead once the match can no longer land
+    before expiry, or when the settle would now revert. A row without a nonce
+    is bounded at first sight by its node-known nonce, or else by P0 = the
+    pending nonce count (logged `legacy_attempt`); its replacement uses that
+    nonce. If the old nonce was lower than P0, NiaraSettlement's replay guard
+    is what refuses a second settlement.
+  - **An RPC that answers another transaction id.** Our id stays
+    authoritative and the RPC's is never stored. Each mismatch is logged
+    `rpc_id_mismatch` (error) and treated as possibly broadcast (no new send).
+    After 3 in one process the chain's sends pause until a restart
+    (`settlement_paused`, `rpc_untrusted`): no settlement, replacement or
+    rebroadcast. Reads, expiry and admission are unchanged, and `/health`
+    shows `settlementRpc`.
+
+  `SOLANA_UNKNOWN_ATTEMPT_MAX_AGE_SECS` and `EVM_UNKNOWN_ATTEMPT_MAX_AGE_SECS`
+  are gone. Details and file:line evidence: `docs/settlement-idempotency.md`
+  §4. **Deploy order:** apply the migration in production before
+  `git push origin main:production` (`docs/deploy-railway.md`).
 
 ## EVM testnet settlement (`src/evm`, `src/adapters/evm-adapter.ts`)
 
@@ -981,9 +1024,6 @@ wallet's own orders belongs with the mainnet sign-in above.
 
 - HyperEVM testnet: no v1 deployment yet; its settings are in the config
   file (legacy gas, 3M small-block cap) but the adapter refuses it.
-- EVM: no replacement or speed-up of a stuck transaction (same nonce, higher
-  fee); a settlement left pending past its receipt timeout is retried by the
-  worker and waited for, but never repriced.
 - A `none` failure leaves both orders stale; nothing re-offers them
   automatically (an operator or the wallets decide).
 - A stale order never returns to the book (spec §5 allows
@@ -1141,4 +1181,10 @@ These go to `niara-exchange-solana`, which owns the spec.
     **an iceberg hides size from the book, not from the chain**. Fills are
     public once settled.
 16. **§9.13 item 2.** Mark iceberg orders done, pointing to items 12 to 15.
-
+17. **§2 and §5, settlement restart rules (E4a3e).** Replace the wall-clock
+    restart path (`sentAt`, `SOLANA_UNKNOWN_ATTEMPT_MAX_AGE_SECS`,
+    `EVM_UNKNOWN_ATTEMPT_MAX_AGE_SECS`) with the rules from chain data only:
+    the stored attempt metadata, Solana by block height, EVM by nonce with a
+    same-nonce replacement of a stuck attempt, the legacy H0/P0 bounds, and the
+    RPC id mismatch pause. Exact text: `docs/proposed-spec-edits-e4.md`,
+    Edits 13 to 17.

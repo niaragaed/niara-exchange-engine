@@ -73,13 +73,14 @@ const SETTLE = idlInstruction("settle");
  * How many blocks a blockhash stays valid after the block it was taken from: Agave's
  * `MAX_PROCESSING_AGE` (150). `getLatestBlockhash` answers `lastValidBlockHeight =`
  * the bank's block height `+ 150 - age` (Agave `Bank::get_blockhash_last_valid_block_height`).
- * Solana's docs (solana.com/developers/docs/core/transactions/confirmation): "If the
- * transaction has not landed in a block before that blockhash is more than 150 blocks
- * old, about 30 seconds at 200ms slots, the network drops it and it can never be
- * processed." The cookbook (solana.com/developers/cookbook/transactions/confirmation)
- * says to poll `getBlockHeight` at `finalized` "until it returns a block height greater
- * than the previously returned last valid block height". Used only to bound a legacy
- * attempt, whose height was not stored.
+ * Solana's docs (solana-foundation/solana-com,
+ * apps/docs/content/docs/en/core/transactions/confirmation.mdx): "If the transaction has
+ * not landed in a block before that blockhash is more than 150 blocks old, about 30
+ * seconds at 200ms slots, the network drops it and it can never be processed." The
+ * cookbook (apps/docs/content/cookbook/transactions/confirmation.mdx) says to poll
+ * `getBlockHeight` at `finalized` "until it returns a block height greater than the
+ * previously returned last valid block height". Used only to bound a legacy attempt,
+ * whose height was not stored.
  */
 export const BLOCKHASH_VALIDITY_BLOCKS = 150;
 

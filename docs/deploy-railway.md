@@ -325,6 +325,21 @@ not been checked against, or could not be read. `/health` then also carries a
 only while their accounts decode. Check the wallet's recorded builds and vendor the new
 one (`src/solana/niara-wallet-programs.json`) after reviewing its account layouts.
 
+**Settlement RPCs (health and logs, E4a3e).** While the worker runs, `/health` also
+carries `settlementRpc`: per settlement chain, `idMismatches` (how often its RPC answered
+a send with another transaction id than the one computed from the signed bytes) and
+`paused`. Its status stays `ok`. Expect `{"idMismatches":0,"paused":false}` for every
+chain. Each mismatch logs `rpc_id_mismatch` (error: the chain, the RPC's host, the
+expected and the returned id). After 3 on a chain, the process logs `settlement_paused`
+(error, `"reason":"rpc_untrusted"`), and nothing more is sent on that chain until the
+service restarts. Matches on that chain wait; reads and order placement keep working.
+Replace the RPC (its URL variable, section 3), then redeploy or restart. Two more lines
+to recognise:
+- `legacy_attempt` (warn): a settlement recorded before migration
+  `20261217120000_settlement_attempts`, bounded from chain data at first sight.
+- `settlement_attempt` with `"outcome":"replaced"`: an EVM transaction stuck for
+  `EVM_REPLACE_AFTER_BLOCKS` blocks, replaced with the same nonce and higher fees.
+
 **Markets.**
 
 ```bash
@@ -415,6 +430,17 @@ wait, for example a local `npm start` against the same database.
    - Stop any local instance that uses the same database.
    - Confirm every migration in the README table is applied. The service refuses to
      start with `SchemaNotReadyError` otherwise.
+   - **E4a3e:** apply `supabase/migrations/20261217120000_settlement_attempts.sql` in
+     production BEFORE `git push origin main:production`. The build that carries it
+     refuses to start without the migration. The build running before it (71e3cfb) keeps
+     working on the migrated schema: the new columns are nullable, and the check applies
+     only to rows with signed bytes, which that build never writes.
+   - **Rolling back past E4a3e** (to a build before `28884d4`) once this build has run:
+     first clear the attempt metadata, with
+     `update public.settlements set signed_tx = null, last_valid_block_height = null, evm_nonce = null where signed_tx is not null;`
+     Otherwise the older build's settlement writes can violate the check (a `tx_hash`
+     cleared while signed bytes remain) or leave stale bytes behind. Cleared rows are
+     then handled by the legacy rules (`legacy_attempt`) when this build returns.
 2. **Create the Railway service** with the settings of section 1.
 3. **Set the variables** of section 3:
    - Secrets sealed, keys pasted as in section 4.

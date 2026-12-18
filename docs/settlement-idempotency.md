@@ -98,17 +98,18 @@ racing sends.
 - `SettlementAdapter.settle(match, { onSent })` reports the tx hash the moment the chain
   has it; the worker stores it at once (`settlements.status = submitted`, `tx_hash`), so it
   survives a restart and is visible in `GET /v1/matches/:id` while unresolved.
-- `SettlementAdapter.attemptState(match, { txHash, sentAt })` reads the chain and answers
-  `landed`, `failed` (final: can never land) or `pending` (may still land):
+- `SettlementAdapter.attemptState(match, attempt)` reads the chain and answers `landed`,
+  `failed` (final: can never land) or `pending` (may still land). Since E4a3e the
+  attempt carries what the database stored before its broadcast (signed bytes, Solana
+  last valid block height, EVM nonce), and the answer never depends on the wall clock;
+  section 4 has the rules:
   - **Solana**: signature status with history (confirmed/finalized: landed; landed with an
     error: final). No status: final only once the **finalized** block height has passed
-    the attempt's `lastValidBlockHeight` (its blockhash expired). After a restart that
-    height is unknown: final only after 5 minutes with no status (a blockhash lives 150
-    blocks, about 60-90 s).
-  - **EVM**: receipt (success: landed; reverted: final). No receipt: final only once the
-    operator's **mined** nonce has passed the attempt's nonce (another transaction used
-    it). A transaction the node forgot is not final by itself; a new send would then reuse
-    the same free nonce, so at most one of the two can be mined.
+    the attempt's stored `lastValidBlockHeight` (its blockhash expired); until then its
+    stored bytes are sent again.
+  - **EVM**: receipt (success with the match's `Settled` event: landed; reverted, or
+    mined without it: final). No receipt: its stored bytes are sent again, and it is
+    final only once the operator's **mined** nonce has passed the attempt's nonce.
   - An RPC error while reading is thrown and the worker treats it as `pending`.
 - The worker resolves the previous attempt right after the replay-guard check and
   **before** expiry, coverage or a new send. While it is `pending`: no new send, no
@@ -126,78 +127,141 @@ duplicated": lands late, expires, RPC error and restart, no expiry while in flig
 race), `test/adapters/solana-adapter.test.ts` ("Solana attempt state"),
 `test/evm/evm-adapter.test.ts` ("EVM attempt state").
 
-## 4. Killed while sending: the id is recorded before the broadcast (E4a3d)
+## 4. Killed while sending, and restarts: decided by chain data only (E4a3d, E4a3e)
 
 A SIGKILL (a shutdown drain past its bound, a crash, an OOM kill) can hit the process
 while a settlement transaction is being handed to the chain.
 
 **Before E4a3d:** the worker wrote `settling` with `tx_hash = null`, the adapter
-broadcast, and only then did `onSent` write the id (Solana: `send`, then `onSent`;
-EVM: `sendRawTransaction`, then `onSent`). A kill between the broadcast and that write
-left `tx_hash = null`. The next start reads `lastAttempt` only from a `submitted` row
-with a hash (`src/db/settlements.ts:99-102`), so it had nothing to resolve:
-- If the transaction had already landed, step 1 (`findSettlement`) found it, and the
-  match was recorded correctly.
-- If it was still in flight, the new worker **sent a second transaction**. The chain
-  allows only one settlement, so the loser fails, but it costs a fee.
+broadcast, and only then did `onSent` write the id. A kill between the broadcast and
+that write left `tx_hash = null`, and a transaction still in flight was **sent a second
+time** by the next start (the chain refuses the second settlement, but it costs a fee).
 
-`test/worker/restart-after-kill.test.ts` reproduced this on both chains before the fix.
+**E4a3d** recorded the id before the broadcast. But what decides whether an attempt is
+final lived only in memory (Solana `lastValidBlockHeight`, EVM nonce and signed bytes),
+so after a restart the adapters fell back on the wall clock
+(`SOLANA_UNKNOWN_ATTEMPT_MAX_AGE_SECS` = 300, `EVM_UNKNOWN_ATTEMPT_MAX_AGE_SECS` = 600,
+measured from the row's `updated_at`). A chain that halts for longer than that would
+have had a live attempt declared failed and a second one sent.
 
-**Now:** the transaction's id is fixed once it is signed, so the adapters hand it to the
-worker **before** the broadcast (`SettleHooks.onSigned`), and the worker writes it
-(`submitted`, `tx_hash`, `src/worker/worker.ts:313`). If that write fails, nothing is
-broadcast. How the next start finds the match and its transaction:
+**Now (E4a3e):** the clock decides nothing about an attempt. Once the transaction is
+signed, the adapter hands the worker its id, its exact signed bytes and its chain's field
+(`SettleHooks.onSigned`, `solana-adapter.ts:227`, `evm-adapter.ts:471`), and the worker
+writes them in ONE statement (`recordSignedAttempt`, `src/db/settlements.ts:212`;
+`worker.ts:345`), into `settlements.signed_tx`, `last_valid_block_height` (Solana) and
+`evm_nonce` (EVM) (migration `20261217120000_settlement_attempts`). If that write fails,
+nothing is broadcast, then or later: the EVM adapter keeps an attempt in memory only
+after it is recorded. These three columns are internal: no grant, policy, view, function
+or route serves them (`test/db/settlement-attempts.test.ts`).
 
-1. `nextMatchToSettle` (`src/db/settlements.ts:44`) returns the oldest `pending` or
-   `settling` match, with `lastAttempt = { txHash, sentAt }` (sentAt: the row's
-   `updated_at`) (`:99-102`). The worker takes it as `previous` (`worker.ts:240`).
-2. Step 1, before anything else: `adapter.findSettlement` (`worker.ts:251`). If the
+How the next start finds the match and its transaction:
+
+1. `nextMatchToSettle` (`src/db/settlements.ts:50`) returns the oldest `pending` or
+   `settling` match, with `lastAttempt` = the `submitted` row's id and stored metadata
+   (`:108-115`). The worker takes it as `previous` (`worker.ts:262`).
+2. Step 1, before anything else: `adapter.findSettlement` (`worker.ts:273`). If the
    match is settled on-chain, it is confirmed with the transaction that settled it.
-3. Step 2: `attemptState(previous)` (`worker.ts:256-258`). `landed`: confirmed with that
-   id. `pending`: no new send, no failure; after `maxAttempts` rounds the match is left
-   `settling` with its id for the next poll (`worker.ts:427-432`). `failed`: it can never
-   land, so a new attempt may be sent.
-4. `confirm` (`worker.ts:501`) first records the landing slot through `onSettled`
-   (`worker.ts:504`; `main.ts:163` reads the Solana signature status slot, `main.ts:169`
-   the EVM receipt's block number), then writes `confirmed` with the id.
+3. Step 2: `attemptState(previous)` (`worker.ts:278`). `landed`: confirmed with that id.
+   `pending`: no new send, no expiry, no failure; after `maxAttempts` rounds the match is
+   left `settling` with its id for the next poll (`worker.ts:495`). `failed`: it can
+   never land, so a new attempt may be sent.
+4. `confirm` (`worker.ts:564`) records the landing slot through `onSettled`, then writes
+   `confirmed` with the id.
 
-Per chain:
+**Solana: block height only** (`attemptState`, `solana-adapter.ts:142`):
+- The id is the transaction's first signature, base58 (`:226`).
+- The finalized block height is read BEFORE the signature status (`:148`): once it has
+  passed the bound, every block that could hold the transaction is finalized, so the
+  status read next sees it if it landed.
+- A status decides as before: landed with an error is `failed`; confirmed or finalized
+  is `landed`; processed is `pending`.
+- No status and finalized block height > stored `last_valid_block_height` (`:162`):
+  `failed`, its blockhash expired. Otherwise the stored bytes are sent again (same
+  signature, `rebroadcast`, `:195`) and the attempt stays `pending`. A new transaction is
+  never built while the blockhash may still be valid. A halted chain (block height
+  frozen) keeps the attempt `pending` however long the halt lasts.
+- A row written before E4a3e has no stored height. At its first observation by this
+  process, H0 = `getBlockHeight("confirmed")` (`lastValidOf`, `:172`), and the attempt
+  is final once the finalized height passes H0 + 150 (`BLOCKHASH_VALIDITY_BLOCKS`,
+  `:85`). It is logged `legacy_attempt` (warn). The 150 is Agave's `MAX_PROCESSING_AGE`
+  ("The maximum age of a blockhash that will be accepted by the leader", solana-sdk
+  `clock`), and `getLatestBlockhash` answers `lastValidBlockHeight` = block height + 150 −
+  the blockhash's age (Agave `Bank::get_blockhash_last_valid_block_height`), so a
+  blockhash in use at H0 is valid at most until H0 + 150. Solana's docs (source:
+  `solana-foundation/solana-com`, `apps/docs/content/docs/en/core/transactions/confirmation.mdx`):
+  "If the transaction has not landed in a block before that blockhash is more than 150
+  blocks old, about 30 seconds at 200ms slots, the network drops it and it can never be
+  processed." The cookbook (`apps/docs/content/cookbook/transactions/confirmation.mdx`) says to poll `getBlockHeight` at `finalized` "until it
+  returns a block height greater than the previously returned last valid block height".
 
-- **Solana.** The id is the transaction's first signature, base58
-  (`solana-adapter.ts:171`). It is recorded (`:173`) before `send` (`:174`).
-  `findSettlement` (`:112`) reads the `["settled", match_id]` record, then its oldest
-  successful signature (`settleTransactionOf`, `:202`). `attemptState` (`:119`) reads
-  the signature status with history. Without a status, and after a restart (its
-  `lastValidBlockHeight` unknown), the attempt is `pending` until it is
-  `SOLANA_UNKNOWN_ATTEMPT_MAX_AGE_SECS` (300 s, `:65`) old. Its blockhash has long
-  expired by then, so it can never land: a signature recorded but never broadcast costs
-  at most that wait.
-- **EVM.** The id is keccak256 of the signed bytes (`evm-adapter.ts:267`). It is
-  recorded (`:271`) before `sendRawTransaction` (`:272`). `findSettlement` (`:176`)
-  reads `settledMatches(matchId)` (`isSettled`, `:348`), then the transaction of the
-  match's `Settled` event (`settleTransactionOf`, `:355`). `attemptState` (`:181`):
-  - a receipt means landed or reverted;
-  - otherwise the attempt's nonce against the operator's mined nonce.
-  - If the node does not know the transaction and this process signed it, the same
-    signed bytes are sent again (`:197-201`): same hash, same nonce, never a second
-    transaction.
-  - After a restart the bytes are gone. A transaction unknown to the node is then
-    `pending` until `EVM_UNKNOWN_ATTEMPT_MAX_AGE_SECS` (600 s, `:80`) after it was
-    recorded, since it may never have been broadcast. Then it is `failed`. The new send
-    takes the operator's next free nonce, so it competes with the old transaction if
-    that one still exists somewhere, and the contract's replay guard settles any tie.
+**EVM: nonce only** (`attemptState`, `evm-adapter.ts:260`):
+- The id is keccak256 of the signed bytes (`:469`).
+- A receipt decides (`fromReceipt`, `:303`): success with the match's `Settled` event is
+  `landed`; reverted, or success without it (a cancellation used the nonce), is
+  `failed`.
+- No receipt: the stored bytes are sent again (same hash, same nonce, `rebroadcast`,
+  `:314`). Whatever the node answers ("already known", "nonce too low", ...) only leads
+  to the nonce check, never to a new send.
+- `failed` only once the operator's MINED nonce (`latest`) has passed the attempt's
+  nonce and there is no receipt for it (`:270`). If the match is settled anyway, by a
+  same-nonce sibling (the attempt a replacement replaced, or the reverse), it is
+  `landed` with the transaction that settled it (`:275`).
+- `pending` otherwise. Blocks, never seconds: once the attempt is the operator's next
+  nonce to be mined and has stayed unmined for `EVM_REPLACE_AFTER_BLOCKS` blocks
+  (default 50, counted from its first observation by this process, `:284-289`), it is
+  `stuck`. An attempt behind an earlier unmined nonce waits and is never stuck (`:288`):
+  replacing it could not help. A halted chain produces no blocks, so nothing is
+  replaced.
+- A `stuck` attempt is replaced by the worker (`replaceStuck`, `worker.ts:442`;
+  `replace`, `evm-adapter.ts:372`) with the SAME nonce and both fees raised by
+  `REPLACEMENT_BUMP_PCT` = 15% over the stuck attempt's (parsed from its stored bytes),
+  or the node's current fee if higher (`prepare`, `:490`). geth refuses a replacement
+  unless both the fee cap and the tip rise by at least `--txpool.pricebump` ("Price bump
+  percentage to replace an already existing transaction", default 10); reth's
+  `--txpool.pricebump` defaults to 10 too. If the match can no longer land before
+  `expires_at` (the deadline margin, spec §2), the replacement is a cancellation instead
+  (a 0-value transfer to the operator, `:455`). Mined, it frees the nonce, the attempt
+  is `failed`, and the match fails as expired. If the settle would now revert, the
+  replacement is a cancellation too. The replacement is recorded before its broadcast
+  like any send and does not count as a new attempt. A fresh nonce is never used while
+  the attempt's nonce is unmined.
+- A row written before E4a3e has no stored nonce. At its first observation by this
+  process (`legacyBound`, `:332`): if the node still has the transaction, its own nonce;
+  otherwise P0 = `getTransactionCount("pending")`. The old nonce was taken from that
+  count when nothing else of the operator was pending, so it is at most P0. It is logged
+  `legacy_attempt` (warn, with `p0` and `source`). Final once the mined nonce passes the
+  bound; when stuck, the replacement uses nonce P0. **If the old nonce was lower than P0,
+  both transactions can be mined, and NiaraSettlement's replay guard (`settledMatches`)
+  is what refuses the second settlement.**
 
-The tests in `test/worker/restart-after-kill.test.ts`, per chain, use the real adapter
-over the mocked chain and the real worker on PGlite; the killed worker hangs in its
-send:
-- killed right after the broadcast, the transaction landing before the restart;
-- killed right after the broadcast, still in flight at the restart (no send; recorded
-  once it lands);
-- killed after recording but before the broadcast (no send while it could land, then
-  exactly one).
+**An RPC that answers another id** (`src/adapters/rpc-id-guard.ts`): our id is
+authoritative and is the one recorded; the RPC's is never stored. Every mismatch, on a
+send (`solana-adapter.ts:232`, `evm-adapter.ts:478`) or a rebroadcast, is logged
+`rpc_id_mismatch` (error: chain, the RPC's host only, expected and returned id) and
+counted per chain. The send is treated as possibly broadcast: no new send; the attempt
+goes through `attemptState` with our id. After `RPC_ID_MISMATCH_LIMIT` = 3 in one
+process, nothing more is SENT on that chain until the service restarts (no settlement, no
+replacement, no rebroadcast): `settlement_paused` (error, reason `rpc_untrusted`). The
+worker leaves that chain's matches as they are (`paused`, `worker.ts:333`). Reads,
+expiry and order admission are unchanged. `/health` shows `settlementRpc` per chain
+(`{ idMismatches, paused }`, `main.ts:199`).
 
-Each ends with the match `settled` / `confirmed` with the transaction's id, the
-landing slot of that transaction, one transaction on the chain, and no failure.
+Tests:
+- `test/worker/restart-after-kill.test.ts`, per chain (the killed worker hangs in its
+  send):
+  - killed right after the broadcast, the transaction landing before the restart;
+  - killed right after the broadcast, still in flight at the restart (no send; recorded
+    once it lands);
+  - killed after recording but before the broadcast (Solana: the same bytes again while
+    the blockhash is valid, then exactly one new send; EVM: the same bytes again, mined).
+- `test/worker/deterministic-restart.test.ts`:
+  - Solana: a halted chain with the clock an hour ahead; a kill before the broadcast,
+    then the rebroadcast lands; a legacy row and H0; a refused record write.
+  - EVM: a dropped transaction; stuck, then replaced; stuck at expiry, then cancelled;
+    the nonce used by another transaction; a legacy row and P0; a refused record write.
+  - Wrong RPC ids: logged, the chain paused after 3, `/health`.
+- Unit tests: `test/adapters/solana-adapter.test.ts`, `test/evm/evm-adapter.test.ts`,
+  `test/adapters/rpc-id-guard.test.ts`.
 
 ## 5. Tracing: one `settlement_attempt` log line per step
 
@@ -205,7 +269,8 @@ Every step of every attempt logs one JSON line (`event: "settlement_attempt"`) w
 `matchId`, `chain`, `chainId` (CAIP-2), `attempt`, `txHash` (Solana signature / EVM hash,
 null before a send), `outcome` and `errorClass`, plus `error`/`reason`/`fault`/`delayMs`
 where they apply. Outcomes: `sent`, `confirmed`, `already_settled`, `in_flight`,
-`not_landed`, `retry`, `failed`, `unresolved`. Error classes: a `SettlementFailure` kind
+`replaced` (EVM, with `replaces` and `cancel`), `replace_failed`, `not_landed`, `retry`,
+`failed`, `unresolved`. Error classes: a `SettlementFailure` kind
 (`transient`, `program`, `account`, `operator_funds`, `precondition`), or `expired`,
 `coverage`, `unclassified`. Error texts are URL-scrubbed in the worker (`<url>`), and the
 service's log function redacts every configured secret on top (database URL, private RPC

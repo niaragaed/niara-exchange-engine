@@ -1,4 +1,4 @@
-# Proposed spec edits: passkey-signed orders (E4a) and aggregate coverage (E4a2)
+# Proposed spec edits: passkey-signed orders (E4a), aggregate coverage (E4a2) and settlement restart rules (E4a3e)
 
 For `niara-exchange-solana/EXCHANGE-MULTICHAIN-DESIGN.md`, which is edited only in that
 repo. Founder decisions W1-W9 of 2026-12-06 (`docs/wallet-settlement-design.md` §6.4, §7).
@@ -16,6 +16,65 @@ and a sweep for coverage that drifts after admission (Edit 12).
 E4a3b (5c3184b, 8320bda) sharpens Edit 2 and Edit 12. An unknown landing slot is never
 replaced by a stand-in: the match stays unsettled until the slot can be read. The sum is
 read atomically against fills, at admission and in the sweep.
+
+E4a3e (28884d4, d2b3bfd, fa573b9, 04990ed, 0508d1b) replaces the wall-clock restart rules
+of §2 and §5 with rules from chain data only (Edits 13 to 17). Each attempt is stored
+with its signed bytes and the field that decides its finality (Solana
+`lastValidBlockHeight`, EVM nonce) before its broadcast. A Solana attempt is final by
+block height only, an EVM attempt by nonce only, a stuck EVM attempt is replaced with the
+same nonce, and an RPC that answers a send with another transaction id is never trusted.
+The engine side is described in `docs/settlement-idempotency.md` §4. Line numbers for
+Edits 13 to 17 refer to the spec as of 2026-12-17.
+
+---
+
+## §2 Architecture overview
+
+### Edit 13: `SettlementAdapter` interface and the paragraph below it (lines ~115-142)
+
+Replace the interface with:
+
+> ```ts
+> interface SentAttempt {
+>   txHash: string;                     // Solana signature / EVM keccak256(signed bytes):
+>                                       //   computed by us, never the RPC's answer
+>   signedTx: Uint8Array | null;        // the exact signed bytes, rebroadcast as they are
+>   lastValidBlockHeight: number | null; // Solana only
+>   evmNonce: number | null;            // EVM only
+> }                                     // all three null on a row from before E4a3e
+>
+> interface SettlementAdapter {
+>   chain: 'solana-devnet' | 'base-sepolia' | 'robinhood-testnet'
+>        | 'hyperevm-testnet' | 'tempo-testnet';
+>   settle(match: Match, hooks?: {
+>            onSigned?(attempt: SentAttempt & { signedTx: Uint8Array }): Promise<void>;
+>            onSent?(txHash: string): Promise<void> })
+>     : Promise<{ txHash: string; alreadySettled: boolean }>;
+>   // sends nothing new: what became of an attempt sent earlier (may rebroadcast its
+>   // own stored bytes, same id)
+>   attemptState(match: Match, attempt: SentAttempt)
+>     : Promise<{ state: 'landed'; txHash: string } | { state: 'failed'; reason: string }
+>             | { state: 'pending'; reason: string; stuck?: true }>;
+>   // EVM only: same nonce, higher fees; a cancellation when the match cannot land
+>   // before its expiry
+>   replace?(match: Match, stuck: SentAttempt, o: { cancel: boolean }, hooks?: ...)
+>     : Promise<{ txHash: string; cancel: boolean }>;
+>   findSettlement(match: Match): Promise<string | null>;  // sends nothing
+>   isListed(asset: string): Promise<boolean>;
+> }
+> ```
+
+In the paragraph below it, replace "`onSigned` hands the worker the transaction's id once
+it is signed and **before** it is broadcast; if the worker's write of it fails, nothing
+is broadcast." with:
+
+> `attemptState` decides from chain data only (block heights, nonces, receipts), never
+> from the wall clock (§5, settlement worker). `onSigned` hands the worker the
+> transaction's id, its signed bytes and its chain's finality field (Solana
+> `lastValidBlockHeight`, EVM nonce) once it is signed and **before** it is broadcast;
+> the worker writes all of it in one statement, and if that write fails, nothing is
+> broadcast, then or later. The id is ours: an RPC that answers a send with another id
+> is never trusted (§5).
 
 ---
 
@@ -265,6 +324,105 @@ become `by_wallet`" with:
 
 > a recorded reason is final except `stale`, which can become `by_wallet` (the wallet
 > cancels it) or `passkey_removed`
+
+### Edit 14: `settlements(...)` table and the `submitted` status (lines ~1547, ~1563)
+
+Replace the `settlements` bullet with:
+
+> - `settlements(id, match_id, chain_id, tx_hash, status, error, attempts, signed_tx,
+>   last_valid_block_height, evm_nonce)`: `match_id` unique, so a match is settled at
+>   most once off-chain. `signed_tx` holds the exact signed bytes of the attempt in
+>   `tx_hash`; `last_valid_block_height` (Solana) or `evm_nonce` (EVM) the field that
+>   decides when it is final. A check binds them only when `signed_tx` is set (the
+>   chain's field present, the other one null, `tx_hash` set); rows written before
+>   E4a3e keep all three null. The three columns are internal: no grant, policy, view,
+>   function or route serves them. Migration: `20261217120000_settlement_attempts`.
+
+In "What the settlement and match statuses mean", replace "`submitted`: an attempt is
+signed and its transaction id is stored in `tx_hash`, **before** the transaction is
+broadcast (each attempt counts once)" with:
+
+> `submitted`: an attempt is signed and its transaction id, signed bytes and finality
+> field are stored, **before** the transaction is broadcast (each attempt counts once;
+> an EVM replacement of a stuck attempt does not count as a new one)
+
+### Edit 15: settlement worker, "The transaction id is stored before the broadcast" (line ~1700)
+
+Replace the bullet with:
+
+> - **The attempt is stored before the broadcast.** Once a transaction is signed its id
+>   is fixed (Solana: its first signature; EVM: keccak256 of the signed bytes). The
+>   adapter hands the worker the id, the signed bytes and the chain's finality field
+>   (`onSigned`); the worker writes them in one statement (`settlements.status =
+>   submitted`, `tx_hash`, `signed_tx`, `last_valid_block_height` or `evm_nonce`) before
+>   anything is broadcast, and a failed write means nothing is broadcast. A process
+>   killed at any point after that, including during the broadcast, leaves in the
+>   database everything the next start needs to resolve the attempt on-chain, without
+>   any clock.
+
+In "Each round resolves the previous attempt before it sends again", replace "with its
+stored attempt (`tx_hash`, and when it was recorded)" with "with its stored attempt
+(`tx_hash`, `signed_tx` and the finality field)", and add to step 2:
+
+> `pending` with `stuck` (EVM) means the worker replaces the attempt (`replace`, same
+> nonce, higher fees), as a cancellation if the match can no longer land
+> `SETTLE_DEADLINE_MARGIN_SECS` before `expires_at`; nothing is replaced while the
+> chain's sends are paused (Edit 17).
+
+### Edit 16: settlement worker, "Restart path, per chain" (lines ~1728-1746)
+
+Replace the bullet with:
+
+> - **Restart path, per chain: chain data only, never the wall clock.** The engine must
+>   be correct without relying on the on-chain replay guards, and must never wait
+>   forever on an attempt that can no longer land. What `attemptState` reads:
+>   - **Solana: block height only.** The finalized block height is read first, then
+>     the signature status, with history. A status decides: `confirmed`/`finalized`
+>     means landed (landed with an error is final). No status and the **finalized**
+>     block height is greater than the stored `last_valid_block_height`: `failed`, the
+>     blockhash expired. Otherwise the stored bytes are sent again (same signature) and
+>     the attempt stays `pending`, so a halted chain keeps it `pending` for as long as
+>     the halt lasts, and a signature recorded but never broadcast is broadcast from
+>     its stored bytes while it can still land. A row without a stored height (written
+>     before E4a3e) is bounded at its first observation by H0 =
+>     `getBlockHeight("confirmed")`: final once the finalized height passes H0 + 150
+>     (`MAX_PROCESSING_AGE`, "the maximum age of a blockhash that will be accepted by
+>     the leader"), logged `legacy_attempt`. `findSettlement` reads the
+>     `["settled", match_id]` record, then its oldest successful signature.
+>   - **EVM: nonce only.** A receipt decides: success with the match's `Settled` event
+>     means landed; reverted, or success without the event (a cancellation used the
+>     nonce), is final. No receipt: the stored signed bytes are sent again (same hash,
+>     same nonce); "already known", "nonce too low" or any other refusal leads only to
+>     the nonce check, never to a new send. `failed` only once the operator's **mined**
+>     nonce (`latest`) has passed the attempt's nonce and the match is not settled (a
+>     same-nonce sibling that settled it makes the attempt landed). An attempt that is
+>     the operator's next nonce to be mined and stays unmined for
+>     `EVM_REPLACE_AFTER_BLOCKS` blocks (default 50, counted from its first observation
+>     by the process) is `stuck` and is replaced with the **same nonce** and both fees
+>     raised 15% (geth and reth refuse a replacement below `--txpool.pricebump`,
+>     default 10%). A fresh nonce is never used while the attempt's nonce is unmined,
+>     and a halted chain produces no blocks, so nothing is replaced. A row without a
+>     stored nonce (written before E4a3e) is bounded at its first observation by the
+>     node-known nonce of its transaction, or else by P0 = `getTransactionCount
+>     ("pending")`, logged `legacy_attempt`; if stuck, the replacement uses nonce P0.
+>     When the old nonce was lower than P0, both can be mined, and the contract's
+>     replay guard (`settledMatches`) refuses the second settlement. `findSettlement`
+>     reads `settledMatches(matchId)`, then the transaction of the match's `Settled`
+>     event.
+
+### Edit 17: settlement worker, new bullet after "Restart path, per chain"
+
+Add:
+
+> - **An RPC that answers a send with another transaction id.** Our id is
+>   authoritative and is the one recorded; the RPC's is never stored. Each mismatch, on
+>   a send or a rebroadcast, is logged `rpc_id_mismatch` (error: chain, the RPC's host
+>   only, expected and returned id), and the send is treated as possibly broadcast: no
+>   new send, the attempt is resolved on-chain by our id. After 3 mismatches on a chain
+>   in one process, nothing more is sent on that chain until the service restarts (no
+>   settlement, replacement or rebroadcast; `settlement_paused`, reason
+>   `rpc_untrusted`); reads, expiry and order admission are unchanged. `/health` shows
+>   `settlementRpc` per chain (`idMismatches`, `paused`).
 
 ---
 
