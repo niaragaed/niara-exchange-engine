@@ -18,7 +18,7 @@ import { EvmSettlementAdapter } from "../adapters/evm-adapter.ts";
 import type { SettlementAdapter } from "../adapters/settlement-adapter.ts";
 import { RpcIdGuard } from "../adapters/rpc-id-guard.ts";
 import { CHAINS, type ChainId } from "../chains.ts";
-import { connectEvm, httpTransport, rpcUrlFor, type EvmClient } from "../evm/client.ts";
+import { connectEvm, httpTransport, latestBlockNumber, rpcUrlFor, type EvmClient } from "../evm/client.ts";
 import { evmCoverageChecker, evmDelegationReader } from "../evm/coverage.ts";
 import { loadKeystoreSource } from "../evm/keystore.ts";
 import { deployedChain, loadEvmSettings, type DeployedEvmChain } from "../evm/settings.ts";
@@ -159,7 +159,7 @@ async function main(): Promise<void> {
   };
   const ledger = new SettlementLedger({ retainMs: 10 * snapshotLimits.maxAgeMs, nowMs: Date.now });
   ledger.started("solana-devnet", BigInt(await solana.getSlot()));
-  for (const e of evm) ledger.started(e.chain.chain, await e.client.getBlockNumber({ cacheTime: 0 }));
+  for (const e of evm) ledger.started(e.chain.chain, await latestBlockNumber(e.client));
   const landingSlot: Partial<Record<ChainId, (txHash: string) => Promise<bigint | null>>> = {
     "solana-devnet": async (signature) => {
       const st = await solana.getSignatureStatus(signature);

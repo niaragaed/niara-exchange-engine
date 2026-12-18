@@ -22,7 +22,7 @@ import type { Match } from "../engine/types.ts";
 import { LISTING_REGISTRY_ABI } from "../evm/abi/ListingRegistry.ts";
 import { NATIVE_ASSET_TOKEN_ABI } from "../evm/abi/NativeAssetToken.ts";
 import { NIARA_SETTLEMENT_ABI } from "../evm/abi/NiaraSettlement.ts";
-import type { EvmClient } from "../evm/client.ts";
+import { latestBlockNumber, type EvmClient } from "../evm/client.ts";
 import { SETTLE_ABI, mapEvmError } from "../evm/errors.ts";
 import { findLogBackward } from "../evm/logs.ts";
 import type { DeployedEvmChain } from "../evm/settings.ts";
@@ -281,7 +281,7 @@ export class EvmSettlementAdapter implements SettlementAdapter {
       return { state: "failed", reason: `never mined: nonce ${nonce} was used by another transaction (operator's mined nonce ${mined}) and the match is not settled` };
     }
     // Fresh (viem caches the block number for its polling interval by default).
-    const block = await this.call(() => this.client.getBlockNumber({ cacheTime: 0 }));
+    const block = await this.call(() => latestBlockNumber(this.client));
     const first = this.firstSeen.get(hash) ?? block;
     this.firstSeen.set(hash, first);
     const waited = block - first;
@@ -565,7 +565,7 @@ export class EvmSettlementAdapter implements SettlementAdapter {
 
   /** The transaction that emitted the match's `Settled` event (matchId is not indexed: filtered by asset, payment and buyer). */
   private async settleTransactionOf(match: Match, id: Hex): Promise<string> {
-    const latest = await this.call(() => this.client.getBlockNumber({ cacheTime: 0 }));
+    const latest = await this.call(() => latestBlockNumber(this.client));
     const log = await this.call(() =>
       findLogBackward(
         this.client,

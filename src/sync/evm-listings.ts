@@ -5,7 +5,7 @@ import type { AssetClass, ListingStatus } from "../engine/types.ts";
 import { LISTING_REGISTRY_ABI } from "../evm/abi/ListingRegistry.ts";
 import { NATIVE_ASSET_TOKEN_ABI } from "../evm/abi/NativeAssetToken.ts";
 import { NIARA_SETTLEMENT_ABI } from "../evm/abi/NiaraSettlement.ts";
-import type { EvmClient } from "../evm/client.ts";
+import { latestBlockNumber, type EvmClient } from "../evm/client.ts";
 import { scanLogs } from "../evm/logs.ts";
 import type { DeployedEvmChain, EvmChainId } from "../evm/settings.ts";
 import { cleanMetadata } from "./metadata.ts";
@@ -80,7 +80,7 @@ export async function planEvmListingSync(
     throw new Error(`config listingRegistry ${s.contracts.listingRegistry} is not NiaraSettlement.listingRegistry ${registry}`);
   }
 
-  const toBlock = await client.getBlockNumber();
+  const toBlock = await latestBlockNumber(client);
   const logs = await scanLogs(client, {
     address: s.contracts.listingRegistry,
     topics: TOPICS,

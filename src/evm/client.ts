@@ -34,6 +34,17 @@ export const PUBLIC_RPC: Record<EvmChainId, string> = {
 
 export type EvmClient = PublicClient<Transport, Chain>;
 
+/**
+ * The node's current block number, read now: `eth_blockNumber` on every call. viem's
+ * `getBlockNumber()` answers from a per-client cache for `cacheTime` (the polling
+ * interval, 4 s by default), so two reads a moment apart can return the same, older
+ * block. Every block count, scan bound and ledger start in src/ goes through here
+ * (E4a3e for the adapter, E4a3f for the rest).
+ */
+export function latestBlockNumber(client: Pick<EvmClient, "getBlockNumber">): Promise<bigint> {
+  return client.getBlockNumber({ cacheTime: 0 });
+}
+
 export class WrongChainError extends Error {
   constructor(chain: EvmChainId, got: number) {
     super(`the RPC for ${chain} answers chain id ${got}, not ${CHAINS[chain].evmChainId}: refusing`);

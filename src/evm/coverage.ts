@@ -1,7 +1,7 @@
 import { getAddress, type Address } from "viem";
 import type { CoverageChecker, DelegationReader } from "../solana/coverage.ts";
 import { NATIVE_ASSET_TOKEN_ABI } from "./abi/NativeAssetToken.ts";
-import type { EvmClient } from "./client.ts";
+import { latestBlockNumber, type EvmClient } from "./client.ts";
 
 /**
  * Allowance check, the EVM equivalent of the Solana delegate check (spec §3.5).
@@ -50,7 +50,7 @@ export function evmDelegationReader(client: EvmClient, settlement: Address): Del
     async read(walletText, tokenText, options = {}) {
       const token = getAddress(tokenText);
       const wallet = getAddress(walletText);
-      const blockNumber = await client.getBlockNumber({ cacheTime: 0 });
+      const blockNumber = await latestBlockNumber(client);
       if (options.minSlot !== undefined && blockNumber < options.minSlot) {
         throw new Error(`the RPC is behind: block ${blockNumber} < ${options.minSlot}`);
       }

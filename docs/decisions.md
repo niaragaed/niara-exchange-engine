@@ -622,6 +622,15 @@ shutdown is unchanged.
   own dependents. A pending attempt is now read once per poll instead of
   retried with backoff within a run. Details:
   `docs/settlement-idempotency.md` §6.
+- **Block numbers are read from the node, never viem's cache (E4a3f).**
+  viem's `getBlockNumber()` answers from a per-client cache for its polling
+  interval (4 s), so the EVM listing sync's scan bound could lag the head.
+  Every EVM block number in `src/` now goes through `latestBlockNumber`
+  (`src/evm/client.ts`, `eth_blockNumber` each call): the adapter's block
+  counts and `Settled` log search, the coverage reads, the admission ledger's
+  start, and the listing sync. Solana's `getSlot` and `getBlockHeight` call
+  the RPC each time. A test fails if `src/` calls `getBlockNumber` anywhere
+  else.
 
 ## EVM testnet settlement (`src/evm`, `src/adapters/evm-adapter.ts`)
 

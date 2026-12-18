@@ -1,6 +1,8 @@
+import { readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { getAddress, type Address } from "viem";
-import { connectEvm, type EvmClient } from "../../src/evm/client.ts";
+import { connectEvm, latestBlockNumber, type EvmClient } from "../../src/evm/client.ts";
 import type { DeployedEvmChain } from "../../src/evm/settings.ts";
 import { applyEvmListingSync, planEvmListingSync } from "../../src/sync/evm-listings.ts";
 import { LotSizeChangeError } from "../../src/sync/solana-listings.ts";
@@ -191,5 +193,26 @@ describe("apply (PGlite, real migrations)", () => {
     });
     await expect(applyEvmListingSync(t.db, await planEvmListingSync(client, changed))).rejects.toThrow(LotSizeChangeError);
     expect((await listings()).find((r) => r.asset === getAddress(T.equity))?.lot_size).toBe(SHARE.toString());
+  });
+});
+
+describe("block reads are never served from viem's cache (E4a3f)", () => {
+  it("the plan's toBlock is the node's head when the plan runs: blocks produced a moment later show in the next plan", async () => {
+    const first = await planEvmListingSync(client, settings());
+    mock.advance(3); // well within viem's 4 s block number cache
+    const second = await planEvmListingSync(client, settings());
+    expect(second.toBlock).toBe(first.toBlock + 3n);
+    // The cached read this replaces would have answered the old head here.
+    mock.advance(2);
+    expect(await client.getBlockNumber()).toBe(second.toBlock);
+    expect(await latestBlockNumber(client)).toBe(second.toBlock + 2n);
+  });
+
+  it("src/ reads the EVM block number only through latestBlockNumber", () => {
+    const root = join(import.meta.dirname, "../../src");
+    const files = (readdirSync(root, { recursive: true }) as string[]).filter((f) => f.endsWith(".ts"));
+    const callers = files.filter((f) => /\.getBlockNumber\(/.test(readFileSync(join(root, f), "utf8")));
+    expect(callers).toEqual([join("evm", "client.ts")]);
+    expect(readFileSync(join(root, "evm", "client.ts"), "utf8")).toContain("client.getBlockNumber({ cacheTime: 0 })");
   });
 });
