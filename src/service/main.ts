@@ -289,7 +289,7 @@ async function main(): Promise<void> {
   // Settlement worker: in this process, so the advisory lock makes it the only one.
   if (solanaOperator) {
     const adapters: Partial<Record<ChainId, SettlementAdapter>> = {
-      "solana-devnet": await SolanaSettlementAdapter.create({ rpc: solana, operator: solanaOperator }),
+      "solana-devnet": await SolanaSettlementAdapter.create({ rpc: solana, operator: solanaOperator, log }),
     };
     log("worker_starting", { chain: "solana-devnet", operator: solanaOperator.publicKey.toBase58() });
     if (evmOperator) {

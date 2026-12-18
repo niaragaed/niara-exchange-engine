@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { Keypair } from "@solana/web3.js";
 import { describe, expect, it } from "vitest";
 import { SolanaSettlementAdapter } from "../../src/adapters/solana-adapter.ts";
-import type { SentAttempt } from "../../src/adapters/settlement-adapter.ts";
+import type { SentAttempt, SignedAttempt } from "../../src/adapters/settlement-adapter.ts";
 import { uuidToBytes } from "../../src/engine/ids.ts";
 import { SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, pdas } from "../../src/solana/accounts.ts";
 import { SettlementFailure } from "../../src/solana/errors.ts";
@@ -167,49 +167,88 @@ describe("Solana settle transaction", () => {
   });
 });
 
-describe("Solana attempt state (before any resend)", () => {
-  it("a sent attempt is pending until the FINALIZED block height passes its last valid height, then final", async () => {
+describe("Solana attempt state (before any resend): block height only, never the wall clock (E4a3e)", () => {
+  it("a sent attempt is pending, its stored bytes sent again, until the FINALIZED block height passes its stored last valid height, then final", async () => {
     const w = world();
     const adapter = await adapterFor(w);
     const match = w.match();
     w.rpc.confirmResults = [new Error("Signature has expired: block height exceeded.")];
     const steps: string[] = [];
+    let signed: SignedAttempt | undefined;
     const settling = adapter.settle(match, {
-      onSigned: async (a) => void steps.push(`signed ${a.txHash} (sends so far: ${w.rpc.sent.length})`),
+      onSigned: async (a) => {
+        signed = a;
+        steps.push(`signed ${a.txHash} (sends so far: ${w.rpc.sent.length})`);
+      },
       onSent: async (h) => void steps.push(`sent ${h}`),
     });
     expect((await failure(settling)).kind).toBe("transient");
     const signature = base58.encode(w.rpc.sent[0]!.signatures[0]!);
     // Recorded before the send (E4a3d), reported again after it, both before the confirmation.
     expect(steps).toEqual([`signed ${signature} (sends so far: 0)`, `sent ${signature}`]);
-    const attempt = legacyAttempt(signature, 0);
+    // E4a3e: the exact bytes sent and the blockhash's last valid height, before the send.
+    expect(signed).toEqual({ txHash: signature, signedTx: w.rpc.sent[0]!.serialize(), lastValidBlockHeight: 1000, evmNonce: null });
+    const attempt = { ...signed!, sentAt: 0 };
     w.rpc.finalizedHeight = 1000; // = lastValidBlockHeight: a leader may still include it
     expect(await adapter.attemptState(match, attempt)).toMatchObject({ state: "pending" });
+    // The same bytes again: the same signature, never a new transaction.
+    expect(w.rpc.resent).toEqual([w.rpc.sent[0]!.serialize()]);
+    expect(w.rpc.sent).toHaveLength(1);
     w.rpc.finalizedHeight = 1001;
-    expect(await adapter.attemptState(match, attempt)).toMatchObject({ state: "failed", reason: expect.stringMatching(/expired/) });
+    expect(await adapter.attemptState(match, attempt)).toMatchObject({ state: "failed", reason: expect.stringMatching(/expired: finalized block height 1001 passed its last valid 1000/) });
+    expect(w.rpc.resent).toHaveLength(1); // expired: nothing sent
+    // A fresh adapter (a restart) decides the same from the stored height alone.
+    w.rpc.finalizedHeight = 1000;
+    expect(await (await adapterFor(w)).attemptState(match, attempt)).toMatchObject({ state: "pending" });
   });
 
   it("a late landing is seen through its signature status: confirmed is landed, processed still pending, an error is final", async () => {
     const w = world();
     const adapter = await adapterFor(w);
     const match = w.match();
-    const attempt = legacyAttempt("TEST-SIG-X", 0);
+    const attempt = { ...legacyAttempt("TEST-SIG-X", 0), lastValidBlockHeight: 1000 };
     w.rpc.statuses.set("TEST-SIG-X", { err: null, confirmationStatus: "processed" });
     expect(await adapter.attemptState(match, attempt)).toMatchObject({ state: "pending" });
     w.rpc.statuses.set("TEST-SIG-X", { err: null, confirmationStatus: "confirmed" });
     expect(await adapter.attemptState(match, attempt)).toEqual({ state: "landed", txHash: "TEST-SIG-X" });
     w.rpc.statuses.set("TEST-SIG-X", { err: { InstructionError: [0, { Custom: 6026 }] }, confirmationStatus: "confirmed" });
     expect(await adapter.attemptState(match, attempt)).toMatchObject({ state: "failed" });
+    // A status found after the height passed: landed in time, still landed.
+    w.rpc.finalizedHeight = 5000;
+    w.rpc.statuses.set("TEST-SIG-X", { err: null, confirmationStatus: "finalized" });
+    expect(await adapter.attemptState(match, attempt)).toEqual({ state: "landed", txHash: "TEST-SIG-X" });
   });
 
-  it("after a restart (last valid height unknown) an unseen attempt is pending for 5 minutes, then final", async () => {
+  it("the finalized height is read BEFORE the status, so a status that appears in between is never missed", async () => {
     const w = world();
-    let clock = 10_000;
-    const adapter = await SolanaSettlementAdapter.create({ rpc: w.rpc, operator: w.operator, clock: () => clock });
-    const attempt = legacyAttempt("TEST-SIG-FROM-DB", 10_000 - 120);
+    const adapter = await adapterFor(w);
+    await adapter.attemptState(w.match(), { ...legacyAttempt("TEST-SIG-ORDER", 0), lastValidBlockHeight: 1000 });
+    const reads = w.rpc.calls.filter((c) => c.startsWith("getBlockHeight") || c === "getSignatureStatus");
+    expect(reads).toEqual(["getBlockHeight:finalized", "getSignatureStatus"]);
+  });
+
+  it("a legacy attempt (no stored height) is bounded at first sight by H0 = the confirmed block height: final once finalized passes H0 + 150; no clock", async () => {
+    const w = world();
+    const lines: { event: string; data: Record<string, unknown> | undefined }[] = [];
+    const adapter = await SolanaSettlementAdapter.create({ rpc: w.rpc, operator: w.operator, log: (event, data) => lines.push({ event, data }) });
+    const attempt = legacyAttempt("TEST-SIG-FROM-DB", 0); // sentAt 0: decades old by the clock, and irrelevant
+    w.rpc.confirmedHeight = 2000;
+    w.rpc.finalizedHeight = 1990;
+    expect(await adapter.attemptState(w.match(), attempt)).toMatchObject({ state: "pending", reason: expect.stringMatching(/H0 \+ 150 = 2150/) });
+    expect(lines).toEqual([
+      {
+        event: "legacy_attempt",
+        data: expect.objectContaining({ level: "warn", chain: "solana-devnet", txHash: "TEST-SIG-FROM-DB", h0: 2000, lastValidAtMost: 2150 }),
+      },
+    ]);
+    // H0 is kept: the confirmed height moving on does not move the bound; logged once.
+    w.rpc.confirmedHeight = 2140;
+    w.rpc.finalizedHeight = 2150;
     expect(await adapter.attemptState(w.match(), attempt)).toMatchObject({ state: "pending" });
-    clock = 10_000 + 181;
-    expect(await adapter.attemptState(w.match(), attempt)).toMatchObject({ state: "failed" });
+    expect(lines).toHaveLength(1);
+    expect(w.rpc.resent).toEqual([]); // no stored bytes: nothing to send again
+    w.rpc.finalizedHeight = 2151;
+    expect(await adapter.attemptState(w.match(), attempt)).toMatchObject({ state: "failed", reason: expect.stringMatching(/finalized block height 2151 passed its bound H0 \+ 150 = 2150/) });
   });
 
   it("an RPC error while reading the attempt's state is thrown as transient (never taken as final)", async () => {

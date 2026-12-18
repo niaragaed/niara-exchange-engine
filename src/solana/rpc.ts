@@ -54,6 +54,12 @@ export interface SolanaRpc {
   simulate(tx: VersionedTransaction): Promise<SimulationResult>;
   /** Sends an already simulated transaction; returns its signature. */
   send(tx: VersionedTransaction): Promise<string>;
+  /**
+   * Sends already signed bytes again, as they are (E4a3e: the same transaction, so the
+   * same signature: a rebroadcast can never become a second transaction); returns the
+   * signature the RPC answers. No preflight, no RPC-side retries.
+   */
+  sendRaw(signed: Uint8Array): Promise<string>;
   /** Waits for `confirmed`; throws a transient error if the blockhash expired first. */
   confirm(signature: string, blockhash: string, lastValidBlockHeight: number): Promise<{ err: TransactionError | null }>;
   /** Newest first. */
@@ -64,8 +70,8 @@ export interface SolanaRpc {
    * never seen it land. `confirmationStatus`: processed, confirmed or finalized.
    */
   getSignatureStatus(signature: string): Promise<{ err: TransactionError | null; confirmationStatus: string | null; slot?: number } | null>;
-  /** The current block height at `finalized` commitment. */
-  getFinalizedBlockHeight(): Promise<number>;
+  /** The current block height at that commitment. */
+  getBlockHeight(commitment: "confirmed" | "finalized"): Promise<number>;
 }
 
 export class NotDevnetError extends Error {
@@ -149,6 +155,7 @@ function rawConnectionRpc(connection: Connection): SolanaRpc {
       return { err: r.value.err, logs: r.value.logs ?? [] };
     },
     send: (tx) => connection.sendRawTransaction(tx.serialize(), { skipPreflight: true, maxRetries: 0 }),
+    sendRaw: (signed) => connection.sendRawTransaction(signed, { skipPreflight: true, maxRetries: 0 }),
     confirm: async (signature, blockhash, lastValidBlockHeight) => {
       const r = await connection.confirmTransaction({ signature, blockhash, lastValidBlockHeight }, "confirmed");
       return { err: r.value.err };
@@ -163,7 +170,7 @@ function rawConnectionRpc(connection: Connection): SolanaRpc {
       const st = r.value[0];
       return st ? { err: st.err, confirmationStatus: st.confirmationStatus ?? null, slot: st.slot } : null;
     },
-    getFinalizedBlockHeight: () => connection.getBlockHeight("finalized"),
+    getBlockHeight: (commitment) => connection.getBlockHeight(commitment),
     getTransaction: async (signature) => {
       const t = await connection.getTransaction(signature, { commitment: "confirmed", maxSupportedTransactionVersion: 0 });
       if (!t) return null;

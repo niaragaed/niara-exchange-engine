@@ -1,14 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { base58 } from "@scure/base";
+import { VersionedTransaction } from "@solana/web3.js";
 import { getAddress } from "viem";
 import { generatePrivateKey, privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { EvmSettlementAdapter, EVM_UNKNOWN_ATTEMPT_MAX_AGE_SECS } from "../../src/adapters/evm-adapter.ts";
 import type { SettlementAdapter } from "../../src/adapters/settlement-adapter.ts";
-import { SOLANA_UNKNOWN_ATTEMPT_MAX_AGE_SECS, SolanaSettlementAdapter } from "../../src/adapters/solana-adapter.ts";
+import { SolanaSettlementAdapter } from "../../src/adapters/solana-adapter.ts";
 import type { ChainId } from "../../src/chains.ts";
 import { asServiceRole, insertMatch, insertOrder } from "../../src/db/repository.ts";
-import { loadSettlement } from "../../src/db/settlements.ts";
+import { loadSettlement, nextMatchToSettle } from "../../src/db/settlements.ts";
 import type { Match } from "../../src/engine/types.ts";
 import { connectEvm, type EvmClient } from "../../src/evm/client.ts";
 import type { DeployedEvmChain } from "../../src/evm/settings.ts";
@@ -131,7 +132,7 @@ describe("Solana: killed while sending, a new worker reconciles", () => {
     const st = await w.rpc.getSignatureStatus(signature);
     return st?.slot === undefined ? null : BigInt(st.slot);
   };
-  const adapter = (clock?: () => number) => SolanaSettlementAdapter.create({ rpc: w.rpc, operator: w.operator, ...(clock && { clock }) });
+  const adapter = () => SolanaSettlementAdapter.create({ rpc: w.rpc, operator: w.operator });
   const signatureOf = (i: number) => base58.encode(w.rpc.sent[i]!.signatures[0]!);
 
   beforeEach(async () => {
@@ -183,27 +184,33 @@ describe("Solana: killed while sending, a new worker reconciles", () => {
     expect(failures).toEqual([]);
   });
 
-  it("killed after recording the signature but before the node got it: no resend while it could land, then exactly one send", async () => {
+  it("killed after recording the signature but before the node got it: its stored bytes are sent again while its blockhash is valid, then exactly one new send once the finalized height passes it", async () => {
     w.rpc.freezeOnSend = "before";
     const calls = () => w.rpc.calls.filter((c) => c === "send").length;
     await killDuringSend(newWorker("solana-devnet", await adapter(), solanaSlot), () => calls() === 1);
     expect(w.rpc.sent).toHaveLength(0);
-    const recorded = (await loadSettlement(t.db, m.id))!.txHash!;
-    expect(recorded).toMatch(/^[1-9A-HJ-NP-Za-km-z]{64,88}$/);
+    const row = (await asServiceRole(t.db, (tx) => nextMatchToSettle(tx, ["solana-devnet"])))!.lastAttempt!;
+    expect(row.txHash).toMatch(/^[1-9A-HJ-NP-Za-km-z]{64,88}$/);
+    expect(row.lastValidBlockHeight).toBe(1000); // stored before the send (E4a3e)
 
     delete w.rpc.freezeOnSend;
-    // Within the window where that signature could still land (its blockhash unknown after a restart): no send.
+    // Its blockhash may still be valid (finalized 900 <= 1000): the same bytes again, no new transaction.
     const early = closeAfterTest(newWorker("solana-devnet", await adapter(), solanaSlot));
     await expect(early.runOnce()).rejects.toThrow(/may still land/);
     expect(w.rpc.sent).toHaveLength(0);
+    expect(w.rpc.resent.length).toBeGreaterThan(0);
+    for (const bytes of w.rpc.resent) expect(base58.encode(VersionedTransaction.deserialize(bytes).signatures[0]!)).toBe(row.txHash);
 
     // Past it: the recorded signature can never land; one new transaction is sent and lands.
+    w.rpc.finalizedHeight = 1001;
     w.rpc.onSend = (tx) => land(base58.encode(tx.signatures[0]!), 4244);
-    const later = closeAfterTest(newWorker("solana-devnet", await adapter(() => now() + SOLANA_UNKNOWN_ATTEMPT_MAX_AGE_SECS + 60), solanaSlot));
+    const resentBefore = w.rpc.resent.length;
+    const later = closeAfterTest(newWorker("solana-devnet", await adapter(), solanaSlot));
     expect(await later.runOnce()).toBe("settled");
     expect(w.rpc.sent).toHaveLength(1);
+    expect(w.rpc.resent).toHaveLength(resentBefore); // an expired attempt is never sent again
     const signature = signatureOf(0);
-    expect(signature).not.toBe(recorded);
+    expect(signature).not.toBe(row.txHash);
     expect(await loadSettlement(t.db, m.id)).toMatchObject({ matchStatus: "settled", status: "confirmed", txHash: signature });
     expect(landings).toEqual([{ matchId: m.id, txHash: signature, slot: 4244n }]);
     expect(failures).toEqual([]);

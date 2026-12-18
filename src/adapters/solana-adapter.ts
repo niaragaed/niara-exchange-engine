@@ -6,6 +6,7 @@ import {
   type AccountMeta,
   type Keypair,
 } from "@solana/web3.js";
+import { CHAINS } from "../chains.ts";
 import { isUuidV4, uuidToBytes } from "../engine/ids.ts";
 import type { Match } from "../engine/types.ts";
 import {
@@ -33,36 +34,51 @@ import type { AttemptState, SentAttempt, SettleHooks, SettleOutcome, SettlementA
  * 2. The settle transaction is built (instruction data and account order from the IDL;
  *    `match_id` = the 16 bytes of the match UUID), signed by the settlement operator,
  *    and SIMULATED. A failed simulation is never sent.
- * 3. Its signature (the first signature: the transaction's id, fixed once signed) goes to
- *    the worker BEFORE the send (`onSigned`, E4a3d), so a kill during or after the send
- *    leaves it recorded. It is sent once (no RPC-side retries) and confirmed;
- *    `lastValidBlockHeight` is kept here.
+ * 3. Its signature (the first signature: the transaction's id, fixed once signed), its
+ *    serialized bytes and its blockhash's `lastValidBlockHeight` go to the worker BEFORE
+ *    the send (`onSigned`, E4a3d/E4a3e), which stores them, so a kill during or after the
+ *    send leaves them recorded. It is sent once (no RPC-side retries) and confirmed.
  * 4. Before any new send for the same match, the worker asks `attemptState` for the
- *    previous signature: it is final only once it landed, or once the FINALIZED block
- *    height passed its `lastValidBlockHeight` with no status (its blockhash expired, so
- *    no leader can include it any more). Until then nothing is sent again. The program's
- *    `init` of the record is the real guarantee either way.
+ *    previous attempt. Block height alone decides, never the wall clock (E4a3e):
+ *    - a status: landed (confirmed or finalized), or landed with an error (final);
+ *    - no status: final (`failed`, expired) once the FINALIZED block height has passed
+ *      its `lastValidBlockHeight` (its blockhash can no longer be processed: see
+ *      `BLOCKHASH_VALIDITY_BLOCKS`). Until then it is `pending` and its stored bytes are
+ *      sent again (same signature: idempotent); no new transaction is ever built while
+ *      its blockhash may still be valid. A halted chain keeps it pending until blocks
+ *      advance again;
+ *    - a legacy row (written before E4a3e: no stored height): at its first sight in this
+ *      process, H0 = the CONFIRMED block height. Its blockhash was fetched before the
+ *      row existed, so its last valid height is at most H0 + 150; it is final once the
+ *      finalized height has passed H0 + 150 (`legacy_attempt` logged).
+ *    The program's `init` of the record stays the on-chain guarantee either way.
  *
  * Token accounts: the parties' associated token accounts for each mint's token program.
  */
 
 export interface SolanaAdapterOptions {
   rpc: SolanaRpc;
-  /** Unix seconds (tests pass their own). */
-  clock?: () => number;
   /** The settlement operator (Config.settlement_operator); pays fee and record rent. */
   operator: Keypair;
   programId?: PublicKey;
+  log?: (event: string, data?: Record<string, unknown>) => void;
 }
 
 const SETTLE = idlInstruction("settle");
 
 /**
- * A signature whose `lastValidBlockHeight` is not known (sent before a restart): final
- * only once it is this old with no status. A blockhash is valid for 150 blocks (about
- * 60-90 s); 5 minutes leaves a wide margin.
+ * How many blocks a blockhash stays valid after the block it was taken from: Agave's
+ * `MAX_PROCESSING_AGE` (150). `getLatestBlockhash` answers `lastValidBlockHeight =`
+ * the bank's block height `+ 150 - age` (Agave `Bank::get_blockhash_last_valid_block_height`).
+ * Solana's docs (solana.com/developers/docs/core/transactions/confirmation): "If the
+ * transaction has not landed in a block before that blockhash is more than 150 blocks
+ * old, about 30 seconds at 200ms slots, the network drops it and it can never be
+ * processed." The cookbook (solana.com/developers/cookbook/transactions/confirmation)
+ * says to poll `getBlockHeight` at `finalized` "until it returns a block height greater
+ * than the previously returned last valid block height". Used only to bound a legacy
+ * attempt, whose height was not stored.
  */
-export const SOLANA_UNKNOWN_ATTEMPT_MAX_AGE_SECS = 300;
+export const BLOCKHASH_VALIDITY_BLOCKS = 150;
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -72,13 +88,13 @@ export class SolanaSettlementAdapter implements SettlementAdapter {
   private readonly operator: Keypair;
   private readonly programId: PublicKey;
   private readonly pda: ReturnType<typeof pdas>;
-  private readonly clock: () => number;
-  /** Signatures sent by this process and not resolved yet: their lastValidBlockHeight. */
-  private readonly inflight = new Map<string, number>();
+  private readonly log: (event: string, data?: Record<string, unknown>) => void;
+  /** Legacy attempts (no stored height): H0, the confirmed block height at their first sight in this process. */
+  private readonly legacyH0 = new Map<string, number>();
 
   private constructor(options: SolanaAdapterOptions) {
     this.rpc = options.rpc;
-    this.clock = options.clock ?? (() => Math.floor(Date.now() / 1000));
+    this.log = options.log ?? (() => undefined);
     this.operator = options.operator;
     this.programId = options.programId ?? PROGRAM_ID;
     this.pda = pdas(this.programId);
@@ -118,32 +134,56 @@ export class SolanaSettlementAdapter implements SettlementAdapter {
 
   async attemptState(_match: Match, attempt: SentAttempt): Promise<AttemptState> {
     const signature = attempt.txHash;
+    // The bound and the finalized height BEFORE the status: if the finalized height has
+    // passed the bound, every block that could hold the transaction is finalized, so the
+    // status read next sees it if it landed.
+    const bound = await this.lastValidOf(attempt);
+    const finalized = await this.rpcCall(() => this.rpc.getBlockHeight("finalized"));
     const status = await this.rpcCall(() => this.rpc.getSignatureStatus(signature));
     if (status) {
       if (status.err !== null) {
-        this.inflight.delete(signature);
+        this.legacyH0.delete(signature);
         return { state: "failed", reason: `landed with an error: ${JSON.stringify(status.err)}` };
       }
       if (status.confirmationStatus === "confirmed" || status.confirmationStatus === "finalized") {
-        this.inflight.delete(signature);
+        this.legacyH0.delete(signature);
         return { state: "landed", txHash: signature };
       }
       return { state: "pending", reason: `seen at ${status.confirmationStatus ?? "processed"}, not confirmed yet` };
     }
-    const lastValid = this.inflight.get(signature);
-    if (lastValid !== undefined) {
-      const height = await this.rpcCall(() => this.rpc.getFinalizedBlockHeight());
-      if (height > lastValid) {
-        this.inflight.delete(signature);
-        return { state: "failed", reason: `expired: finalized block height ${height} passed its last valid ${lastValid}, never landed` };
-      }
-      return { state: "pending", reason: `no status yet, blockhash valid until block height ${lastValid} (finalized ${height})` };
+    const what = bound.legacy ? `its bound H0 + ${BLOCKHASH_VALIDITY_BLOCKS} = ${bound.lastValid} (legacy row, H0 ${bound.lastValid - BLOCKHASH_VALIDITY_BLOCKS})` : `its last valid ${bound.lastValid}`;
+    if (finalized > bound.lastValid) {
+      this.legacyH0.delete(signature);
+      return { state: "failed", reason: `expired: finalized block height ${finalized} passed ${what}, never landed` };
     }
-    const age = this.clock() - attempt.sentAt;
-    if (age > SOLANA_UNKNOWN_ATTEMPT_MAX_AGE_SECS) {
-      return { state: "failed", reason: `never landed, sent ${age} s ago (its blockhash has long expired)` };
+    // Its blockhash may still be valid: the same bytes again (same signature), never a new transaction.
+    if (attempt.signedTx) await this.rebroadcast(attempt.signedTx);
+    return { state: "pending", reason: `no status yet; finalized block height ${finalized}, not past ${what}` };
+  }
+
+  /** The attempt's last valid block height: stored, or bounded at first sight for a legacy row. */
+  private async lastValidOf(attempt: SentAttempt): Promise<{ lastValid: number; legacy: boolean }> {
+    if (attempt.lastValidBlockHeight !== null) return { lastValid: attempt.lastValidBlockHeight, legacy: false };
+    let h0 = this.legacyH0.get(attempt.txHash);
+    if (h0 === undefined) {
+      h0 = await this.rpcCall(() => this.rpc.getBlockHeight("confirmed"));
+      this.legacyH0.set(attempt.txHash, h0);
+      this.log("legacy_attempt", {
+        level: "warn",
+        chain: this.chain,
+        chainId: CHAINS[this.chain].caip2,
+        txHash: attempt.txHash,
+        h0,
+        lastValidAtMost: h0 + BLOCKHASH_VALIDITY_BLOCKS,
+        notice: `recorded before E4a3e without its last valid block height: final once the finalized block height passes H0 + ${BLOCKHASH_VALIDITY_BLOCKS}`,
+      });
     }
-    return { state: "pending", reason: `no status yet, sent ${age} s ago (last valid block height unknown)` };
+    return { lastValid: h0 + BLOCKHASH_VALIDITY_BLOCKS, legacy: true };
+  }
+
+  /** Sends the stored bytes again; an error is not an answer (the next read decides). */
+  private async rebroadcast(signed: Uint8Array): Promise<void> {
+    await this.rpc.sendRaw(signed).catch(() => undefined);
   }
 
   async settle(match: Match, hooks: SettleHooks = {}): Promise<SettleOutcome> {
@@ -169,7 +209,6 @@ export class SolanaSettlementAdapter implements SettlementAdapter {
     // 3. Record the signature, send once, confirm. The signature is the transaction's id:
     // known before the send, so it is recorded before it (E4a3d).
     const signature = base58.encode(tx.transaction.signatures[0]!);
-    this.inflight.set(signature, tx.lastValidBlockHeight);
     await hooks.onSigned?.({ txHash: signature, signedTx: tx.transaction.serialize(), lastValidBlockHeight: tx.lastValidBlockHeight, evmNonce: null });
     const accepted = await this.rpcCall(() => this.rpc.send(tx.transaction));
     if (accepted !== signature) {
@@ -177,7 +216,6 @@ export class SolanaSettlementAdapter implements SettlementAdapter {
     }
     await hooks.onSent?.(signature);
     const confirmation = await this.rpcCall(() => this.rpc.confirm(signature, tx.blockhash, tx.lastValidBlockHeight));
-    this.inflight.delete(signature);
     if (confirmation.err) {
       // Landed and failed. If the record exists, another send for this match created it
       // first (the system program's "already in use": confirm returns no logs to show it).

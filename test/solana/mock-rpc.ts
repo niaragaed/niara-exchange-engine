@@ -3,7 +3,7 @@
  * code reads. Keys are generated per run; addresses are not devnet accounts.
  */
 import { base58 } from "@scure/base";
-import { Keypair, PublicKey, type TransactionError, type VersionedTransaction } from "@solana/web3.js";
+import { Keypair, PublicKey, VersionedTransaction, type TransactionError } from "@solana/web3.js";
 import { SOLANA_DEVNET_GENESIS } from "../../src/chains.ts";
 import { concat, encodeFields, type BorshValue } from "../../src/solana/borsh.ts";
 import { idlTypeDef, accountDiscriminator, eventDiscriminator } from "../../src/solana/idl.ts";
@@ -33,8 +33,16 @@ export interface MockRpc extends SolanaRpc {
   transactions: Map<string, TransactionDetails>;
   /** getSignatureStatus results by signature (absent: null, never seen). */
   statuses: Map<string, { err: TransactionError | null; confirmationStatus: string | null; slot?: number }>;
-  /** getFinalizedBlockHeight (getLatestBlockhash hands out lastValidBlockHeight 1000). */
+  /** getBlockHeight("finalized") (getLatestBlockhash hands out lastValidBlockHeight 1000). */
   finalizedHeight: number;
+  /** getBlockHeight("confirmed"). */
+  confirmedHeight: number;
+  /** Bytes sent again with sendRaw (E4a3e rebroadcasts), in order. */
+  resent: Uint8Array[];
+  /** Next sendRaw answers (each call consumes one; empty: the bytes' own signature). Errors are thrown. */
+  resendResults: (string | Error)[];
+  /** Applied when sendRaw succeeds (e.g. the rebroadcast lands). */
+  onResend?: (tx: VersionedTransaction) => void;
   signaturesFor: Map<string, string[]>;
   calls: string[];
   sent: VersionedTransaction[];
@@ -57,6 +65,9 @@ export function mockRpc(): MockRpc {
     transactions: new Map(),
     statuses: new Map(),
     finalizedHeight: 900,
+    confirmedHeight: 900,
+    resent: [],
+    resendResults: [],
     slot: 1000,
     signaturesFor: new Map(),
     calls: [],
@@ -145,9 +156,18 @@ export function mockRpc(): MockRpc {
       }
       return rpc.statuses.get(signature) ?? null;
     },
-    getFinalizedBlockHeight: async () => {
-      rpc.calls.push("getFinalizedBlockHeight");
-      return rpc.finalizedHeight;
+    sendRaw: async (signed) => {
+      rpc.calls.push("sendRaw");
+      const tx = VersionedTransaction.deserialize(signed);
+      const r = rpc.resendResults.length ? rpc.resendResults.shift()! : base58.encode(tx.signatures[0]!);
+      if (r instanceof Error) throw r;
+      rpc.resent.push(Uint8Array.from(signed));
+      rpc.onResend?.(tx);
+      return r;
+    },
+    getBlockHeight: async (commitment) => {
+      rpc.calls.push(`getBlockHeight:${commitment}`);
+      return commitment === "finalized" ? rpc.finalizedHeight : rpc.confirmedHeight;
     },
     getTransaction: async (signature) => {
       rpc.calls.push("getTransaction");
