@@ -194,13 +194,13 @@ describe("Solana: final by block height only", () => {
   it("a halted chain (block height frozen) while the clock runs 1 hour ahead: still pending, nothing new sent, never failed; past its last valid height: failed, then exactly one new send", async () => {
     w.rpc.confirmResults = [new Error("TEST: confirmation timed out"), { err: null }];
     const wk = newWorker("solana-devnet", await adapter(), solanaSlot);
-    await expect(wk.runOnce()).rejects.toThrow(/may still land/);
+    expect(await wk.runOnce()).toBe("pending");
     expect(w.rpc.sent).toHaveLength(1);
     const first = signatureOf(w.rpc.sent[0]!);
     expect(await stored("solana-devnet")).toMatchObject({ txHash: first, lastValidBlockHeight: 1000 });
 
     clockAhead = HOUR; // finalized block height stays 900
-    for (let i = 0; i < 3; i += 1) await expect(wk.runOnce()).rejects.toThrow(/may still land/);
+    for (let i = 0; i < 3; i += 1) expect(await wk.runOnce()).toBe("pending");
     expect(w.rpc.sent).toHaveLength(1);
     expect(w.rpc.resent.length).toBeGreaterThan(0);
     for (const bytes of w.rpc.resent) expect(signatureOf(VersionedTransaction.deserialize(bytes))).toBe(first);
@@ -229,6 +229,7 @@ describe("Solana: final by block height only", () => {
     w.rpc.onResend = (tx) => land(signatureOf(tx), 5_151);
     clockAhead = HOUR;
     const restarted = newWorker("solana-devnet", await adapter(), solanaSlot);
+    expect(await restarted.runOnce()).toBe("pending"); // the stored bytes are broadcast again and land (E4a3f: read on the next run)
     expect(await restarted.runOnce()).toBe("already_settled");
     expect(w.rpc.sent).toHaveLength(0);
     expect(w.rpc.resent).toEqual([recorded.signedTx]);
@@ -257,14 +258,14 @@ describe("Solana: final by block height only", () => {
     w.rpc.confirmedHeight = 950;
     w.rpc.onSend = (tx) => land(signatureOf(tx), 5_152);
     const wk = newWorker("solana-devnet", await adapter(), solanaSlot);
-    await expect(wk.runOnce()).rejects.toThrow(/may still land/);
+    expect(await wk.runOnce()).toBe("pending");
     expect(lines.filter((l) => l.event === "legacy_attempt")).toEqual([
       { event: "legacy_attempt", data: expect.objectContaining({ level: "warn", chain: "solana-devnet", txHash: "TEST-LEGACY-SIGNATURE", h0: 950, lastValidAtMost: 1100 }) },
     ]);
     clockAhead = HOUR;
     w.rpc.confirmedHeight = 2_000; // H0 is fixed at first sight in this process
     w.rpc.finalizedHeight = 1100;
-    await expect(wk.runOnce()).rejects.toThrow(/may still land/);
+    expect(await wk.runOnce()).toBe("pending");
     expect(w.rpc.sent).toHaveLength(0);
     expect(w.rpc.resent).toHaveLength(0); // no stored bytes to send again
     expect(failures).toEqual([]);
@@ -353,13 +354,13 @@ describe("EVM (Base Sepolia): final by nonce only", () => {
   it("dropped by the node, the clock 1 hour ahead: the stored bytes are broadcast again (same hash, same nonce) and mined; never a second transaction", async () => {
     chain.holdReceipts = true;
     const wk = newWorker("base-sepolia", await adapter(), evmSlot);
-    await expect(wk.runOnce()).rejects.toThrow(/may still land/);
+    expect(await wk.runOnce()).toBe("pending");
     const recorded = await stored("base-sepolia");
     expect(recorded.evmNonce).toBe(0);
     chain.forget(recorded.txHash as Hex);
     clockAhead = HOUR;
     const restarted = newWorker("base-sepolia", await adapter(), evmSlot);
-    await expect(restarted.runOnce()).rejects.toThrow(/may still land/);
+    expect(await restarted.runOnce()).toBe("pending");
     expect(chain.sent().map((tx) => tx.hash)).toEqual([recorded.txHash]); // known again: the same transaction
     chain.release();
     expect(await restarted.runOnce()).toBe("already_settled");
@@ -371,13 +372,13 @@ describe("EVM (Base Sepolia): final by nonce only", () => {
   it("stuck past EVM_REPLACE_AFTER_BLOCKS as the next nonce: replaced with the same nonce and both fees +15%, recorded before its broadcast, not a new attempt; the replacement settles", async () => {
     chain.holdReceipts = true;
     const wk = newWorker("base-sepolia", await adapter(), evmSlot);
-    await expect(wk.runOnce()).rejects.toThrow(/may still land/);
+    expect(await wk.runOnce()).toBe("pending");
     const original = await stored("base-sepolia");
     chain.advance(4);
-    await expect(wk.runOnce()).rejects.toThrow(/may still land/);
+    expect(await wk.runOnce()).toBe("pending");
     expect(traces("replaced")).toEqual([]);
     chain.advance(1);
-    await expect(wk.runOnce()).rejects.toThrow(/may still land/);
+    expect(await wk.runOnce()).toBe("pending");
     const replacement = await stored("base-sepolia");
     expect(replacement.txHash).not.toBe(original.txHash);
     expect(replacement.evmNonce).toBe(original.evmNonce);
@@ -397,11 +398,11 @@ describe("EVM (Base Sepolia): final by nonce only", () => {
   it("stuck when the match can no longer land before expires_at: the replacement is a cancellation (same nonce); once mined the match fails as expired and never settles", async () => {
     chain.holdReceipts = true;
     const wk = newWorker("base-sepolia", await adapter(), evmSlot);
-    await expect(wk.runOnce()).rejects.toThrow(/may still land/);
+    expect(await wk.runOnce()).toBe("pending");
     const original = await stored("base-sepolia");
     chain.advance(5);
     clockAhead = m.expiresAt - now() - 60; // 60 s left: inside the 90 s deadline margin
-    await expect(wk.runOnce()).rejects.toThrow(/may still land/);
+    expect(await wk.runOnce()).toBe("pending");
     const cancel = await stored("base-sepolia");
     expect(cancel.evmNonce).toBe(original.evmNonce);
     expect(traces("replaced")).toEqual([expect.objectContaining({ replaces: original.txHash, cancel: true })]);
@@ -415,7 +416,7 @@ describe("EVM (Base Sepolia): final by nonce only", () => {
   it("the nonce mined by another transaction, no receipt for ours: failed, then exactly one new send (the next nonce)", async () => {
     chain.holdReceipts = true;
     const wk = newWorker("base-sepolia", await adapter(), evmSlot);
-    await expect(wk.runOnce()).rejects.toThrow(/may still land/);
+    expect(await wk.runOnce()).toBe("pending");
     const original = await stored("base-sepolia");
     chain.mineOtherWithNonce(operator.address, 0);
     chain.holdReceipts = false;
@@ -430,17 +431,18 @@ describe("EVM (Base Sepolia): final by nonce only", () => {
     const legacyHash = `0x${"1e".repeat(32)}`;
     await legacyRow(m, legacyHash);
     const wk = newWorker("base-sepolia", await adapter(), evmSlot);
-    await expect(wk.runOnce()).rejects.toThrow(/may still land/);
+    expect(await wk.runOnce()).toBe("pending");
     expect(lines.filter((l) => l.event === "legacy_attempt")).toEqual([
       { event: "legacy_attempt", data: expect.objectContaining({ level: "warn", txHash: legacyHash, p0: 0, nonce: 0, source: "pending_count" }) },
     ]);
     clockAhead = HOUR;
-    await expect(wk.runOnce()).rejects.toThrow(/may still land/);
+    expect(await wk.runOnce()).toBe("pending");
     expect(chain.count("eth_sendRawTransaction")).toBe(0);
     expect(failures).toEqual([]);
 
     chain.advance(5);
-    expect(await wk.runOnce()).toBe("already_settled"); // replaced at nonce P0 and mined at once
+    expect(await wk.runOnce()).toBe("pending"); // replaced at nonce P0 and mined at once (E4a3f: read on the next run)
+    expect(await wk.runOnce()).toBe("already_settled");
     expect(traces("replaced")).toEqual([expect.objectContaining({ replaces: legacyHash, cancel: false })]);
     expect(chain.sent().map((tx) => tx.nonce)).toEqual([0]);
     expect(await loadSettlement(t.db, m.id)).toMatchObject({ matchStatus: "settled", txHash: chain.sent()[0]!.hash });

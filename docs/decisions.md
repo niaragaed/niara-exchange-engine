@@ -608,6 +608,20 @@ shutdown is unchanged.
   are gone. Details and file:line evidence: `docs/settlement-idempotency.md`
   §4. **Deploy order:** apply the migration in production before
   `git push origin main:production` (`docs/deploy-railway.md`).
+- **A pending match never blocks other chains or unrelated matches (E4a3f).**
+  Before, one drain served every chain and stopped on an attempt that might
+  still land (`giveUp` threw), so a halted Solana chain stopped every EVM
+  settlement. Now each chain drains and polls on its own; a pending match
+  (an attempt may still land, or the chain cannot be read) is skipped for the
+  rest of the drain and read again first on the next poll, so it keeps its
+  place. Behind it wait only the later matches of its chain that depend on
+  it: on EVM all of them (a new settle takes the operator's pending nonce,
+  so it cannot be mined first and could take the unmined nonce itself); on
+  Solana those sharing a wallet (either side) or the asset mint (no sequence
+  numbers, write locks only during execution). A waiting match holds back its
+  own dependents. A pending attempt is now read once per poll instead of
+  retried with backoff within a run. Details:
+  `docs/settlement-idempotency.md` §6.
 
 ## EVM testnet settlement (`src/evm`, `src/adapters/evm-adapter.ts`)
 

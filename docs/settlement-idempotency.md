@@ -270,7 +270,9 @@ Every step of every attempt logs one JSON line (`event: "settlement_attempt"`) w
 null before a send), `outcome` and `errorClass`, plus `error`/`reason`/`fault`/`delayMs`
 where they apply. Outcomes: `sent`, `confirmed`, `already_settled`, `in_flight`,
 `replaced` (EVM, with `replaces` and `cancel`), `replace_failed`, `not_landed`, `retry`,
-`failed`, `unresolved`. Error classes: a `SettlementFailure` kind
+`failed`, `unresolved`. Since E4a3f, a match skipped because it depends on an unresolved
+one logs `settlement_waiting` (`matchId`, `chain`, `chainId`, `behind`: the match it
+waits for) instead, once per poll (§6). Error classes: a `SettlementFailure` kind
 (`transient`, `program`, `account`, `operator_funds`, `precondition`), or `expired`,
 `coverage`, `unclassified`. Error texts are URL-scrubbed in the worker (`<url>`), and the
 service's log function redacts every configured secret on top (database URL, private RPC
@@ -279,3 +281,64 @@ URLs, keystore passwords, operator keys). The old `settle_attempt`, `settled`,
 
 Railway filter for one match: `@event:settlement_attempt @matchId:<uuid>` (or plain
 text search for the match id).
+
+## 6. A pending match never blocks other chains or unrelated matches (E4a3f)
+
+### Root cause (worker as of E4a3e, `7dd5080`)
+
+One drain served every chain: it took the oldest unsettled match across all chains
+(`nextMatchToSettle(tx, this.chains, skip)`). An attempt that might still land was
+retried inside the run with backoff (`in_flight`, then a transient failure, up to
+`maxAttempts` rounds), and then `giveUp` THREW (`worker.ts:513` at `7dd5080`: "will retry
+on the next run"). The throw ended the whole drain. So a halted Solana chain, whose
+attempt stays pending by design (§4: final only by block height), stopped every EVM
+settlement behind it, every poll, for as long as the halt lasted. A dead RPC on one chain
+did the same, after burning its backoff.
+
+### The rule
+
+- **Each chain drains on its own** (`drainChain`, `worker.ts:251`): its own query
+  (`nextMatchToSettle(tx, [chain], skip)`), its own poll (`start` / `tickChain`,
+  `worker.ts:283-302`: a chain whose drain is still running skips the tick, the others
+  do not wait), its own backoff sleeps. `drain()` runs every chain at once
+  (`Promise.allSettled`, `worker.ts:233`), so a failing chain does not stop the others
+  and the shutdown still waits for all of them.
+- **A pending match is skipped, not waited for.** When its previous attempt may still
+  land, the worker returns `pending` at once (`worker.ts:354`; after replacing it if it is
+  a stuck EVM nonce): no new send, no row write, no expiry. `giveUp` returns `pending`
+  instead of throwing when the chain cannot be read or the attempt may still land
+  (`worker.ts:568`). The drain adds it to its skip set and goes on. The next poll reads it
+  again FIRST (`seq` order), so it keeps its place and nothing behind it overtakes it
+  unchecked.
+- **What waits behind it** (`dependsOn`, `worker.ts:150`): a later match of the same
+  chain that depends on it is `waiting`, skipped unread (`settlement_waiting`, with
+  `behind`). A waiting match holds back the matches that depend on it in turn, so one
+  wallet's matches still settle in `seq` order. Everything else proceeds.
+
+| Chain kind | Waits behind an unresolved match | Evidence |
+|---|---|---|
+| EVM | **every** later match of that chain | A new settle takes the operator's nonce from `getTransactionCount(pending)` (`evm-adapter.ts:497`). Behind an unmined nonce N it gets N+1 and cannot be mined first. If the node dropped N, the pending count is N again and the new match would take nonce N, competing with the attempt's rebroadcast of the same nonce (§4: "a fresh nonce is never used while the attempt's nonce is unmined" would no longer hold across matches). The attempt always resolves without help: mined, replaced or cancelled with the same nonce (`replaceStuck`), or its nonce used. |
+| Solana | a later match sharing a **wallet** (buyer or seller, either role) or the **asset mint** | A transaction has no sequence number and holds its write locks only while it executes, so an unlanded transaction blocks nothing on-chain. `settle` writes (IDL `niara_exchange.json`): the operator (fee payer, every match), `seller_asset_account`, `buyer_asset_account`, `buyer_payment_account`, `seller_payment_account` (the wallets' token accounts), `fee_ledger` and `fee_vault` (per payment mint: every match of the chain), `cashback_ledger` (per asset listing and payment mint) and `settlement_record` (per match). A shared wallet means the later match's delegation and balance checks read token accounts the pending one may still debit, and the two could land in either order. A shared asset mint shares the writable `cashback_ledger`. The payment mint (USDT, the chain's only payment asset) is common to every match; counting it would serialize the whole chain, and its side is covered by the wallets, whose USDT accounts the settle writes. |
+| Another chain | never | Separate drain, separate poll. |
+
+Deferred matches (landed, landing slot unknown) and paused ones (the chain's sends paused
+after wrong RPC ids) are skipped as before; they hold nothing back, since a deferred
+match has landed and a paused chain sends nothing at all.
+
+### Behaviour changes
+
+- A pending attempt is read once per poll (`WORKER_POLL_SECS`, default 5 s) instead of
+  being retried with backoff inside one run: `runOnce` returns `pending` where it used to
+  throw "may still land ... will retry on the next run", and a send that lands late is
+  confirmed on the next poll.
+- `worker_error` is no longer logged for an attempt that may still land or a chain that
+  cannot be read; the `unresolved` and `in_flight` lines still are. `worker_error` now
+  carries `chain`.
+
+Tests: `test/worker/independent-drains.test.ts`. A halted Solana chain: EVM settles, an
+unrelated Solana match settles, same-wallet, same-mint and transitive matches wait, the
+pending match is read first when the chain resumes, then its dependents settle in `seq`
+order, nothing is sent twice. An EVM pending attempt holds back an unrelated match of its
+chain but not Solana. With `start()`, EVM matches added later keep settling while the
+Solana RPC hangs. An unreachable chain is `pending` and its dependents wait.
+`dependsOn` has its own unit cases.

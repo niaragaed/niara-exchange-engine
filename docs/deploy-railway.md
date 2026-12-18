@@ -436,7 +436,7 @@ wait, for example a local `npm start` against the same database.
      working on the migrated schema: the new columns are nullable, and the check and the
      kind trigger (`settlements_attempt_kind`, which reads `public.chains.kind`) bind only
      rows with signed bytes, which that build never writes.
-   - **Rolling back past E4a3e** (to a build before `28884d4`) once this build has run:
+   - **Rolling back past E4a3e** (to a build before `288eca7`, which was `28884d4` before the E4a3f history rewrite) once this build has run:
      clear the attempt metadata and remove the kind trigger and its function, in one
      transaction:
 

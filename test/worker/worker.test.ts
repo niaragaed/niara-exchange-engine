@@ -340,7 +340,7 @@ describe("settlement worker (fake adapter)", () => {
 describe("settlement worker: an attempt that may still land is never duplicated", () => {
   const timeout = () => new SettlementFailure("transient", "RPC: confirmation timed out");
 
-  it("attempt 1 lands late: the worker waits for it, sends nothing else, and records attempt 1's hash", async () => {
+  it("attempt 1 lands late: the worker waits for it (pending, read again each run), sends nothing else, and records attempt 1's hash", async () => {
     const m = await seedMatch();
     const adapter = fakeAdapter();
     adapter.script = [{ sentThenThrow: timeout() }];
@@ -349,6 +349,10 @@ describe("settlement worker: an attempt that may still land is never duplicated"
       { state: "pending", reason: "no status yet" },
       { state: "landed", txHash: "TEST-TX-1" },
     ];
+    // E4a3f: a pending attempt ends the run (`pending`, row untouched) and is read again on the next one.
+    expect(await worker(adapter).runOnce()).toBe("pending");
+    expect(await loadSettlement(t.db, m.id)).toMatchObject({ matchStatus: "settling", status: "submitted", attempts: 1, txHash: "TEST-TX-1" });
+    expect(await worker(adapter).runOnce()).toBe("pending");
     expect(await worker(adapter).runOnce()).toBe("settled");
     expect(adapter.settleCalls).toEqual([m.id]); // one send only
     expect(adapter.attemptCalls.map((a) => a.txHash)).toEqual(["TEST-TX-1", "TEST-TX-1", "TEST-TX-1"]);
@@ -363,6 +367,8 @@ describe("settlement worker: an attempt that may still land is never duplicated"
       { state: "pending", reason: "blockhash valid until 1000 (finalized 990)" },
       { state: "failed", reason: "expired: finalized block height 1001 passed its last valid 1000, never landed" },
     ];
+    expect(await worker(adapter).runOnce()).toBe("pending");
+    expect(adapter.settleCalls).toEqual([m.id]);
     expect(await worker(adapter).runOnce()).toBe("settled");
     expect(adapter.settleCalls).toEqual([m.id, m.id]);
     expect(adapter.attemptCalls).toHaveLength(2); // asked again after "pending", sent only after "failed"
@@ -374,7 +380,7 @@ describe("settlement worker: an attempt that may still land is never duplicated"
     const adapter = fakeAdapter();
     adapter.script = [{ sentThenThrow: timeout() }];
     adapter.attemptScript = [new SettlementFailure("transient", "RPC: 503 Service Unavailable")];
-    await expect(worker(adapter).runOnce()).rejects.toThrow(/chain unreachable.*will retry on the next run/);
+    expect(await worker(adapter).runOnce()).toBe("pending");
     expect(adapter.settleCalls).toEqual([m.id]);
     expect(failures).toEqual([]);
     // The row keeps the hash of the attempt still in flight; the match stays settling.
@@ -396,7 +402,7 @@ describe("settlement worker: an attempt that may still land is never duplicated"
     );
     const adapter = fakeAdapter();
     adapter.attemptScript = [{ state: "pending", reason: "not mined yet" }];
-    await expect(worker(adapter, { clock: () => now() + 3601 }).runOnce()).rejects.toThrow(/may still land/);
+    expect(await worker(adapter, { clock: () => now() + 3601 }).runOnce()).toBe("pending");
     expect(failures).toEqual([]);
     expect(adapter.settleCalls).toEqual([]);
     adapter.attemptScript = [{ state: "failed", reason: "never mined: nonce used" }];
@@ -432,7 +438,9 @@ describe("settlement attempt logs", () => {
       { state: "failed", reason: "expired: never landed" },
     ];
     const lines: { event: string; data: Record<string, unknown> | undefined }[] = [];
-    expect(await worker(adapter, { log: (event, data) => lines.push({ event, data }) }).runOnce()).toBe("settled");
+    const wk = worker(adapter, { log: (event, data) => lines.push({ event, data }) });
+    expect(await wk.runOnce()).toBe("pending");
+    expect(await wk.runOnce()).toBe("settled");
     const steps = lines.filter((l) => l.event === "settlement_attempt").map((l) => l.data!);
     expect(steps.map((d) => [d["attempt"], d["outcome"], d["txHash"], d["errorClass"]])).toEqual([
       [1, "sent", "TEST-TX-1", null],

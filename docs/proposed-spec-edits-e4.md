@@ -17,7 +17,7 @@ E4a3b (5c3184b, 8320bda) sharpens Edit 2 and Edit 12. An unknown landing slot is
 replaced by a stand-in: the match stays unsettled until the slot can be read. The sum is
 read atomically against fills, at admission and in the sweep.
 
-E4a3e (28884d4, d2b3bfd, fa573b9, 04990ed, 0508d1b) replaces the wall-clock restart rules
+E4a3e (288eca7, 00529b5, 37b4edf, 88769cf, 41eb390) replaces the wall-clock restart rules
 of §2 and §5 with rules from chain data only (Edits 13 to 17). Each attempt is stored
 with its signed bytes and the field that decides its finality (Solana
 `lastValidBlockHeight`, EVM nonce) before its broadcast. A Solana attempt is final by
@@ -25,6 +25,10 @@ block height only, an EVM attempt by nonce only, a stuck EVM attempt is replaced
 same nonce, and an RPC that answers a send with another transaction id is never trusted.
 The engine side is described in `docs/settlement-idempotency.md` §4. Line numbers for
 Edits 13 to 17 refer to the spec as of 2026-12-17.
+
+E4a3f extends Edit 14 (the field an attempt carries follows `chains.kind`, never a chain
+id) and Edit 17 (a pending match never blocks other chains or the matches of its chain
+that do not depend on it). The engine side is in `docs/settlement-idempotency.md` §6.
 
 ---
 
@@ -429,6 +433,18 @@ Add:
 >   settlement, replacement or rebroadcast; `settlement_paused`, reason
 >   `rpc_untrusted`); reads, expiry and order admission are unchanged. `/health` shows
 >   `settlementRpc` per chain (`idMismatches`, `paused`).
+>
+> - **A pending match never blocks other chains or unrelated matches (E4a3f).** Each
+>   chain drains and polls on its own, so one chain's halt, RPC failure or pause never
+>   delays another. A match whose attempt may still land, or whose chain cannot be read,
+>   is left as it is for that poll and read again first on the next one (it keeps its
+>   place in `seq` order). Only the later matches of its chain that depend on it wait:
+>   on an EVM chain all of them (a new settle takes the operator's pending nonce count,
+>   so it cannot be mined before the unmined nonce and could even take that nonce); on
+>   Solana those that share a wallet (buyer or seller) or the asset mint with it (a
+>   transaction has no sequence number and holds write locks only while it executes).
+>   A waiting match holds back its own dependents, so one wallet's matches settle in
+>   `seq` order. The others proceed.
 
 ---
 

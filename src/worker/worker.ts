@@ -1,6 +1,6 @@
 import { scrubUrls } from "../net/url-secrets.ts";
 import type { AttemptState, SentAttempt, SettlementAdapter } from "../adapters/settlement-adapter.ts";
-import { CHAINS, type ChainId } from "../chains.ts";
+import { CHAINS, type ChainId, type ChainKind } from "../chains.ts";
 import type { Database } from "../db/database.ts";
 import { addSettledQuantity, asServiceRole } from "../db/repository.ts";
 import { nextMatchToSettle, recordSignedAttempt, setMatchStatus, writeSettlement, type MatchToSettle } from "../db/settlements.ts";
@@ -21,18 +21,23 @@ export { scrubUrls };
  * Settlement worker. TESTNET ONLY.
  *
  * Runs inside the order service process, so the service's single-instance advisory
- * lock makes it the only worker. It takes the oldest match still to settle (`pending`,
- * or `settling` after a crash), in `seq` order, one at a time, and for it:
+ * lock makes it the only worker. Each chain drains on its own (E4a3f): its own poll, its
+ * own loop, so one chain's halt, RPC failure, backoff or pause never delays another.
+ * On a chain it takes the oldest match still to settle (`pending`, or `settling` after a
+ * crash), in `seq` order, one at a time, and for it:
  *
  * 1. asks the chain whether the match is already settled (replay guard): if so, records
  *    it confirmed with that transaction and sends nothing;
  * 1b. if an earlier attempt was handed to the chain and its outcome is unknown (this run,
  *    or the stored `submitted` row with its tx hash after a restart), asks the adapter for
  *    its state, decided from chain data only (block height, nonce, receipt; never the
- *    clock): landed (confirm it), may still land (wait: no new send, no expiry, no
- *    failure; an EVM attempt stuck at the operator's next nonce is replaced with the same
- *    nonce, see `replaceStuck`), or final (carry on). A transaction that may still land is
- *    never duplicated by the engine; the chain's replay guard stays the last guarantee;
+ *    clock): landed (confirm it), may still land (`pending`: no new send, no expiry, no
+ *    failure, no row write; an EVM attempt stuck at the operator's next nonce is replaced
+ *    with the same nonce, see `replaceStuck`), or final (carry on). A transaction that
+ *    may still land is never duplicated by the engine; the chain's replay guard stays the
+ *    last guarantee. A `pending` match is skipped for the rest of the drain and read
+ *    again first on the next poll (it keeps its place); the matches that depend on it
+ *    wait behind it (`waiting`, `dependsOn`), the others carry on;
  * 2. fails it if `expires_at` has passed, or is too close to land a transaction before
  *    it (spec §2: a match never settles after `expiresAt`);
  * 3. checks both legs' on-chain delegations (Solana) or allowances (EVM) and balances
@@ -117,8 +122,37 @@ export interface WorkerOptions {
  * `deferred`: settled on-chain, but its landing slot is unknown, so it stays unsettled in
  * the database until a later poll reads the slot. `paused`: it would be sent now, but its
  * chain's sends are paused (rpc_untrusted, until a restart); nothing is written.
+ * `pending` (E4a3f): an attempt of it may still land, or its chain could not be read to
+ * find out; left as it is until the next poll. `waiting` (E4a3f): not looked at, because
+ * it depends on a `pending` match of its chain (`dependsOn`); nothing is read or written.
  */
-export type WorkerResult = "idle" | "settled" | "already_settled" | "failed" | "deferred" | "paused";
+export type WorkerResult = "idle" | "settled" | "already_settled" | "failed" | "deferred" | "paused" | "pending" | "waiting";
+
+/**
+ * E4a3f: whether `later` must wait while `earlier` (a match of the same chain whose attempt
+ * may still land, or one already waiting behind such a match) is unresolved. Evidence in
+ * docs/settlement-idempotency.md §6:
+ * - EVM: always. A new settle takes the operator's pending nonce count (evm-adapter.ts,
+ *   `prepare`): behind an unmined nonce it cannot be mined first, and if the node dropped
+ *   the unmined transaction it would take that very nonce and compete with the attempt's
+ *   rebroadcast. Nothing new is sent on that chain until the attempt resolves (mined,
+ *   replaced or cancelled with the same nonce, or its nonce used).
+ * - Solana: when they share a wallet (either side) or the asset mint. A transaction has no
+ *   sequence number and holds its write locks only while it executes, so an unrelated
+ *   match does not depend on an unlanded one. A shared wallet does: the later match's
+ *   delegation and balance checks would read accounts the earlier one may still debit
+ *   (the same token accounts), and the two could land in either order. A shared asset
+ *   mint shares the writable cashback ledger of that listing. The payment mint (USDT, the
+ *   chain's only payment asset) is shared by every match: its side is covered by the
+ *   wallets, both of which hold a USDT account written by the settle.
+ * - Another chain: never.
+ */
+export function dependsOn(kind: ChainKind, later: Match, earlier: Match): boolean {
+  if (later.chain !== earlier.chain) return false;
+  if (kind === "evm") return true;
+  const wallets = new Set([earlier.buyer, earlier.seller]);
+  return wallets.has(later.buyer) || wallets.has(later.seller) || later.asset === earlier.asset;
+}
 
 /**
  * Outcome of one step of a settlement attempt, in the `settlement_attempt` log line:
@@ -132,7 +166,7 @@ export type WorkerResult = "idle" | "settled" | "already_settled" | "failed" | "
  * - `retry`: a transient error, retried after a backoff;
  * - `failed`: the match failed (no more attempts);
  * - `unresolved`: rounds exhausted while the chain could not be read or an attempt may
- *   still land; left to the next run.
+ *   still land; left to the next poll (result `pending`).
  */
 export type AttemptOutcome =
   | "sent"
@@ -165,7 +199,8 @@ function errorClassOf(e: unknown): ErrorClass {
 
 export class SettlementWorker {
   private readonly o: WorkerOptions;
-  private running = false;
+  /** The chains whose drain is running (each chain polls on its own, E4a3f). */
+  private readonly runningChains = new Set<ChainId>();
   private timer: NodeJS.Timeout | undefined;
   /** Per match: consecutive polls that found it settled on-chain with its landing slot unknown. */
   private readonly landingUnknown = new Map<string, number>();
@@ -181,55 +216,88 @@ export class SettlementWorker {
     return Object.keys(this.o.adapters) as ChainId[];
   }
 
-  /** Processes the next match to settle, to its end (retries included). */
+  /** Processes the next match to settle (the oldest of every chain), to its end (retries included). */
   async runOnce(): Promise<WorkerResult> {
-    return this.work.run("runOnce", async () => (await this.step(new Set())).result);
+    return this.work.run("runOnce", async () => {
+      this.work.assertOpen("picking the next match");
+      const next = await asServiceRole(this.o.db, (tx) => nextMatchToSettle(tx, this.chains, []));
+      return next ? this.processed(next) : "idle";
+    });
   }
 
   /**
-   * Processes matches until none is left. A `deferred` match (landing slot unknown) or a
-   * `paused` one (its chain's sends are paused) is skipped for the rest of the drain: it
-   * is read once per poll, and it never holds back the matches behind it.
+   * Drains every chain at once, each on its own (`drainChain`), and resolves once all are
+   * done: per chain, its results in the order it processed them. A failing chain does not
+   * stop the others; its error is thrown once every chain has finished.
    */
   async drain(): Promise<WorkerResult[]> {
-    return this.work.run("drain", () => this.drainAll());
+    return this.work.run("drain", async () => {
+      const done = await Promise.allSettled(this.chains.map((chain) => this.drainChain(chain)));
+      const failed = done.find((d): d is PromiseRejectedResult => d.status === "rejected");
+      if (failed) throw failed.reason;
+      return done.flatMap((d) => (d.status === "fulfilled" ? d.value : []));
+    });
   }
 
-  private async drainAll(): Promise<WorkerResult[]> {
+  /**
+   * Processes `chain`'s matches until none is left (E4a3f). A `deferred` match (landing
+   * slot unknown), a `paused` one (the chain's sends are paused) and a `pending` one (an
+   * attempt may still land, or the chain could not be read) are skipped for the rest of
+   * the drain: each is read once per poll, first in `seq` order, so it keeps its place. A
+   * later match that depends on a `pending` one (`dependsOn`) is `waiting`: skipped
+   * unread, and it holds back the matches that depend on it in turn, so a wallet's
+   * matches still settle in `seq` order. Every other match carries on.
+   */
+  private async drainChain(chain: ChainId): Promise<WorkerResult[]> {
+    const kind = CHAINS[chain].kind;
     const out: WorkerResult[] = [];
-    const deferred = new Set<string>();
+    const skip = new Set<string>();
+    const unresolved: Match[] = [];
     for (;;) {
-      const { result, matchId } = await this.step(deferred);
-      if (result === "idle") return out;
+      this.work.assertOpen("picking the next match");
+      const next = await asServiceRole(this.o.db, (tx) => nextMatchToSettle(tx, [chain], [...skip]));
+      if (!next) return out;
+      const { match } = next;
+      const blocker = unresolved.find((u) => dependsOn(kind, match, u));
+      if (blocker) {
+        skip.add(match.id);
+        unresolved.push(match);
+        out.push("waiting");
+        this.o.log?.("settlement_waiting", { matchId: match.id, chain, chainId: CHAINS[chain].caip2, behind: blocker.id });
+        continue;
+      }
+      const result = await this.processed(next);
       out.push(result);
-      if (result === "deferred" || result === "paused") deferred.add(matchId!);
+      if (result === "deferred" || result === "paused" || result === "pending") skip.add(match.id);
+      if (result === "pending") unresolved.push(match);
     }
   }
 
-  /** The oldest match still to settle that is not in `skip`, processed. */
-  private async step(skip: ReadonlySet<string>): Promise<{ result: WorkerResult; matchId?: string }> {
-    this.work.assertOpen("picking the next match");
-    const next = await asServiceRole(this.o.db, (tx) => nextMatchToSettle(tx, this.chains, [...skip]));
-    if (!next) return { result: "idle" };
+  private async processed(next: MatchToSettle): Promise<WorkerResult> {
     const result = await this.process(next);
     if (result !== "deferred") this.landingUnknown.delete(next.match.id);
-    return { result, matchId: next.match.id };
+    return result;
   }
 
+  /** Each chain polls on its own: a chain whose drain is still running skips the tick (E4a3f). */
   start(pollMs: number): void {
-    const tick = async () => {
-      if (this.running) return;
-      this.running = true;
-      try {
-        await this.drain();
-      } catch (e) {
-        this.o.log?.("worker_error", { error: scrubUrls(e instanceof Error ? e.message : String(e)) });
-      } finally {
-        this.running = false;
-      }
+    const tick = () => {
+      for (const chain of this.chains) void this.tickChain(chain);
     };
-    this.timer = setInterval(() => void tick(), pollMs);
-    void tick();
+    this.timer = setInterval(tick, pollMs);
+    tick();
+  }
+
+  private async tickChain(chain: ChainId): Promise<void> {
+    if (this.runningChains.has(chain)) return;
+    this.runningChains.add(chain);
+    try {
+      await this.work.run(`drain ${chain}`, () => this.drainChain(chain));
+    } catch (e) {
+      this.o.log?.("worker_error", { chain, error: scrubUrls(e instanceof Error ? e.message : String(e)) });
+    } finally {
+      this.runningChains.delete(chain);
+    }
   }
 
   stop(): void {
@@ -260,14 +328,11 @@ export class SettlementWorker {
     // The last transaction handed to the chain whose outcome is not known: it may still
     // land, so it is resolved on-chain before anything else is decided for the match.
     let previous: SentAttempt | null = next.lastAttempt;
-    // True while `previous` may still land: the row is left as it is (tx hash kept).
-    let inFlight = false;
 
     for (;;) {
       // Outside the try: a closed worker leaves the match as it is, with no write.
       this.work.assertOpen(`attempt on match ${match.id}`);
       tries += 1;
-      inFlight = false;
       try {
         // 1. Already settled on-chain? (Also after a crash in the middle of a send.)
         const existing = await adapter.findSettlement(match);
@@ -278,16 +343,15 @@ export class SettlementWorker {
           const st = await this.previousState(adapter, match, previous);
           if (st.state === "landed") return this.confirm(match, attempts, st.txHash, false);
           if (st.state === "pending") {
-            inFlight = true;
-            const stuck = previous;
+            // May still land (E4a3f): left as it is (row, tx hash and metadata untouched)
+            // and read again on the next poll; the drain moves on to the matches that do
+            // not depend on it.
             if (st.stuck && adapter.replace && !this.o.sendsPaused?.(match.chain)) {
-              await this.replaceStuck(adapter, match, attempts, stuck, (a) => {
-                previous = a;
-              });
+              await this.replaceStuck(adapter, match, attempts, previous);
             } else {
-              this.trace(match, attempts, "in_flight", { txHash: stuck.txHash, reason: scrubUrls(st.reason) });
+              this.trace(match, attempts, "in_flight", { txHash: previous.txHash, reason: scrubUrls(st.reason) });
             }
-            throw new SettlementFailure("transient", `attempt ${attempts} (${stuck.txHash}) may still land: ${st.reason}`);
+            return "pending";
           }
           this.trace(match, attempts, "not_landed", { txHash: previous.txHash, reason: scrubUrls(st.reason) });
           previous = null;
@@ -382,24 +446,20 @@ export class SettlementWorker {
         if (tries >= this.o.maxAttempts || attempts >= this.o.maxAttempts) {
           return this.giveUp(adapter, match, attempts, lastError, previous);
         }
-        // While an attempt may still land the row keeps its tx hash and its stored
-        // metadata (signed bytes, nonce or last valid block height) untouched.
-        if (!inFlight) {
-          await asServiceRole(this.o.db, (tx) =>
-            writeSettlement(tx, {
-              matchId: match.id,
-              chain: match.chain,
-              status: previous ? "submitted" : "pending",
-              attempts,
-              txHash: previous?.txHash ?? null,
-              error: lastError,
-            }),
-          );
-        }
+        // The row keeps the attempt's tx hash, and with the same hash its stored metadata
+        // (signed bytes, nonce or last valid block height): writeSettlement.
+        await asServiceRole(this.o.db, (tx) =>
+          writeSettlement(tx, {
+            matchId: match.id,
+            chain: match.chain,
+            status: previous ? "submitted" : "pending",
+            attempts,
+            txHash: previous?.txHash ?? null,
+            error: lastError,
+          }),
+        );
         const delay = Math.min(this.o.backoffMaxMs, this.o.backoffBaseMs * 2 ** (tries - 1));
-        if (!inFlight) {
-          this.trace(match, attempts, "retry", { txHash: previous?.txHash ?? null, errorClass: errorClassOf(e), error: lastError, tries, delayMs: delay });
-        }
+        this.trace(match, attempts, "retry", { txHash: previous?.txHash ?? null, errorClass: errorClassOf(e), error: lastError, tries, delayMs: delay });
         await this.o.sleep(delay);
       }
     }
@@ -437,21 +497,15 @@ export class SettlementWorker {
    * the match can no longer land before expires_at (deadline margin, spec §2) the
    * replacement is a cancellation (0 value to the operator), which frees the nonce. The
    * new attempt is recorded before its broadcast like any send; it does not count as a
-   * new attempt. A failure here is logged and the match stays in flight.
+   * new attempt; the next poll reads it back from the row. A failure here is logged and
+   * the match stays in flight.
    */
-  private async replaceStuck(
-    adapter: SettlementAdapter,
-    match: Match,
-    attempts: number,
-    stuck: SentAttempt,
-    recorded: (attempt: SentAttempt) => void,
-  ): Promise<void> {
+  private async replaceStuck(adapter: SettlementAdapter, match: Match, attempts: number, stuck: SentAttempt): Promise<void> {
     const cancel = match.expiresAt - this.o.clock() < this.o.deadlineMarginSecs;
     try {
       const r = await adapter.replace!(match, stuck, { cancel }, {
         onSigned: async (attempt) => {
           await asServiceRole(this.o.db, (tx) => recordSignedAttempt(tx, { matchId: match.id, chain: match.chain, attempts, attempt }));
-          recorded(attempt);
         },
       });
       this.trace(match, attempts, "replaced", { txHash: r.txHash, replaces: stuck.txHash, cancel: r.cancel });
@@ -476,7 +530,8 @@ export class SettlementWorker {
   /**
    * After the last round: settled anyway (an ambiguous send that landed)? Else failed,
    * but never while the last attempt may still land or the chain cannot be read: the
-   * match is then left to the next run.
+   * match is then `pending`, left to the next poll (E4a3f: no longer thrown, so the drain
+   * goes on with the matches that do not depend on it).
    */
   private async giveUp(
     adapter: SettlementAdapter,
@@ -510,7 +565,7 @@ export class SettlementWorker {
           error: lastError,
         }),
       );
-      throw new Error(`match ${match.id}: ${unresolved} after ${attempts} attempts; will retry on the next run`);
+      return "pending";
     }
     return this.fail(match, attempts, `gave up after ${attempts} attempts: ${lastError}`, "none", "transient");
   }

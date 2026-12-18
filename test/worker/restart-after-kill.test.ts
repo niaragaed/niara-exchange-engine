@@ -172,7 +172,7 @@ describe("Solana: killed while sending, a new worker reconciles", () => {
 
     delete w.rpc.freezeOnSend;
     const restarted = closeAfterTest(newWorker("solana-devnet", await adapter(), solanaSlot));
-    await expect(restarted.runOnce()).rejects.toThrow(/may still land.*will retry on the next run/);
+    expect(await restarted.runOnce()).toBe("pending");
     expect(w.rpc.sent).toHaveLength(1);
     expect(await loadSettlement(t.db, m.id)).toMatchObject({ matchStatus: "settling", status: "submitted", txHash: signature });
 
@@ -196,7 +196,7 @@ describe("Solana: killed while sending, a new worker reconciles", () => {
     delete w.rpc.freezeOnSend;
     // Its blockhash may still be valid (finalized 900 <= 1000): the same bytes again, no new transaction.
     const early = closeAfterTest(newWorker("solana-devnet", await adapter(), solanaSlot));
-    await expect(early.runOnce()).rejects.toThrow(/may still land/);
+    expect(await early.runOnce()).toBe("pending");
     expect(w.rpc.sent).toHaveLength(0);
     expect(w.rpc.resent.length).toBeGreaterThan(0);
     for (const bytes of w.rpc.resent) expect(base58.encode(VersionedTransaction.deserialize(bytes).signatures[0]!)).toBe(row.txHash);
@@ -301,7 +301,7 @@ describe("EVM (Base Sepolia): killed while sending, a new worker reconciles", ()
 
     chain.freezeOnSend = undefined;
     const restarted = closeAfterTest(newWorker("base-sepolia", await adapter(), evmSlot));
-    await expect(restarted.runOnce()).rejects.toThrow(/may still land.*will retry on the next run/);
+    expect(await restarted.runOnce()).toBe("pending");
     expect(chain.sent()).toHaveLength(1);
     expect(await loadSettlement(t.db, m.id)).toMatchObject({ matchStatus: "settling", status: "submitted", txHash: hash });
 
