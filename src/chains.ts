@@ -30,7 +30,11 @@ export interface ChainInfo {
 /** Devnet genesis hash, as checked by the Solana repo's `scripts/common.ts`. */
 export const SOLANA_DEVNET_GENESIS = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
 
-export const CHAINS: Readonly<Record<ChainId, ChainInfo>> = {
+/**
+ * Each chain's kind is stated here (and in public.chains.kind), never inferred from its id:
+ * code that differs by kind reads `CHAINS[chain].kind` or `ChainIdOfKind`.
+ */
+export const CHAINS = {
   "solana-devnet": {
     id: "solana-devnet",
     kind: "solana",
@@ -48,7 +52,15 @@ export const CHAINS: Readonly<Record<ChainId, ChainInfo>> = {
   },
   "hyperevm-testnet": { id: "hyperevm-testnet", kind: "evm", caip2: "eip155:998", evmChainId: 998, solanaGenesisHash: null },
   "tempo-testnet": { id: "tempo-testnet", kind: "evm", caip2: "eip155:42431", evmChainId: 42431, solanaGenesisHash: null },
-};
+} as const satisfies Readonly<Record<ChainId, ChainInfo>>;
+
+/** The chain ids whose kind in CHAINS is K. */
+export type ChainIdOfKind<K extends ChainKind> = { [C in ChainId]: (typeof CHAINS)[C]["kind"] extends K ? C : never }[ChainId];
+
+/** The chain ids of one kind, in CHAIN_IDS order, read from CHAINS. */
+export function chainIdsOfKind<K extends ChainKind>(kind: K): readonly ChainIdOfKind<K>[] {
+  return CHAIN_IDS.filter((id): id is ChainIdOfKind<K> => CHAINS[id].kind === kind);
+}
 
 export function isChainId(value: unknown): value is ChainId {
   return typeof value === "string" && (CHAIN_IDS as readonly string[]).includes(value);

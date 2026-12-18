@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { getAddress, isAddress, type Address } from "viem";
-import { CHAINS, type ChainId } from "../chains.ts";
+import { CHAINS, chainIdsOfKind, type ChainId, type ChainIdOfKind } from "../chains.ts";
 
 /**
  * Per-chain settings of the EVM testnets (`config/evm-testnets.json`): contract
@@ -13,8 +13,9 @@ import { CHAINS, type ChainId } from "../chains.ts";
  * instead of sending to the wrong place.
  */
 
-export const EVM_CHAIN_IDS = ["base-sepolia", "robinhood-testnet", "tempo-testnet", "hyperevm-testnet"] as const;
-export type EvmChainId = (typeof EVM_CHAIN_IDS)[number];
+/** The EVM chains: their kind in CHAINS (src/chains.ts), never a list of ids. */
+export type EvmChainId = ChainIdOfKind<"evm">;
+export const EVM_CHAIN_IDS: readonly EvmChainId[] = chainIdsOfKind("evm");
 
 export const DEFAULT_EVM_CONFIG = join(import.meta.dirname, "..", "..", "config", "evm-testnets.json");
 

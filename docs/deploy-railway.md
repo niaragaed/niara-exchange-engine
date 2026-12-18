@@ -433,14 +433,30 @@ wait, for example a local `npm start` against the same database.
    - **E4a3e:** apply `supabase/migrations/20261217120000_settlement_attempts.sql` in
      production BEFORE `git push origin main:production`. The build that carries it
      refuses to start without the migration. The build running before it (71e3cfb) keeps
-     working on the migrated schema: the new columns are nullable, and the check applies
-     only to rows with signed bytes, which that build never writes.
+     working on the migrated schema: the new columns are nullable, and the check and the
+     kind trigger (`settlements_attempt_kind`, which reads `public.chains.kind`) bind only
+     rows with signed bytes, which that build never writes.
    - **Rolling back past E4a3e** (to a build before `28884d4`) once this build has run:
-     first clear the attempt metadata, with
-     `update public.settlements set signed_tx = null, last_valid_block_height = null, evm_nonce = null where signed_tx is not null;`
+     clear the attempt metadata and remove the kind trigger and its function, in one
+     transaction:
+
+     ```sql
+     begin;
+     update public.settlements set signed_tx = null, last_valid_block_height = null, evm_nonce = null
+      where signed_tx is not null;
+     drop trigger settlements_attempt_kind on public.settlements;
+     drop function public.settlements_attempt_kind();
+     commit;
+     ```
+
      Otherwise the older build's settlement writes can violate the check (a `tx_hash`
-     cleared while signed bytes remain) or leave stale bytes behind. Cleared rows are
-     then handled by the legacy rules (`legacy_attempt`) when this build returns.
+     cleared while signed bytes remain) or leave stale bytes behind. The columns and the
+     shape check stay (all null, valid). Cleared rows are then handled by the legacy rules
+     (`legacy_attempt`) when this build returns. **Before this build returns**, re-run the
+     `create function public.settlements_attempt_kind`, `create trigger
+     settlements_attempt_kind` and `revoke execute` statements of
+     `20261217120000_settlement_attempts.sql`: the service checks for the trigger and
+     refuses to start without it (`SchemaNotReadyError`).
 2. **Create the Railway service** with the settings of section 1.
 3. **Set the variables** of section 3:
    - Secrets sealed, keys pasted as in section 4.

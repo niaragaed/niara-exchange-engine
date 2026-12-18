@@ -1,4 +1,4 @@
-import type { ChainId } from "../chains.ts";
+import { CHAINS, type ChainId } from "../chains.ts";
 import { canonicalAddress } from "./catalog.ts";
 
 /**
@@ -218,7 +218,7 @@ export interface SnapshotLimits {
 
 export const DEFAULT_SNAPSHOT_LIMITS: SnapshotLimits = {
   // Solana: 150 slots, about 60 s at 400 ms. EVM: 30 blocks.
-  maxLagSlots: (chain) => (chain === "solana-devnet" ? 150 : 30),
+  maxLagSlots: (chain) => (CHAINS[chain].kind === "solana" ? 150 : 30),
   maxAgeMs: 30_000,
   maxReads: 3,
 };

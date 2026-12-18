@@ -566,7 +566,10 @@ shutdown is unchanged.
   - **The attempt's metadata is stored before its broadcast.** Migration
     `20261217120000_settlement_attempts` adds `settlements.signed_tx`,
     `last_valid_block_height` (Solana) and `evm_nonce` (EVM). A check applies
-    only when signed bytes are set, so rows written before stay valid.
+    only when signed bytes are set, so rows written before stay valid. (E4a3f:
+    the check states the shape only; a trigger binds the field to
+    `public.chains.kind`, with no chain id in the migration, and the service
+    refuses to start when `public.chains.kind` disagrees with `src/chains.ts`.)
     `onSigned` writes the id, the bytes and the chain's field in one
     statement; if it fails, nothing is broadcast. The columns are internal
     (no grant, policy, view, function or route; proven by a test). The

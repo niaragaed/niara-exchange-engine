@@ -1,4 +1,4 @@
-import type { ChainId } from "../chains.ts";
+import { CHAINS, isChainId, type ChainId } from "../chains.ts";
 import type { CancelReason, OrderStatus } from "../engine/engine.ts";
 import type { AssetClass, ListingStatus, Match, Side, TimeInForce } from "../engine/types.ts";
 import type { SignatureScheme } from "../intents/verify.ts";
@@ -60,17 +60,33 @@ export interface ChainRow {
   maxIntentValiditySecs: number;
 }
 
+/**
+ * public.chains.kind and CHAINS (src/chains.ts) disagree on a chain's kind: the engine
+ * would sign one kind's transactions and the database would refuse their attempt metadata
+ * (trigger settlements_attempt_kind). Refused at load, so the service does not start.
+ */
+export class ChainKindMismatchError extends Error {
+  constructor(chain: string, stored: string, configured: string) {
+    super(`public.chains says ${chain} is ${stored}, src/chains.ts says ${configured}: refusing`);
+    this.name = "ChainKindMismatchError";
+  }
+}
+
 export async function loadChains(tx: Queryable): Promise<ChainRow[]> {
   const r = await tx.query<{
     id: ChainId;
+    kind: string;
     settlement_program: string | null;
     quote_asset: string | null;
     min_order_notional: string;
     max_intent_validity_secs: number;
   }>(
-    `select id, settlement_program, quote_asset, min_order_notional::text, max_intent_validity_secs
+    `select id, kind::text, settlement_program, quote_asset, min_order_notional::text, max_intent_validity_secs
        from public.chains order by id`,
   );
+  for (const c of r.rows) {
+    if (isChainId(c.id) && CHAINS[c.id].kind !== c.kind) throw new ChainKindMismatchError(c.id, c.kind, CHAINS[c.id].kind);
+  }
   return r.rows.map((c) => ({
     id: c.id,
     settlementProgram: c.settlement_program,
@@ -554,7 +570,10 @@ export async function missingMigrations(tx: Queryable): Promise<string[]> {
                      where table_schema = 'public' and table_name = 'orders' and column_name = 'signature_scheme') as webauthn_signatures,
             (select count(*) = 3 from information_schema.columns
               where table_schema = 'public' and table_name = 'settlements'
-                and column_name in ('signed_tx', 'last_valid_block_height', 'evm_nonce')) as settlement_attempts`,
+                and column_name in ('signed_tx', 'last_valid_block_height', 'evm_nonce'))
+            and exists (select 1 from pg_catalog.pg_trigger
+                         where tgrelid = 'public.settlements'::regclass and tgname = 'settlements_attempt_kind'
+                           and not tgisinternal) as settlement_attempts`,
   );
   const row = r.rows[0];
   return REQUIRED_MIGRATIONS.filter((m) => row?.[m.slice(15) as MigrationKey] !== true);

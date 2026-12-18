@@ -333,10 +333,16 @@ Replace the `settlements` bullet with:
 >   last_valid_block_height, evm_nonce)`: `match_id` unique, so a match is settled at
 >   most once off-chain. `signed_tx` holds the exact signed bytes of the attempt in
 >   `tx_hash`; `last_valid_block_height` (Solana) or `evm_nonce` (EVM) the field that
->   decides when it is final. A check binds them only when `signed_tx` is set (the
->   chain's field present, the other one null, `tx_hash` set); rows written before
->   E4a3e keep all three null. The three columns are internal: no grant, policy, view,
->   function or route serves them. Migration: `20261217120000_settlement_attempts`.
+>   decides when it is final. They are bound only when `signed_tx` is set, so rows
+>   written before E4a3e keep all three null: a check states the shape (`tx_hash` set,
+>   exactly one of the two fields), and a trigger states which one from
+>   `chains.kind` (a `solana` chain stores `last_valid_block_height`, an `evm` chain
+>   `evm_nonce`; a chain of no known kind is refused). No chain id is written in the
+>   rule, so a chain added later needs no schema change; the service refuses to start
+>   when `chains.kind` and its own chain table disagree. The three columns are
+>   internal: no grant, policy, view, function or route serves them, and the trigger
+>   function is executable by no client role. Migration:
+>   `20261217120000_settlement_attempts`.
 
 In "What the settlement and match statuses mean", replace "`submitted`: an attempt is
 signed and its transaction id is stored in `tx_hash`, **before** the transaction is

@@ -123,8 +123,28 @@ afterAll(async () => {
 describe("migration 20261217120000_settlement_attempts", () => {
   let legacy: Match;
 
-  it("is named as missing before, applies in ONE transaction over a legacy submitted row, which stays valid with no metadata", async () => {
+  it("is named as missing before, applies in ONE transaction over legacy rows (one submitted, 7 confirmed, as in production), which stay valid with no metadata", async () => {
     expect(await missingMigrations(t.db)).toEqual(["20261217120000_settlement_attempts"]);
+    // E4a3f: the 7 confirmed rows production holds, written before the migration: id only.
+    const confirmed: Match[] = [];
+    for (let i = 0; i < 7; i += 1) {
+      const m =
+        i < 4
+          ? await seedMatch("solana-devnet", SOL_ASSET, SOL_USDT, solSeller, solBuyer, 1_000_000n)
+          : await seedMatch("base-sepolia", EVM_ASSET.toLowerCase(), EVM_USDT, evmSeller, evmBuyer, 10n ** 18n);
+      // As the build before the migration confirmed a settlement: one transaction.
+      await asServiceRole(t.db, async (tx) => {
+        await setMatchStatus(tx, m.id, "settling");
+        await tx.query(`insert into public.settlements (match_id, chain_id, status, attempts, tx_hash) values ($1, $2, 'confirmed', 1, $3)`, [
+          m.id,
+          m.chain,
+          `TEST-LEGACY-CONFIRMED-${i}`,
+        ]);
+        await setMatchStatus(tx, m.id, "settled");
+        await addSettledQuantity(tx, [m.buyOrderId, m.sellOrderId], m.quantity);
+      });
+      confirmed.push(m);
+    }
     legacy = await seedMatch("solana-devnet", SOL_ASSET, SOL_USDT, solSeller, solBuyer, 1_000_000n);
     // As the service built before the migration writes an attempt (71e3cfb): id only.
     await t.pglite.query(`update public.matches set status = 'settling' where id = $1`, [legacy.id]);
@@ -138,12 +158,21 @@ describe("migration 20261217120000_settlement_attempts", () => {
     await t.pglite.exec("commit");
     expect(await missingMigrations(t.db)).toEqual([]);
     expect(await stored(legacy.id)).toEqual({ status: "submitted", tx_hash: "TEST-LEGACY-SIG", signed_tx: null, lvbh: null, nonce: null });
+    for (const [i, m] of confirmed.entries()) {
+      expect(await stored(m.id)).toEqual({ status: "confirmed", tx_hash: `TEST-LEGACY-CONFIRMED-${i}`, signed_tx: null, lvbh: null, nonce: null });
+    }
+    // Still writable as the service writes a settlement (the trigger and the check fire, and pass).
+    const c = confirmed[0]!;
+    await asServiceRole(t.db, (tx) =>
+      writeSettlement(tx, { matchId: c.id, chain: c.chain, status: "confirmed", attempts: 1, txHash: "TEST-LEGACY-CONFIRMED-0", error: null }),
+    );
+    expect(await stored(c.id)).toMatchObject({ status: "confirmed", signed_tx: null, lvbh: null, nonce: null });
     // The worker reads it back as a legacy attempt (no metadata).
     const next = await asServiceRole(t.db, (tx) => nextMatchToSettle(tx, ["solana-devnet"]));
     expect(next?.lastAttempt).toMatchObject({ txHash: "TEST-LEGACY-SIG", signedTx: null, lastValidBlockHeight: null, evmNonce: null });
   });
 
-  it("refuses signed bytes without the chain's field, the other chain's field, metadata without signed bytes, and signed bytes without an id", async () => {
+  it("refuses signed bytes without the chain's field or with the other kind's (trigger), metadata without signed bytes and signed bytes without an id (check)", async () => {
     const sol = await seedMatch("solana-devnet", SOL_ASSET, SOL_USDT, solSeller, solBuyer, 1_000_000n);
     const evm = await seedMatch("base-sepolia", EVM_ASSET.toLowerCase(), EVM_USDT, evmSeller, evmBuyer, 10n ** 18n);
     const insert = (m: Match, cols: { tx_hash?: string | null; signed?: boolean; lvbh?: number | null; nonce?: number | null }) =>
@@ -152,14 +181,18 @@ describe("migration 20261217120000_settlement_attempts", () => {
          values ($1, $2, 'submitted', 1, $3, $4, $5, $6)`,
         [m.id, m.chain, cols.tx_hash === undefined ? "TEST-TX" : cols.tx_hash, cols.signed ? SIGNED : null, cols.lvbh ?? null, cols.nonce ?? null],
       );
-    const refused = /settlements_attempt_metadata_check/;
-    await expect(insert(sol, { signed: true })).rejects.toThrow(refused); // Solana: no last valid height
-    await expect(insert(sol, { signed: true, lvbh: 1, nonce: 1 })).rejects.toThrow(refused); // Solana with a nonce
-    await expect(insert(sol, { lvbh: 1 })).rejects.toThrow(refused); // a height without the bytes
-    await expect(insert(sol, { tx_hash: null, signed: true, lvbh: 1 })).rejects.toThrow(refused); // bytes without an id
-    await expect(insert(evm, { signed: true })).rejects.toThrow(refused); // EVM: no nonce
-    await expect(insert(evm, { signed: true, nonce: 1, lvbh: 1 })).rejects.toThrow(refused); // EVM with a height
-    await expect(insert(evm, { nonce: 1 })).rejects.toThrow(refused); // a nonce without the bytes
+    // E4a3f: the kind comes from public.chains (trigger settlements_attempt_kind), the shape from the check.
+    const shape = /settlements_attempt_metadata_check/;
+    const kind = /settlements_attempt_kind: attempt on chain/;
+    await expect(insert(sol, { signed: true })).rejects.toThrow(kind); // Solana: no last valid height
+    await expect(insert(sol, { signed: true, nonce: 1 })).rejects.toThrow(kind); // Solana with a nonce only
+    await expect(insert(sol, { signed: true, lvbh: 1, nonce: 1 })).rejects.toThrow(kind); // Solana with a nonce
+    await expect(insert(sol, { lvbh: 1 })).rejects.toThrow(shape); // a height without the bytes
+    await expect(insert(sol, { tx_hash: null, signed: true, lvbh: 1 })).rejects.toThrow(shape); // bytes without an id
+    await expect(insert(evm, { signed: true })).rejects.toThrow(kind); // EVM: no nonce
+    await expect(insert(evm, { signed: true, lvbh: 1 })).rejects.toThrow(kind); // EVM with a height only
+    await expect(insert(evm, { signed: true, nonce: 1, lvbh: 1 })).rejects.toThrow(kind); // EVM with a height
+    await expect(insert(evm, { nonce: 1 })).rejects.toThrow(shape); // a nonce without the bytes
     await expect(insert(sol, { signed: true, lvbh: -1 })).rejects.toThrow(/last_valid_block_height_check/);
     await insert(sol, { signed: true, lvbh: LAST_VALID });
     await insert(evm, { signed: true, nonce: NONCE });
@@ -171,10 +204,10 @@ describe("migration 20261217120000_settlement_attempts", () => {
     await asServiceRole(t.db, (tx) => recordSignedAttempt(tx, { matchId: m.id, chain: m.chain, attempts: 1, attempt: solanaAttempt("TEST-SIG-1") }));
     const hex = Buffer.from(SIGNED).toString("hex");
     expect(await stored(m.id)).toEqual({ status: "submitted", tx_hash: "TEST-SIG-1", signed_tx: hex, lvbh: String(LAST_VALID), nonce: null });
-    // A Solana attempt without its height is refused by the check: nothing changes.
+    // A Solana attempt without its height is refused by the kind trigger: nothing changes.
     const broken = { ...solanaAttempt("TEST-SIG-2"), lastValidBlockHeight: null };
     await expect(asServiceRole(t.db, (tx) => recordSignedAttempt(tx, { matchId: m.id, chain: m.chain, attempts: 2, attempt: broken }))).rejects.toThrow(
-      /settlements_attempt_metadata_check/,
+      /settlements_attempt_kind/,
     );
     expect(await stored(m.id)).toMatchObject({ tx_hash: "TEST-SIG-1", lvbh: String(LAST_VALID) });
     // Read back by the worker after a restart, whole.
@@ -195,7 +228,7 @@ describe("migration 20261217120000_settlement_attempts", () => {
 });
 
 describe("the attempt metadata never leaves the service", () => {
-  it("no client role can read it: no grant, no column privilege, no policy, no view, no function over settlements", async () => {
+  it("no client role can read it: no grant, no column privilege, no policy, no view, no callable function over settlements", async () => {
     const q = async <T>(sql: string) => (await t.pglite.query<T>(sql)).rows;
     expect(
       await q(`select distinct grantee from information_schema.role_table_grants
@@ -210,8 +243,14 @@ describe("the attempt metadata never leaves the service", () => {
     expect(await q(`select view_schema, view_name from information_schema.view_table_usage where table_name = 'settlements'`)).toEqual([]);
     expect(
       await q(`select p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace
-                where n.nspname = 'public' and p.prosrc ilike '%settlements%'`),
+                where n.nspname = 'public' and p.prosrc ilike '%settlements%' and p.prorettype <> 'pg_catalog.trigger'::regtype`),
     ).toEqual([]);
+    // E4a3f: the only function naming settlements is the kind trigger's, which returns no data
+    // (a trigger function cannot be called outside its trigger) and no client role may execute.
+    expect(
+      await q(`select p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+                where n.nspname = 'public' and p.prosrc ilike '%settlements%'`),
+    ).toEqual([{ proname: "settlements_attempt_kind" }]);
     for (const role of ["anon", "authenticated"]) {
       await t.pglite.exec("begin");
       await t.pglite.exec(`set local role ${role}`);
@@ -301,6 +340,7 @@ describe("the attempt metadata never leaves the service", () => {
     const one = (await (await app.request(`/v1/matches/${solConfirmed.id}`)).json()) as { settlement: unknown };
     expect(one.settlement).toEqual({ status: "confirmed", attempts: 1, txHash: "TEST-SIG-CONFIRMED", error: null });
     const trades = (await (await app.request(`/v1/trades/base-sepolia/${EVM_ASSET}`)).json()) as { trades: { txHash: string }[] };
-    expect(trades.trades.map((x) => x.txHash)).toEqual(["0xTEST-CONFIRMED"]);
+    // Newest first: this test's confirmed attempt, then the 3 legacy EVM rows of the migration test.
+    expect(trades.trades.map((x) => x.txHash)).toEqual(["0xTEST-CONFIRMED", "TEST-LEGACY-CONFIRMED-6", "TEST-LEGACY-CONFIRMED-5", "TEST-LEGACY-CONFIRMED-4"]);
   });
 });

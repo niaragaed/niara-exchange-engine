@@ -17,7 +17,7 @@ import { SolanaSettlementAdapter } from "../adapters/solana-adapter.ts";
 import { EvmSettlementAdapter } from "../adapters/evm-adapter.ts";
 import type { SettlementAdapter } from "../adapters/settlement-adapter.ts";
 import { RpcIdGuard } from "../adapters/rpc-id-guard.ts";
-import type { ChainId } from "../chains.ts";
+import { CHAINS, type ChainId } from "../chains.ts";
 import { connectEvm, httpTransport, rpcUrlFor, type EvmClient } from "../evm/client.ts";
 import { evmCoverageChecker, evmDelegationReader } from "../evm/coverage.ts";
 import { loadKeystoreSource } from "../evm/keystore.ts";
@@ -153,7 +153,7 @@ async function main(): Promise<void> {
   // E4a3: chain reads out of the global lock. The worker records each settlement here
   // (with its landing slot) before writing it; admission checks its snapshots against it.
   const snapshotLimits: SnapshotLimits = {
-    maxLagSlots: (chain) => (chain === "solana-devnet" ? config.snapshotMaxLagSlots : config.snapshotMaxLagBlocks),
+    maxLagSlots: (chain) => (CHAINS[chain].kind === "solana" ? config.snapshotMaxLagSlots : config.snapshotMaxLagBlocks),
     maxAgeMs: config.snapshotMaxAgeSecs * 1000,
     maxReads: 3,
   };
