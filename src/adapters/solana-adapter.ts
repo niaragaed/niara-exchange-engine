@@ -23,6 +23,7 @@ import { PROGRAM_ID, idlInstruction } from "../solana/idl.ts";
 import { base58 } from "@scure/base";
 import { assertDevnet, type SolanaRpc } from "../solana/rpc.ts";
 import type { AttemptState, SentAttempt, SettleHooks, SettleOutcome, SettlementAdapter } from "./settlement-adapter.ts";
+import type { RpcIdGuard } from "./rpc-id-guard.ts";
 
 /**
  * Solana DEVNET settlement adapter: `niara_exchange::settle`, built from the IDL.
@@ -62,6 +63,8 @@ export interface SolanaAdapterOptions {
   operator: Keypair;
   programId?: PublicKey;
   log?: (event: string, data?: Record<string, unknown>) => void;
+  /** Counts the RPC's wrong signatures; once it pauses this chain, nothing is sent (E4a3e). */
+  rpcIds?: RpcIdGuard;
 }
 
 const SETTLE = idlInstruction("settle");
@@ -89,6 +92,7 @@ export class SolanaSettlementAdapter implements SettlementAdapter {
   private readonly programId: PublicKey;
   private readonly pda: ReturnType<typeof pdas>;
   private readonly log: (event: string, data?: Record<string, unknown>) => void;
+  private readonly rpcIds: RpcIdGuard | null;
   /** Legacy attempts (no stored height): H0, the confirmed block height at their first sight in this process. */
   private readonly legacyH0 = new Map<string, number>();
 
@@ -98,6 +102,8 @@ export class SolanaSettlementAdapter implements SettlementAdapter {
     this.operator = options.operator;
     this.programId = options.programId ?? PROGRAM_ID;
     this.pda = pdas(this.programId);
+    this.rpcIds = options.rpcIds ?? null;
+    this.rpcIds?.watch(this.chain);
   }
 
   /** Checks the cluster is devnet and the operator is the program's settlement operator. */
@@ -157,7 +163,7 @@ export class SolanaSettlementAdapter implements SettlementAdapter {
       return { state: "failed", reason: `expired: finalized block height ${finalized} passed ${what}, never landed` };
     }
     // Its blockhash may still be valid: the same bytes again (same signature), never a new transaction.
-    if (attempt.signedTx) await this.rebroadcast(attempt.signedTx);
+    if (attempt.signedTx) await this.rebroadcast(signature, attempt.signedTx);
     return { state: "pending", reason: `no status yet; finalized block height ${finalized}, not past ${what}` };
   }
 
@@ -181,9 +187,14 @@ export class SolanaSettlementAdapter implements SettlementAdapter {
     return { lastValid: h0 + BLOCKHASH_VALIDITY_BLOCKS, legacy: true };
   }
 
-  /** Sends the stored bytes again; an error is not an answer (the next read decides). */
-  private async rebroadcast(signed: Uint8Array): Promise<void> {
-    await this.rpc.sendRaw(signed).catch(() => undefined);
+  /**
+   * Sends the stored bytes again (not while sends are paused); an error is not an answer
+   * (the next read decides). An answer with another signature is counted.
+   */
+  private async rebroadcast(signature: string, signed: Uint8Array): Promise<void> {
+    if (this.rpcIds?.paused(this.chain)) return;
+    const answer = await this.rpc.sendRaw(signed).catch(() => null);
+    if (answer !== null && answer !== signature) this.rpcIds?.record(this.chain, signature, answer);
   }
 
   async settle(match: Match, hooks: SettleHooks = {}): Promise<SettleOutcome> {
@@ -197,7 +208,10 @@ export class SolanaSettlementAdapter implements SettlementAdapter {
       return { txHash: await this.settleTransactionOf(record), alreadySettled: true };
     }
 
-    // 2. Build, sign, simulate.
+    // 2. Build, sign, simulate. Nothing is signed while this chain's sends are paused.
+    if (this.rpcIds?.paused(this.chain)) {
+      throw new SettlementFailure("transient", `${this.chain}: settlement sends are paused (rpc_untrusted: the RPC answered wrong signatures) until the service restarts`);
+    }
     const tx = await this.buildSettle(match, matchId, record);
     const sim = await this.rpcCall(() => this.rpc.simulate(tx.transaction));
     if (sim.err) {
@@ -212,7 +226,10 @@ export class SolanaSettlementAdapter implements SettlementAdapter {
     await hooks.onSigned?.({ txHash: signature, signedTx: tx.transaction.serialize(), lastValidBlockHeight: tx.lastValidBlockHeight, evmNonce: null });
     const accepted = await this.rpcCall(() => this.rpc.send(tx.transaction));
     if (accepted !== signature) {
-      throw new SettlementFailure("transient", `the RPC answered signature ${accepted} for transaction ${signature}`);
+      // Ours is authoritative (recorded already); the RPC's is never stored. Possibly broadcast:
+      // no new send, the attempt is resolved on-chain by our signature (E4a3e).
+      this.rpcIds?.record(this.chain, signature, accepted);
+      throw new SettlementFailure("transient", `the RPC answered another signature for transaction ${signature} (rpc_id_mismatch): resolved on-chain by ours`);
     }
     await hooks.onSent?.(signature);
     const confirmation = await this.rpcCall(() => this.rpc.confirm(signature, tx.blockhash, tx.lastValidBlockHeight));

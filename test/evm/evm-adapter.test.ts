@@ -10,6 +10,7 @@ import {
   type EvmAdapterOptions,
 } from "../../src/adapters/evm-adapter.ts";
 import { SettlementFailure } from "../../src/adapters/failure.ts";
+import { RpcIdGuard } from "../../src/adapters/rpc-id-guard.ts";
 import type { SentAttempt, SignedAttempt } from "../../src/adapters/settlement-adapter.ts";
 import type { Match } from "../../src/engine/types.ts";
 import { WrongChainError, connectEvm, type EvmClient } from "../../src/evm/client.ts";
@@ -419,6 +420,54 @@ describe("EVM replacement of a stuck attempt: same nonce, higher fees (E4a3e)", 
     mock.priceBumpPct = 20n; // a node stricter than geth's default 10%
     expect((await failure(a.replace(m, stuck, { cancel: false }))).kind).toBe("transient");
     expect(mock.sent().map((tx) => tx.hash)).toEqual([stuck.txHash]);
+  });
+});
+
+describe("the RPC answers another transaction hash (E4a3e)", () => {
+  it("ours is kept, the RPC's never stored nor in the error; possibly broadcast: no new send, resolved on-chain by our hash; 3 in one process pause sends on the chain, reads unchanged", async () => {
+    const lines: { event: string; data: Record<string, unknown> | undefined }[] = [];
+    const guard = new RpcIdGuard({ log: (event, data) => void lines.push({ event, data }), rpcHosts: { "base-sepolia": "rpc.test.invalid" } });
+    const a = await adapter("base-sepolia", {}, { rpcIds: guard });
+    const m = match("base-sepolia");
+    mock.wrongHashAnswers = 1;
+    const signed = await sendHeld(a, m);
+    const ours = signed.txHash;
+    const theirs = keccak256(ours as Hex);
+    mock.wrongHashAnswers = 1;
+    const f = await failure(a.settle(match("base-sepolia")));
+    expect(f.message).toMatch(/rpc_id_mismatch/);
+    expect(f.message).not.toContain(theirs.slice(2, 20));
+    expect(lines[0]).toEqual({
+      event: "rpc_id_mismatch",
+      data: expect.objectContaining({ level: "error", chain: "base-sepolia", chainId: "eip155:84532", rpcHost: "rpc.test.invalid", expected: ours, returned: theirs, count: 1 }),
+    });
+    // Possibly broadcast: the same match again sends no new transaction; our hash resolves it.
+    expect((await failure(a.settle(m))).message).toMatch(/still pending/);
+    expect(mock.sent()[0]!.hash).toBe(ours);
+    mock.release();
+    expect(await a.attemptState(m, signed)).toEqual({ state: "landed", txHash: ours });
+
+    // A rebroadcast answered with another hash counts too: the third pauses the chain.
+    expect(guard.health()).toEqual({ "base-sepolia": { idMismatches: 2, paused: false } });
+    const m3 = match("base-sepolia");
+    const s3 = await sendHeld(a, m3);
+    mock.forget(s3.txHash as Hex);
+    mock.wrongHashAnswers = 1;
+    expect(await a.attemptState(m3, s3)).toMatchObject({ state: "pending" });
+    expect(guard.paused("base-sepolia")).toBe(true);
+    expect(lines.filter((l) => l.event === "settlement_paused")).toEqual([
+      { event: "settlement_paused", data: expect.objectContaining({ level: "error", chain: "base-sepolia", reason: "rpc_untrusted", idMismatches: 3 }) },
+    ]);
+    // Nothing more is sent on the chain: no settlement, no rebroadcast, no replacement.
+    const sends = mock.count("eth_sendRawTransaction");
+    expect((await failure(a.settle(match("base-sepolia")))).message).toMatch(/sends are paused \(rpc_untrusted/);
+    mock.forget(s3.txHash as Hex);
+    expect(await a.attemptState(m3, s3)).toMatchObject({ state: "pending" });
+    expect((await failure(a.replace(m3, s3, { cancel: true }))).message).toMatch(/sends are paused/);
+    expect(mock.count("eth_sendRawTransaction")).toBe(sends);
+    // Reads are unchanged.
+    expect(await a.isListed(T.equity)).toBe(true);
+    expect(await a.findSettlement(m)).toBe(ours);
   });
 });
 

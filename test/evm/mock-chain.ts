@@ -150,6 +150,11 @@ export class MockEvmChain {
    * the fee cap and the tip (gasPrice for a legacy transaction) by at least this percent.
    */
   priceBumpPct = 10n;
+  /**
+   * The next N eth_sendRawTransaction calls the node accepts but answers with ANOTHER
+   * hash than the transaction's own (a misbehaving RPC, E4a3e).
+   */
+  wrongHashAnswers = 0;
 
   constructor(chainId: number) {
     this.chainId = chainId;
@@ -293,6 +298,10 @@ export class MockEvmChain {
         if (this.freezeOnSend === "before") return new Promise(() => undefined);
         const hash = await this.sendRaw(params[0] as Hex);
         if (this.freezeOnSend === "after") return new Promise(() => undefined);
+        if (this.wrongHashAnswers > 0) {
+          this.wrongHashAnswers -= 1;
+          return keccak256(hash); // a well-formed hash, not this transaction's
+        }
         return hash;
       }
       case "eth_getTransactionReceipt":

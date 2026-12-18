@@ -4,8 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Keypair } from "@solana/web3.js";
 import { describe, expect, it } from "vitest";
+import { RpcIdGuard } from "../../src/adapters/rpc-id-guard.ts";
 import { SolanaSettlementAdapter } from "../../src/adapters/solana-adapter.ts";
 import type { SentAttempt, SignedAttempt } from "../../src/adapters/settlement-adapter.ts";
+import { CHAINS } from "../../src/chains.ts";
 import { uuidToBytes } from "../../src/engine/ids.ts";
 import { SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, pdas } from "../../src/solana/accounts.ts";
 import { SettlementFailure } from "../../src/solana/errors.ts";
@@ -269,6 +271,44 @@ describe("Solana attempt state (before any resend): block height only, never the
     };
     w.rpc.confirmResults = [{ err: { InstructionError: [0, { Custom: 0 }] } }]; // confirm returns no logs
     expect(await adapter.settle(match)).toEqual({ txHash: "TEST-SIG-WINNER", alreadySettled: true });
+  });
+});
+
+describe("the RPC answers another signature (E4a3e)", () => {
+  it("ours is kept, the RPC's never stored nor in the error; possibly broadcast: no new send; 3 in one process pause sends, reads unchanged", async () => {
+    const w = world();
+    delete w.rpc.onSend; // nothing lands unless the test says so
+    const lines: { event: string; data: Record<string, unknown> | undefined }[] = [];
+    const guard = new RpcIdGuard({ log: (event, data) => void lines.push({ event, data }), rpcHosts: { "solana-devnet": "devnet.test.invalid" } });
+    const adapter = await SolanaSettlementAdapter.create({ rpc: w.rpc, operator: w.operator, rpcIds: guard });
+    const match = w.match();
+    w.rpc.sendResults = ["TESTWRONGSIGNATURE1111111111111111111111111111111111111111111111"];
+    let signed: SignedAttempt | undefined;
+    const f = await failure(adapter.settle(match, { onSigned: async (a) => void (signed = a) }));
+    w.rpc.sendResults = [];
+    const ours = base58.encode(w.rpc.sent[0]!.signatures[0]!);
+    expect(signed!.txHash).toBe(ours);
+    expect([f.kind, f.message]).toEqual(["transient", expect.stringMatching(new RegExp(`another signature for transaction ${ours} \\(rpc_id_mismatch\\)`))]);
+    expect(f.message).not.toContain("TESTWRONG");
+    expect(lines[0]).toEqual({
+      event: "rpc_id_mismatch",
+      data: expect.objectContaining({ level: "error", chain: "solana-devnet", chainId: CHAINS["solana-devnet"].caip2, rpcHost: "devnet.test.invalid", expected: ours, returned: "TESTWRONGSIGNATURE1111111111111111111111111111111111111111111111", count: 1 }),
+    });
+    // Resolved by our signature: its stored bytes again while its blockhash is valid, nothing new.
+    w.rpc.resendResults = ["TESTWRONG2", "TESTWRONG3"];
+    expect(await adapter.attemptState(match, signed!)).toMatchObject({ state: "pending" });
+    expect(await adapter.attemptState(match, signed!)).toMatchObject({ state: "pending" });
+    expect(w.rpc.sent).toHaveLength(1);
+    expect(guard.paused("solana-devnet")).toBe(true);
+    expect(lines.map((l) => l.event)).toEqual(["rpc_id_mismatch", "rpc_id_mismatch", "rpc_id_mismatch", "settlement_paused"]);
+    // Paused: no new transaction is signed, no rebroadcast; reads unchanged.
+    const resent = w.rpc.resent.length;
+    expect((await failure(adapter.settle(w.match()))).message).toMatch(/sends are paused \(rpc_untrusted/);
+    expect(await adapter.attemptState(match, signed!)).toMatchObject({ state: "pending" });
+    expect(w.rpc.resent).toHaveLength(resent);
+    expect(w.rpc.sent).toHaveLength(1);
+    expect(await adapter.isListed(w.asset.toBase58())).toBe(true);
+    expect(guard.health()).toEqual({ "solana-devnet": { idMismatches: 3, paused: true } });
   });
 });
 

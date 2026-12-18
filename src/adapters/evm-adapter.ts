@@ -27,6 +27,7 @@ import { SETTLE_ABI, mapEvmError } from "../evm/errors.ts";
 import { findLogBackward } from "../evm/logs.ts";
 import type { DeployedEvmChain } from "../evm/settings.ts";
 import { SettlementFailure } from "./failure.ts";
+import type { RpcIdGuard } from "./rpc-id-guard.ts";
 import type {
   AttemptState,
   ReplaceOutcome,
@@ -97,6 +98,8 @@ export interface EvmAdapterOptions {
    */
   replaceAfterBlocks?: number;
   log?: (event: string, data?: Record<string, unknown>) => void;
+  /** Counts the RPC's wrong transaction ids; once it pauses this chain, nothing is sent (E4a3e). */
+  rpcIds?: RpcIdGuard;
 }
 
 /** Default EVM_REPLACE_AFTER_BLOCKS: 50 blocks, about 100 s on Base Sepolia (2 s blocks). */
@@ -175,6 +178,7 @@ export class EvmSettlementAdapter implements SettlementAdapter {
   private readonly logChunk: bigint;
   private readonly replaceAfterBlocks: bigint;
   private readonly log: (event: string, data?: Record<string, unknown>) => void;
+  private readonly rpcIds: RpcIdGuard | null;
   /** Per match, the attempt this process sent whose outcome is not known yet (recorded by the worker first). */
   private readonly inflight = new Map<string, SignedAttempt>();
   /** Per attempt hash, the block number at its first observation without a receipt (blocks, never seconds). */
@@ -194,6 +198,8 @@ export class EvmSettlementAdapter implements SettlementAdapter {
     if (!Number.isSafeInteger(blocks) || blocks < 1) throw new RangeError(`replaceAfterBlocks must be a positive integer, got ${blocks}`);
     this.replaceAfterBlocks = BigInt(blocks);
     this.log = o.log ?? (() => undefined);
+    this.rpcIds = o.rpcIds ?? null;
+    this.rpcIds?.watch(this.chain);
   }
 
   /**
@@ -259,7 +265,7 @@ export class EvmSettlementAdapter implements SettlementAdapter {
     const nonce = attempt.evmNonce ?? (await this.legacyBound(match, hash)).nonce;
     // No receipt: the same signed bytes again (same hash, same nonce). Whatever the node
     // answers ("already known", "nonce too low", ...), the nonce check below decides.
-    if (attempt.signedTx) await this.rebroadcast(attempt.signedTx);
+    if (attempt.signedTx) await this.rebroadcast(hash, attempt.signedTx);
     const mined = await this.call(() => this.client.getTransactionCount({ address: this.operator.address, blockTag: "latest" }));
     if (mined > nonce) {
       // The nonce is used. By this transaction (its receipt was not indexed a moment ago)?
@@ -301,9 +307,21 @@ export class EvmSettlementAdapter implements SettlementAdapter {
     return settles ? { state: "landed", txHash: hash } : { state: "failed", reason: "mined without settling the match (a cancellation used its nonce)" };
   }
 
-  /** Broadcasts stored signed bytes as they are. Refusals are not errors here: the caller checks the nonce. */
-  private async rebroadcast(signed: Uint8Array): Promise<void> {
-    await this.client.sendRawTransaction({ serializedTransaction: bytesToHex(signed) }).catch(() => undefined);
+  /**
+   * Broadcasts stored signed bytes as they are (not while sends are paused). Refusals are
+   * not errors here: the caller checks the nonce. An answer with another hash is counted.
+   */
+  private async rebroadcast(hash: Hex, signed: Uint8Array): Promise<void> {
+    if (this.rpcIds?.paused(this.chain)) return;
+    const answer = await this.client.sendRawTransaction({ serializedTransaction: bytesToHex(signed) }).catch(() => null);
+    if (answer !== null && answer.toLowerCase() !== hash.toLowerCase()) this.rpcIds?.record(this.chain, hash, answer);
+  }
+
+  /** Refuses to sign anything while this chain's sends are paused (rpc_untrusted). */
+  private assertSending(): void {
+    if (this.rpcIds?.paused(this.chain)) {
+      throw new SettlementFailure("transient", `${this.chain}: settlement sends are paused (rpc_untrusted: the RPC answered wrong transaction ids) until the service restarts`);
+    }
   }
 
   /**
@@ -445,6 +463,7 @@ export class EvmSettlementAdapter implements SettlementAdapter {
    * then broadcasts it once. Our hash (keccak256 of the signed bytes) is the attempt's id.
    */
   private async signAndSend(match: Match, tx: Record<string, unknown>, hooks: SettleHooks): Promise<SignedAttempt> {
+    this.assertSending();
     const serializer = this.client.chain.serializers?.transaction;
     const raw = await this.operator.signTransaction(tx as never, serializer ? { serializer: serializer as never } : undefined);
     const hash = keccak256(raw);
@@ -454,7 +473,10 @@ export class EvmSettlementAdapter implements SettlementAdapter {
     this.inflight.set(match.id, attempt);
     const accepted = await this.call(() => this.client.sendRawTransaction({ serializedTransaction: raw }));
     if (accepted.toLowerCase() !== hash) {
-      throw new SettlementFailure("transient", `the node answered another hash for transaction ${hash}`);
+      // Ours is authoritative (recorded already); the RPC's is never stored. Possibly broadcast:
+      // no new send, the attempt is resolved on-chain by our hash (E4a3e).
+      this.rpcIds?.record(this.chain, hash, accepted);
+      throw new SettlementFailure("transient", `the RPC answered another hash for transaction ${hash} (rpc_id_mismatch): resolved on-chain by ours`);
     }
     await hooks.onSent?.(hash);
     return attempt;

@@ -2,6 +2,7 @@ import { Hono, type Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { cors } from "hono/cors";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
+import type { RpcIdHealth } from "../adapters/rpc-id-guard.ts";
 import { isSolanaAddress } from "../intents/validate.ts";
 import { WALLET_ORIGIN } from "../intents/webauthn.ts";
 import type { ProgramHealth } from "../solana/niara-wallet-program.ts";
@@ -27,7 +28,9 @@ import { deployedCommit } from "./version.ts";
  *   GET  /health                                     {status: "ok", commit}; "standby" while waiting for the instance lock
  *                                                    (commit: the deployed git commit's short SHA, or "unknown";
  *                                                    niaraWalletProgram: present only while the deployed niara_wallet
- *                                                    program is not a known build; status unchanged)
+ *                                                    program is not a known build; settlementRpc: while the worker
+ *                                                    runs, per chain the RPC's wrong transaction ids and whether
+ *                                                    sends are paused (E4a3e); status unchanged)
  *
  * Bodies above `maxBodyBytes` are refused with 413 before they are parsed.
  *
@@ -67,6 +70,12 @@ export interface EdgeOptions {
    * changing `status`. Absent (or null): no field.
    */
   programHealth?: () => ProgramHealth | null;
+  /**
+   * The settlement RPCs' id check (src/adapters/rpc-id-guard.ts): shown as
+   * `settlementRpc` (per chain `{ idMismatches, paused }`) once a chain is watched, never
+   * changing `status`. Absent or empty: no field.
+   */
+  settlementRpc?: () => Partial<Record<string, RpcIdHealth>>;
   /**
    * Limits of `POST /v1/wallets/:wallet/passkeys/recheck` (defaults: 6 per minute per
    * wallet, 30 per minute per client IP). The IP key and clock default to `rateLimit`'s.
@@ -154,7 +163,14 @@ export function createApp(service: OrderService, options: EdgeOptions & { maxBod
   });
 
   app.get("/health", (c) =>
-    c.json({ status: "ok", testnet: true, commit: options.commit ?? deployedCommit(), notice: TESTNET_NOTICE, ...programField(options) }),
+    c.json({
+      status: "ok",
+      testnet: true,
+      commit: options.commit ?? deployedCommit(),
+      notice: TESTNET_NOTICE,
+      ...programField(options),
+      ...settlementRpcField(options),
+    }),
   );
 
   app.notFound((c) => c.json({ error: "not_found" }, 404));
@@ -224,6 +240,12 @@ function installEdge(app: Hono, options: EdgeOptions): void {
 function programField(options: EdgeOptions): { niaraWalletProgram?: ProgramHealth } {
   const field = options.programHealth?.() ?? null;
   return field === null ? {} : { niaraWalletProgram: field };
+}
+
+/** `{ settlementRpc }` once the worker's adapters watch a chain, else nothing. */
+function settlementRpcField(options: EdgeOptions): { settlementRpc?: Partial<Record<string, RpcIdHealth>> } {
+  const field = options.settlementRpc?.() ?? {};
+  return Object.keys(field).length === 0 ? {} : { settlementRpc: field };
 }
 
 export function createStandbyApp(options: EdgeOptions): Hono {

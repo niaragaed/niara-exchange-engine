@@ -780,3 +780,27 @@ describe("passkey-signed orders: the signing passkey re-checked before settlemen
     expect(failures).toEqual([]);
   });
 });
+
+describe("a chain whose sends are paused (rpc_untrusted, E4a3e)", () => {
+  it("its matches are never sent: the drain skips them and writes nothing for them; a restart (the pause is per process) sends again", async () => {
+    const a = fakeAdapter();
+    const first = await seedMatch();
+    const second = await seedMatch();
+    let paused = true;
+    const wk = worker(a, { sendsPaused: (chain) => paused && chain === "solana-devnet" });
+    expect(await wk.drain()).toEqual(["paused", "paused"]);
+    expect(a.settleCalls).toEqual([]);
+    for (const m of [first, second]) expect(await loadSettlement(t.db, m.id)).toMatchObject({ matchStatus: "pending", status: null, txHash: null });
+    paused = false;
+    expect(await wk.drain()).toEqual(["settled", "settled"]);
+    expect(a.settleCalls).toEqual([first.id, second.id]);
+  });
+
+  it("they are still read and checked: one past its deadline margin fails as expired, with nothing sent", async () => {
+    const a = fakeAdapter();
+    const expiring = await seedMatch({ expiresIn: 60 }); // inside the 90 s deadline margin
+    expect(await worker(a, { sendsPaused: () => true }).runOnce()).toBe("failed");
+    expect(failures.map((f) => [f.matchId, f.fault])).toEqual([[expiring.id, "expired"]]);
+    expect(a.settleCalls).toEqual([]);
+  });
+});

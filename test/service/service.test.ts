@@ -5,6 +5,7 @@ import { loadMatches, loadOrder } from "../../src/db/repository.ts";
 import { randomMatchId } from "../../src/engine/random-id.ts";
 import type { OrderIntent } from "../../src/intents/types.ts";
 import type { CoverageChecker, DelegationReader } from "../../src/solana/coverage.ts";
+import { RpcIdGuard } from "../../src/adapters/rpc-id-guard.ts";
 import { createApp } from "../../src/service/http.ts";
 import {
   NotSingleInstanceError,
@@ -445,6 +446,20 @@ describe("public endpoints", () => {
     const unknown = { status: "unknown" as const, sha256: "ab".repeat(32), size: 123, checkedAt: "2026-12-17T12:00:00.000Z" };
     app = createApp(service, { maxBodyBytes: MAX_BODY, programHealth: () => unknown });
     expect(await call("/health")).toMatchObject({ status: 200, body: { status: "ok", niaraWalletProgram: unknown } });
+    expect((await call("/health")).body).not.toHaveProperty("settlementRpc");
+    // E4a3e: the settlement RPCs' wrong transaction ids per chain, and paused sends: status unchanged.
+    const rpcIds = new RpcIdGuard();
+    rpcIds.watch("solana-devnet");
+    rpcIds.watch("base-sepolia");
+    for (let i = 0; i < 3; i += 1) rpcIds.record("base-sepolia", `0xTEST-OURS-${i}`, `0xTEST-THEIRS-${i}`);
+    app = createApp(service, { maxBodyBytes: MAX_BODY, settlementRpc: () => rpcIds.health() });
+    expect(await call("/health")).toMatchObject({
+      status: 200,
+      body: {
+        status: "ok",
+        settlementRpc: { "base-sepolia": { idMismatches: 3, paused: true }, "solana-devnet": { idMismatches: 0, paused: false } },
+      },
+    });
     expect((await call(`/v1/books/sepolia/${SOL_ASSET}`)).status).toBe(404);
     expect((await call(`/v1/books/solana-devnet/${SOL_USDT}`)).body.error).toBe("unknown_market");
     expect((await call("/v1/nothing")).status).toBe(404);

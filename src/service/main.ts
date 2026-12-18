@@ -16,6 +16,7 @@ import { connectDevnet } from "../solana/rpc.ts";
 import { SolanaSettlementAdapter } from "../adapters/solana-adapter.ts";
 import { EvmSettlementAdapter } from "../adapters/evm-adapter.ts";
 import type { SettlementAdapter } from "../adapters/settlement-adapter.ts";
+import { RpcIdGuard } from "../adapters/rpc-id-guard.ts";
 import type { ChainId } from "../chains.ts";
 import { connectEvm, httpTransport, rpcUrlFor, type EvmClient } from "../evm/client.ts";
 import { evmCoverageChecker, evmDelegationReader } from "../evm/coverage.ts";
@@ -178,6 +179,13 @@ async function main(): Promise<void> {
       ? loadKeystoreSource(config.evmOperatorKeystore!, config.evmOperatorKeystorePassword!, "EVM settlement operator")
       : null;
 
+  // Per chain, the RPC's host only (never its URL: it may carry an API key), for log lines.
+  const rpcHosts: Partial<Record<ChainId, string | null>> = Object.fromEntries([
+    ["solana-devnet", hostOf(config.solanaRpcUrl)],
+    ...evm.map((e) => [e.chain.chain, hostOf(rpcUrlFor(e.chain.chain))]),
+  ]);
+  // The settlement RPCs' transaction ids (E4a3e): wrong ones counted; 3 on a chain pause its sends until a restart.
+  const rpcIds = new RpcIdGuard({ log, rpcHosts });
   const edge = {
     corsOrigins: config.corsOrigins,
     rateLimit: {
@@ -188,6 +196,7 @@ async function main(): Promise<void> {
     },
     log,
     programHealth: () => programGuard.health(),
+    settlementRpc: () => rpcIds.health(),
   };
   // Listen at once, in standby (health "standby", API 503) until the service has the
   // single-instance lock and has rebuilt its books; then the real API takes over.
@@ -289,7 +298,7 @@ async function main(): Promise<void> {
   // Settlement worker: in this process, so the advisory lock makes it the only one.
   if (solanaOperator) {
     const adapters: Partial<Record<ChainId, SettlementAdapter>> = {
-      "solana-devnet": await SolanaSettlementAdapter.create({ rpc: solana, operator: solanaOperator, log }),
+      "solana-devnet": await SolanaSettlementAdapter.create({ rpc: solana, operator: solanaOperator, log, rpcIds }),
     };
     log("worker_starting", { chain: "solana-devnet", operator: solanaOperator.publicKey.toBase58() });
     if (evmOperator) {
@@ -301,6 +310,7 @@ async function main(): Promise<void> {
           operator: evmOperator,
           replaceAfterBlocks: config.evmReplaceAfterBlocks,
           log,
+          rpcIds,
         });
         log("worker_starting", { chain: e.chain.chain, operator: evmOperator.address });
       }
@@ -315,10 +325,8 @@ async function main(): Promise<void> {
       niaraWallets,
       failMatch: (failed) => service.failMatch(failed),
       onSettled: (match, txHash) => service.recordSettled(match, txHash),
-      rpcHosts: Object.fromEntries([
-        ["solana-devnet", hostOf(config.solanaRpcUrl)],
-        ...evm.map((e) => [e.chain.chain, hostOf(rpcUrlFor(e.chain.chain))]),
-      ]),
+      rpcHosts,
+      sendsPaused: (chain) => rpcIds.paused(chain),
       clock: () => Math.floor(Date.now() / 1000),
       sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
       maxAttempts: config.workerMaxAttempts,

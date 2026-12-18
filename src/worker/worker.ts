@@ -96,6 +96,12 @@ export interface WorkerOptions {
   onSettled?: (match: Match, txHash: string) => Promise<LandingRecord>;
   /** Per chain, the RPC's host (never its URL), for the landing slot log lines. */
   rpcHosts?: Partial<Record<ChainId, string | null>>;
+  /**
+   * True while nothing may be sent on `chain` (RpcIdGuard.paused: its RPC answered wrong
+   * transaction ids, E4a3e). A match of such a chain is still read, expired and checked,
+   * but never sent nor replaced: `paused`, left as it is.
+   */
+  sendsPaused?: (chain: ChainId) => boolean;
   /** Unix seconds. */
   clock: () => number;
   sleep: (ms: number) => Promise<void>;
@@ -109,9 +115,10 @@ export interface WorkerOptions {
 
 /**
  * `deferred`: settled on-chain, but its landing slot is unknown, so it stays unsettled in
- * the database until a later poll reads the slot.
+ * the database until a later poll reads the slot. `paused`: it would be sent now, but its
+ * chain's sends are paused (rpc_untrusted, until a restart); nothing is written.
  */
-export type WorkerResult = "idle" | "settled" | "already_settled" | "failed" | "deferred";
+export type WorkerResult = "idle" | "settled" | "already_settled" | "failed" | "deferred" | "paused";
 
 /**
  * Outcome of one step of a settlement attempt, in the `settlement_attempt` log line:
@@ -180,9 +187,9 @@ export class SettlementWorker {
   }
 
   /**
-   * Processes matches until none is left. A `deferred` match (landing slot unknown) is
-   * skipped for the rest of the drain: its slot is read once per poll, and it never holds
-   * back the matches behind it.
+   * Processes matches until none is left. A `deferred` match (landing slot unknown) or a
+   * `paused` one (its chain's sends are paused) is skipped for the rest of the drain: it
+   * is read once per poll, and it never holds back the matches behind it.
    */
   async drain(): Promise<WorkerResult[]> {
     return this.work.run("drain", () => this.drainAll());
@@ -195,7 +202,7 @@ export class SettlementWorker {
       const { result, matchId } = await this.step(deferred);
       if (result === "idle") return out;
       out.push(result);
-      if (result === "deferred") deferred.add(matchId!);
+      if (result === "deferred" || result === "paused") deferred.add(matchId!);
     }
   }
 
@@ -273,7 +280,7 @@ export class SettlementWorker {
           if (st.state === "pending") {
             inFlight = true;
             const stuck = previous;
-            if (st.stuck && adapter.replace) {
+            if (st.stuck && adapter.replace && !this.o.sendsPaused?.(match.chain)) {
               await this.replaceStuck(adapter, match, attempts, stuck, (a) => {
                 previous = a;
               });
@@ -322,7 +329,8 @@ export class SettlementWorker {
           return this.fail(match, attempts, `delegation no longer covers the match (${uncovered.why})`, uncovered.fault, "coverage");
         }
 
-        // 5. Send. The hash is recorded as soon as the chain has it.
+        // 5. Send: not while this chain's sends are paused (left as it is, no write).
+        if (this.o.sendsPaused?.(match.chain)) return "paused";
         attempts += 1;
         await asServiceRole(this.o.db, async (tx) => {
           await setMatchStatus(tx, match.id, "settling");
