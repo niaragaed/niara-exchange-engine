@@ -76,7 +76,9 @@ interface MinedTx {
   gas: bigint;
   feeToken: Address | null;
   maxFeePerGas: bigint | null;
+  maxPriorityFeePerGas: bigint | null;
   gasPrice: bigint | null;
+  data: Hex;
   status: "success" | "reverted";
   revert: string | null;
   blockNumber: bigint | null;
@@ -139,6 +141,15 @@ export class MockEvmChain {
   maxLogRange = 1_000_000n;
   /** Errors to throw once for the next call of a method. */
   failNext = new Map<string, Error | object>();
+  /** Pending transactions a same-nonce replacement took the place of (geth's txpool), oldest first. */
+  replaced: MinedTx[] = [];
+  /** Pending transactions dropped because another transaction used their nonce. */
+  dropped: MinedTx[] = [];
+  /**
+   * geth/reth `--txpool.pricebump` (default 10): a same-nonce replacement must raise BOTH
+   * the fee cap and the tip (gasPrice for a legacy transaction) by at least this percent.
+   */
+  priceBumpPct = 10n;
 
   constructor(chainId: number) {
     this.chainId = chainId;
@@ -226,6 +237,11 @@ export class MockEvmChain {
     return this.calls.filter((c) => c.method === method).length;
   }
 
+  /** New blocks without any of the held transactions (a chain that keeps producing blocks). */
+  advance(blocks: number): void {
+    this.block += BigInt(blocks);
+  }
+
   /** Mines every held transaction. */
   release(): void {
     this.holdReceipts = false;
@@ -265,8 +281,10 @@ export class MockEvmChain {
         return this.ethCall(p.from ?? zeroAddress, p.to, p.data, false);
       }
       case "eth_estimateGas": {
-        const p = params[0] as { to: Address; data: Hex; from?: Address };
+        const p = params[0] as { to: Address; data?: Hex; from?: Address };
         this.calls.push({ method });
+        // A plain transfer (no data, e.g. a cancellation to the sender itself).
+        if (!p.data || p.data === "0x") return hexNum(21_000n);
         this.ethCall(p.from ?? zeroAddress, p.to, p.data, false);
         return hexNum(this.estimate);
       }
@@ -411,40 +429,69 @@ export class MockEvmChain {
     let gas: bigint;
     let feeToken: Address | null = null;
     let maxFeePerGas: bigint | null = null;
+    let maxPriorityFeePerGas: bigint | null = null;
     let gasPrice: bigint | null = null;
     let chainId: number | undefined;
     if (raw.startsWith("0x76")) {
       const t = TempoTransaction.deserialize(raw as never) as unknown as {
-        from: Address; calls: { to: Address; data: Hex }[]; nonce: number; gas: bigint; feeToken: Address; maxFeePerGas: bigint; chainId: number;
+        from: Address;
+        calls: { to: Address; data?: Hex }[];
+        nonce: number;
+        gas: bigint;
+        feeToken: Address;
+        maxFeePerGas: bigint;
+        maxPriorityFeePerGas: bigint;
+        chainId: number;
       };
       from = getAddress(t.from);
-      to = t.calls[0]!.to;
-      data = t.calls[0]!.data;
+      to = getAddress(t.calls[0]!.to);
+      data = t.calls[0]!.data ?? "0x";
       nonce = Number(t.nonce);
       type = "tempo";
       gas = t.gas;
       feeToken = getAddress(t.feeToken);
       maxFeePerGas = t.maxFeePerGas;
+      maxPriorityFeePerGas = t.maxPriorityFeePerGas;
       chainId = Number(t.chainId);
     } else {
       const t = parseTransaction(raw);
       from = await recoverTransactionAddress({ serializedTransaction: raw as never });
-      to = t.to!;
+      to = getAddress(t.to!);
       data = t.data ?? "0x";
       nonce = t.nonce ?? 0;
       type = t.type ?? "legacy";
       gas = t.gas ?? 0n;
       maxFeePerGas = t.maxFeePerGas ?? null;
+      maxPriorityFeePerGas = t.maxPriorityFeePerGas ?? null;
       gasPrice = t.gasPrice ?? null;
       chainId = t.chainId;
     }
     if (chainId !== this.chainId) throw { code: -32000, message: `invalid chain id ${chainId}` };
-    const expected = this.nonces.get(from.toLowerCase()) ?? 0;
-    if (nonce !== expected) throw { code: -32000, message: `nonce too low: ${nonce} != ${expected}` };
-    this.nonces.set(from.toLowerCase(), expected + 1);
-    const tx: MinedTx = { hash, from, to, nonce, type, gas, feeToken, maxFeePerGas, gasPrice, status: "success", revert: null, blockNumber: null, logs: [] };
+    const known = this.txs.get(hash);
+    if (known) throw { code: -32000, message: known.blockNumber === null ? "already known" : `nonce too low: ${nonce} is mined` };
+    const sender = from.toLowerCase();
+    const mined = this.minedNonces.get(sender) ?? 0;
+    if (nonce < mined) throw { code: -32000, message: `nonce too low: ${nonce} < ${mined}` };
+    const tx: MinedTx = {
+      hash, from, to, nonce, type, gas, feeToken, maxFeePerGas, maxPriorityFeePerGas, gasPrice, data, status: "success", revert: null, blockNumber: null, logs: [],
+    };
+    const rival = [...this.txs.values()].find((t) => t.blockNumber === null && t.from.toLowerCase() === sender && t.nonce === nonce);
+    if (rival) {
+      // geth legacypool: both the fee cap and the tip must rise by priceBumpPct.
+      const cap = (t: MinedTx) => t.maxFeePerGas ?? t.gasPrice ?? 0n;
+      const tip = (t: MinedTx) => t.maxPriorityFeePerGas ?? t.gasPrice ?? 0n;
+      const threshold = (v: bigint) => (v * (100n + this.priceBumpPct)) / 100n;
+      if (cap(tx) < threshold(cap(rival)) || tip(tx) < threshold(tip(rival))) {
+        throw { code: -32000, message: "replacement transaction underpriced" };
+      }
+      this.txs.delete(rival.hash);
+      this.replaced.push(rival);
+    } else {
+      const expected = this.nonces.get(sender) ?? 0;
+      if (nonce !== expected) throw { code: -32000, message: nonce < expected ? `nonce too low: ${nonce} != ${expected}` : `nonce too high: ${nonce} != ${expected}` };
+      this.nonces.set(sender, expected + 1);
+    }
     this.txs.set(hash, tx);
-    (tx as MinedTx & { data: Hex }).data = data;
     if (!this.holdReceipts) this.mine(tx);
     return hash;
   }
@@ -457,9 +504,18 @@ export class MockEvmChain {
     this.nonces.set(tx.from.toLowerCase(), tx.nonce);
   }
 
-  /** Another transaction of `from` is mined with `nonce` (e.g. sent from elsewhere). */
+  /**
+   * Another transaction of `from` is mined with `nonce` (e.g. sent from elsewhere); its
+   * pending transactions at that nonce or below can never be mined and are dropped.
+   */
   mineOtherWithNonce(from: Address, nonce: number): void {
     const key = from.toLowerCase();
+    for (const t of [...this.txs.values()]) {
+      if (t.blockNumber === null && t.from.toLowerCase() === key && t.nonce <= nonce) {
+        this.txs.delete(t.hash);
+        this.dropped.push(t);
+      }
+    }
     this.block += 1n;
     this.minedNonces.set(key, Math.max(this.minedNonces.get(key) ?? 0, nonce + 1));
     this.nonces.set(key, Math.max(this.nonces.get(key) ?? 0, nonce + 1));
@@ -471,8 +527,9 @@ export class MockEvmChain {
     const key = tx.from.toLowerCase();
     this.minedNonces.set(key, Math.max(this.minedNonces.get(key) ?? 0, tx.nonce + 1));
     this.pendingLogs = [];
+    if (tx.data === "0x") return; // a plain transfer: success, no logs
     try {
-      this.ethCall(tx.from, tx.to, (tx as MinedTx & { data: Hex }).data, true);
+      this.ethCall(tx.from, tx.to, tx.data, true);
       tx.logs = this.pendingLogs.map((l, i) => ({ ...l, blockNumber: this.block, transactionHash: tx.hash, logIndex: i }));
       this.logs.push(...tx.logs);
     } catch (e) {
@@ -516,7 +573,7 @@ export class MockEvmChain {
       to: tx.to,
       nonce: hexNum(tx.nonce),
       gas: hexNum(tx.gas),
-      input: (tx as MinedTx & { data: Hex }).data,
+      input: tx.data,
       value: "0x0",
       type: tx.type === "eip1559" ? "0x2" : tx.type === "tempo" ? "0x76" : "0x0",
       chainId: hexNum(this.chainId),
@@ -524,7 +581,9 @@ export class MockEvmChain {
       blockNumber: tx.blockNumber === null ? null : hexNum(tx.blockNumber),
       transactionIndex: tx.blockNumber === null ? null : "0x0",
       ...(tx.gasPrice !== null ? { gasPrice: hexNum(tx.gasPrice) } : {}),
-      ...(tx.maxFeePerGas !== null ? { maxFeePerGas: hexNum(tx.maxFeePerGas), maxPriorityFeePerGas: hexNum(this.priorityFee), gasPrice: hexNum(tx.maxFeePerGas) } : {}),
+      ...(tx.maxFeePerGas !== null
+        ? { maxFeePerGas: hexNum(tx.maxFeePerGas), maxPriorityFeePerGas: hexNum(tx.maxPriorityFeePerGas ?? 0n), gasPrice: hexNum(tx.maxFeePerGas) }
+        : {}),
       v: "0x0",
       r: "0x1",
       s: "0x1",

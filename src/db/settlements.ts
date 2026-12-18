@@ -70,7 +70,6 @@ export async function nextMatchToSettle(tx: Queryable, chains: readonly ChainId[
     attempts: number | null;
     settlement_status: string | null;
     tx_hash: string | null;
-    sent_at: string | null;
     signed_tx: string | null;
     last_valid_block_height: string | null;
     evm_nonce: string | null;
@@ -84,7 +83,7 @@ export async function nextMatchToSettle(tx: Queryable, chains: readonly ChainId[
             (case when m.maker_order = m.buy_order then 'buy' else 'sell' end) as maker_side,
             m.quantity::text, m.lot_size::text, m.price::text, m.payment_amount::text,
             extract(epoch from m.expires_at)::bigint::text as expires_at, m.status::text, st.attempts,
-            st.status::text as settlement_status, st.tx_hash, extract(epoch from st.updated_at)::bigint::text as sent_at,
+            st.status::text as settlement_status, st.tx_hash,
             encode(st.signed_tx, 'hex') as signed_tx, st.last_valid_block_height::text, st.evm_nonce::text,
             b.signature_scheme::text as buy_scheme, encode(b.signer_public_key, 'hex') as buy_signer,
             s.signature_scheme::text as sell_scheme, encode(s.signer_public_key, 'hex') as sell_signer
@@ -107,10 +106,9 @@ export async function nextMatchToSettle(tx: Queryable, chains: readonly ChainId[
       seller: { scheme: row.sell_scheme, publicKey: row.sell_signer === null ? null : Uint8Array.from(Buffer.from(row.sell_signer, "hex")) },
     },
     lastAttempt:
-      row.settlement_status === "submitted" && row.tx_hash !== null && row.sent_at !== null
+      row.settlement_status === "submitted" && row.tx_hash !== null
         ? {
             txHash: row.tx_hash,
-            sentAt: Number(row.sent_at),
             signedTx: row.signed_tx === null ? null : Uint8Array.from(Buffer.from(row.signed_tx, "hex")),
             lastValidBlockHeight: safeInt(row.last_valid_block_height, "last_valid_block_height"),
             evmNonce: safeInt(row.evm_nonce, "evm_nonce"),

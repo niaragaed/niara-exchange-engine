@@ -29,8 +29,6 @@ export interface SettleOutcome {
 export interface SentAttempt {
   /** Solana signature or EVM transaction hash: computed from the signed bytes, never the RPC's answer. */
   txHash: string;
-  /** Unix seconds, when the worker recorded the send (a lower bound of its age). */
-  sentAt: number;
   /** The exact signed bytes, rebroadcast as they are (same id, never a second transaction). */
   signedTx: Uint8Array | null;
   /** Solana: the last block height at which the transaction's blockhash is valid. */
@@ -40,21 +38,30 @@ export interface SentAttempt {
 }
 
 /** A transaction just signed, before its broadcast: its bytes and its chain's field are known. */
-export type SignedAttempt = Omit<SentAttempt, "sentAt"> & { signedTx: Uint8Array };
+export type SignedAttempt = SentAttempt & { signedTx: Uint8Array };
 
 /**
- * Where a sent attempt stands on-chain:
- * - `landed`: it succeeded (the match is settled by it);
+ * Where a sent attempt stands on-chain, decided from chain data only (block heights,
+ * nonces, receipts), never from the wall clock (E4a3e):
+ * - `landed`: the match is settled by it (or, on EVM, by a transaction with the same nonce);
  * - `failed`: it can NEVER land any more (it landed with an error, its blockhash expired
- *   on Solana, or its nonce was used by another transaction on EVM);
+ *   on Solana, or its nonce was used without settling the match on EVM);
  * - `pending`: it may still land. The worker must not send another transaction for the
- *   match, nor fail it, while an attempt is `pending`.
+ *   match with another id, nor fail it, while an attempt is `pending`. `stuck` (EVM): it
+ *   is the operator's next nonce to be mined and has not been mined for the configured
+ *   number of blocks; the worker may `replace` it (same nonce, higher fees).
  * An RPC error while finding out is thrown (transient): unknown, treated as pending.
  */
 export type AttemptState =
   | { state: "landed"; txHash: string }
   | { state: "failed"; reason: string }
-  | { state: "pending"; reason: string };
+  | { state: "pending"; reason: string; stuck?: true };
+
+/** What `replace` signed and broadcast: the new attempt's id and whether it is a cancellation. */
+export interface ReplaceOutcome {
+  txHash: string;
+  cancel: boolean;
+}
 
 export interface SettleHooks {
   /**
@@ -63,8 +70,9 @@ export interface SettleHooks {
    * lastValidBlockHeight, EVM nonce; E4a3e). The worker records all of it in one
    * statement, so a process killed during or right after the broadcast leaves in the
    * database everything the next start needs to resolve it on-chain. If this throws,
-   * nothing is broadcast. An id recorded but never broadcast (killed in between)
-   * resolves as `failed` once it can no longer land: `attemptState` on each chain.
+   * nothing is broadcast, then or later. An attempt recorded but never broadcast (killed
+   * in between) is broadcast again from its stored bytes by `attemptState` (same id)
+   * while it can still land, and is `failed` once it can no longer land.
    */
   onSigned?: (attempt: SignedAttempt) => Promise<void>;
   /** Called once the transaction is handed to the chain, before waiting for it. */
@@ -74,8 +82,17 @@ export interface SettleHooks {
 export interface SettlementAdapter {
   chain: ChainId;
   settle(match: Match, hooks?: SettleHooks): Promise<SettleOutcome>;
-  /** Reads, sends nothing: the state of an attempt sent earlier for `match` (see AttemptState). */
+  /** Reads, sends nothing new: the state of an attempt sent earlier for `match` (see AttemptState). It may rebroadcast the attempt's own stored bytes. */
   attemptState(match: Match, attempt: SentAttempt): Promise<AttemptState>;
+  /**
+   * EVM only: replaces a `stuck` attempt with a transaction that has the SAME nonce and
+   * higher fees (each fee at least the node's minimum bump over the stuck one's), so at
+   * most one of them can ever be mined. `cancel`: a 0-value transfer to the operator
+   * instead of `settle` (the match can no longer land before its expiry), which frees the
+   * nonce without settling. The new attempt goes through `hooks.onSigned` before its
+   * broadcast, like a send. Never a fresh nonce.
+   */
+  replace?(match: Match, stuck: SentAttempt, o: { cancel: boolean }, hooks?: SettleHooks): Promise<ReplaceOutcome>;
   /** The transaction that settled `match` on-chain, or null if it is not settled. Sends nothing. */
   findSettlement(match: Match): Promise<string | null>;
   isListed(asset: string): Promise<boolean>;

@@ -295,7 +295,13 @@ async function main(): Promise<void> {
     if (evmOperator) {
       // The EVM operator: decrypted once, in memory only; its key and password are never logged.
       for (const e of evm) {
-        adapters[e.chain.chain] = await EvmSettlementAdapter.create({ client: e.client, settings: e.chain, operator: evmOperator });
+        adapters[e.chain.chain] = await EvmSettlementAdapter.create({
+          client: e.client,
+          settings: e.chain,
+          operator: evmOperator,
+          replaceAfterBlocks: config.evmReplaceAfterBlocks,
+          log,
+        });
         log("worker_starting", { chain: e.chain.chain, operator: evmOperator.address });
       }
     }

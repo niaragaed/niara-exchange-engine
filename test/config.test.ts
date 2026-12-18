@@ -8,6 +8,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { parse as parsePgUrl } from "pg-connection-string";
 import { ConfigError, SUPABASE_CA_PATH, describeConfig, loadConfig, redactSecrets } from "../src/config.ts";
+import { DEFAULT_EVM_REPLACE_AFTER_BLOCKS } from "../src/adapters/evm-adapter.ts";
 
 // TEST ONLY: a placeholder URL, not a real database or password.
 const URL_OK = "postgresql://test_login:test-password-123@db.example.invalid:5432/postgres";
@@ -46,6 +47,7 @@ describe("loadConfig", () => {
       evmSettlementChains: [],
       evmOperatorKeystore: null,
       evmOperatorKeystorePassword: null,
+      evmReplaceAfterBlocks: 50,
       corsOrigins: [],
       rateLimitReadsPerMin: 300,
       rateLimitWritesPerMin: 30,
@@ -386,6 +388,15 @@ describe("loadConfig", () => {
     expect(() => loadConfig({ ...base, SWEEP_MAX_RPC_CALLS: "9" })).toThrow("SWEEP_MAX_RPC_CALLS must be between 10 and 10000");
   });
 
+  it("EVM_REPLACE_AFTER_BLOCKS: the adapter's default (50 blocks), 5 to 100000", () => {
+    const base = { DATABASE_URL: URL_OK, WORKER_ENABLED: "off" };
+    expect(loadConfig(base).evmReplaceAfterBlocks).toBe(DEFAULT_EVM_REPLACE_AFTER_BLOCKS);
+    expect(loadConfig({ ...base, EVM_REPLACE_AFTER_BLOCKS: "5" }).evmReplaceAfterBlocks).toBe(5);
+    expect(loadConfig({ ...base, EVM_REPLACE_AFTER_BLOCKS: "100000" }).evmReplaceAfterBlocks).toBe(100_000);
+    expect(() => loadConfig({ ...base, EVM_REPLACE_AFTER_BLOCKS: "4" })).toThrow("EVM_REPLACE_AFTER_BLOCKS must be between 5 and 100000");
+    expect(() => loadConfig({ ...base, EVM_REPLACE_AFTER_BLOCKS: "100001" })).toThrow("EVM_REPLACE_AFTER_BLOCKS must be between 5 and 100000");
+  });
+
   it("accepts the production origins, on Railway, exactly as listed", () => {
     const prod = "https://niaraglobal.com,https://www.niaraglobal.com";
     const c = loadConfig({ ...NO_WORKER, DATABASE_URL: URL_OK, RAILWAY_ENVIRONMENT_ID: "test-env-id", CORS_ORIGINS: prod });
@@ -417,6 +428,7 @@ describe("loadConfig", () => {
         "SOLANA_OPERATOR_KEYPAIR",
         "EVM_SETTLEMENT_CHAINS",
         "EVM_OPERATOR_KEYSTORE",
+        "EVM_REPLACE_AFTER_BLOCKS",
         "WORKER_ENABLED",
         "WORKER_MAX_ATTEMPTS",
         "WORKER_POLL_SECS",

@@ -226,6 +226,7 @@ repository or in a `NEXT_PUBLIC_*` variable. The service refuses to start if a
 | `WORKER_POLL_SECS` | no | `5` | |
 | `WORKER_MAX_ATTEMPTS` | no | `6` | |
 | `SETTLE_DEADLINE_MARGIN_SECS` | no | `90` | A settlement is sent only if it can land this long before expiry |
+| `EVM_REPLACE_AFTER_BLOCKS` | no | `50` | Blocks an EVM settlement transaction may stay unmined as the operator's next nonce before it is replaced with the same nonce and fees 15% higher (cancelled instead once the match can no longer land before expiry). Blocks, never seconds. 5–100000 |
 | `SOLANA_RPC_URL` | **yes if private** | *unset* (the public devnet RPC) | A provider URL with an API key is a secret. Devnet is enforced by genesis hash |
 | `BASE_SEPOLIA_RPC_URL` | **yes if private** | *unset* (`https://sepolia.base.org`) | Chain id checked on start |
 | `ROBINHOOD_TESTNET_RPC_URL`, `TEMPO_TESTNET_RPC_URL`, `HYPEREVM_TESTNET_RPC_URL` | **yes if private** | *unset* | Only read for chains listed in `EVM_SETTLEMENT_CHAINS` |

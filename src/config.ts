@@ -100,6 +100,12 @@ export interface ServiceConfig {
   /** Its password. Secret. */
   evmOperatorKeystorePassword: string | null;
   /**
+   * Blocks an EVM settlement attempt may stay unmined as the operator's next nonce before
+   * it is replaced with the same nonce and higher fees (E4a3e). Blocks, never seconds: a
+   * halted chain never triggers a replacement.
+   */
+  evmReplaceAfterBlocks: number;
+  /**
    * Browser origins allowed to call the HTTP API (CORS), exact matches; empty = none.
    * Never `*`: the API is for the Niara site only.
    */
@@ -433,6 +439,8 @@ function evmConfig(env: Env) {
     evmSettlementChains: [...new Set(chains)] as EvmChainId[],
     evmOperatorKeystore: keystore,
     evmOperatorKeystorePassword: password,
+    // Default = DEFAULT_EVM_REPLACE_AFTER_BLOCKS (src/adapters/evm-adapter.ts; test/config.test.ts keeps them equal).
+    evmReplaceAfterBlocks: int(env, "EVM_REPLACE_AFTER_BLOCKS", 50, 5, 100_000),
   };
 }
 

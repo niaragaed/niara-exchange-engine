@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { base58 } from "@scure/base";
 import { VersionedTransaction } from "@solana/web3.js";
-import { getAddress } from "viem";
+import { bytesToHex, getAddress, keccak256 } from "viem";
 import { generatePrivateKey, privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { EvmSettlementAdapter, EVM_UNKNOWN_ATTEMPT_MAX_AGE_SECS } from "../../src/adapters/evm-adapter.ts";
+import { EvmSettlementAdapter } from "../../src/adapters/evm-adapter.ts";
 import type { SettlementAdapter } from "../../src/adapters/settlement-adapter.ts";
 import { SolanaSettlementAdapter } from "../../src/adapters/solana-adapter.ts";
 import type { ChainId } from "../../src/chains.ts";
@@ -238,8 +238,7 @@ describe("EVM (Base Sepolia): killed while sending, a new worker reconciles", ()
     explorer: null,
     lotSizes: {},
   });
-  const adapter = (clock?: () => number) =>
-    EvmSettlementAdapter.create({ client, settings: settings(), operator, receiptTimeoutMs: 60, receiptPollMs: 5, logChunk: 1_000n, ...(clock && { clock }) });
+  const adapter = () => EvmSettlementAdapter.create({ client, settings: settings(), operator, receiptTimeoutMs: 60, receiptPollMs: 5, logChunk: 1_000n });
   const evmSlot = async (hash: string) => (await client.getTransactionReceipt({ hash: hash as `0x${string}` })).blockNumber;
 
   beforeEach(async () => {
@@ -314,28 +313,24 @@ describe("EVM (Base Sepolia): killed while sending, a new worker reconciles", ()
     expect(failures).toEqual([]);
   });
 
-  it("killed after recording the hash but before the node got it: no resend while it could still be mined, then exactly one send", async () => {
+  it("killed after recording the hash, the signed bytes and the nonce but before the node got it: the restart broadcasts the same stored bytes (same hash, same nonce), which are mined and recorded; no other transaction", async () => {
     chain.freezeOnSend = "before";
     await killDuringSend(newWorker("base-sepolia", await adapter(), evmSlot), () => chain.count("eth_sendRawTransaction") === 1);
     expect(chain.sent()).toHaveLength(0);
-    const recorded = (await loadSettlement(t.db, m.id))!.txHash!;
-    expect(recorded).toMatch(/^0x[0-9a-f]{64}$/);
+    const stored = (await asServiceRole(t.db, (tx) => nextMatchToSettle(tx, ["base-sepolia"])))!.lastAttempt!;
+    expect(stored.txHash).toMatch(/^0x[0-9a-f]{64}$/);
+    // E4a3e: stored before the send, in the same statement as the hash.
+    expect(stored.evmNonce).toBe(0);
+    expect(keccak256(bytesToHex(stored.signedTx!))).toBe(stored.txHash);
 
     chain.freezeOnSend = undefined;
-    const early = closeAfterTest(newWorker("base-sepolia", await adapter(), evmSlot));
-    await expect(early.runOnce()).rejects.toThrow(/may still land/);
-    expect(chain.sent()).toHaveLength(0);
-
-    const later = closeAfterTest(newWorker("base-sepolia", await adapter(() => now() + EVM_UNKNOWN_ATTEMPT_MAX_AGE_SECS + 60), evmSlot));
-    expect(await later.runOnce()).toBe("settled");
-    expect(chain.sent()).toHaveLength(1);
-    const hash = chain.sent()[0]!.hash;
-    // Two broadcast calls in all (the one the kill cut off, and this one), one transaction on
-    // the chain. Same nonce and fees here, and deterministic signing: its hash may even be
-    // the recorded one.
+    const restarted = closeAfterTest(newWorker("base-sepolia", await adapter(), evmSlot));
+    expect(await restarted.runOnce()).toBe("settled");
+    // Two broadcast calls in all (the one the kill cut off, and the same bytes again), one transaction.
     expect(chain.count("eth_sendRawTransaction")).toBe(2);
-    expect(await loadSettlement(t.db, m.id)).toMatchObject({ matchStatus: "settled", status: "confirmed", txHash: hash });
-    expect(landings).toEqual([{ matchId: m.id, txHash: hash, slot: chain.txs.get(hash)!.blockNumber! }]);
+    expect(chain.sent().map((tx) => tx.hash)).toEqual([stored.txHash]);
+    expect(await loadSettlement(t.db, m.id)).toMatchObject({ matchStatus: "settled", status: "confirmed", txHash: stored.txHash });
+    expect(landings).toEqual([{ matchId: m.id, txHash: stored.txHash, slot: chain.txs.get(stored.txHash)!.blockNumber! }]);
     expect(failures).toEqual([]);
   });
 });

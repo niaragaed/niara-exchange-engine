@@ -28,9 +28,11 @@ export { scrubUrls };
  *    it confirmed with that transaction and sends nothing;
  * 1b. if an earlier attempt was handed to the chain and its outcome is unknown (this run,
  *    or the stored `submitted` row with its tx hash after a restart), asks the adapter for
- *    its state: landed (confirm it), may still land (wait: no new send, no expiry, no
- *    failure), or final (carry on). A transaction that may still land is never
- *    duplicated by the engine; the chain's replay guard stays the real guarantee;
+ *    its state, decided from chain data only (block height, nonce, receipt; never the
+ *    clock): landed (confirm it), may still land (wait: no new send, no expiry, no
+ *    failure; an EVM attempt stuck at the operator's next nonce is replaced with the same
+ *    nonce, see `replaceStuck`), or final (carry on). A transaction that may still land is
+ *    never duplicated by the engine; the chain's replay guard stays the last guarantee;
  * 2. fails it if `expires_at` has passed, or is too close to land a transaction before
  *    it (spec §2: a match never settles after `expiresAt`);
  * 3. checks both legs' on-chain delegations (Solana) or allowances (EVM) and balances
@@ -116,13 +118,26 @@ export type WorkerResult = "idle" | "settled" | "already_settled" | "failed" | "
  * - `sent`: handed to the chain (tx hash known);
  * - `confirmed` / `already_settled`: the match is settled (by this attempt / by an earlier one);
  * - `in_flight`: an earlier attempt may still land; nothing sent;
+ * - `replaced` / `replace_failed`: an EVM attempt stuck at the operator's next nonce was
+ *   replaced (same nonce, higher fees; `cancel` when the match can no longer land before
+ *   expiry) / could not be (it stays in flight);
  * - `not_landed`: an earlier attempt is final without landing (expired, nonce reused, failed);
  * - `retry`: a transient error, retried after a backoff;
  * - `failed`: the match failed (no more attempts);
  * - `unresolved`: rounds exhausted while the chain could not be read or an attempt may
  *   still land; left to the next run.
  */
-export type AttemptOutcome = "sent" | "confirmed" | "already_settled" | "in_flight" | "not_landed" | "retry" | "failed" | "unresolved";
+export type AttemptOutcome =
+  | "sent"
+  | "confirmed"
+  | "already_settled"
+  | "in_flight"
+  | "replaced"
+  | "replace_failed"
+  | "not_landed"
+  | "retry"
+  | "failed"
+  | "unresolved";
 
 /** The error classes of the log: a SettlementFailure's kind, or the worker's own reasons. */
 export type ErrorClass =
@@ -257,8 +272,15 @@ export class SettlementWorker {
           if (st.state === "landed") return this.confirm(match, attempts, st.txHash, false);
           if (st.state === "pending") {
             inFlight = true;
-            this.trace(match, attempts, "in_flight", { txHash: previous.txHash, reason: scrubUrls(st.reason) });
-            throw new SettlementFailure("transient", `attempt ${attempts} (${previous.txHash}) may still land: ${st.reason}`);
+            const stuck = previous;
+            if (st.stuck && adapter.replace) {
+              await this.replaceStuck(adapter, match, attempts, stuck, (a) => {
+                previous = a;
+              });
+            } else {
+              this.trace(match, attempts, "in_flight", { txHash: stuck.txHash, reason: scrubUrls(st.reason) });
+            }
+            throw new SettlementFailure("transient", `attempt ${attempts} (${stuck.txHash}) may still land: ${st.reason}`);
           }
           this.trace(match, attempts, "not_landed", { txHash: previous.txHash, reason: scrubUrls(st.reason) });
           previous = null;
@@ -314,7 +336,7 @@ export class SettlementWorker {
           // If the write throws, the adapter broadcasts nothing.
           onSigned: async (attempt) => {
             await asServiceRole(this.o.db, (tx) => recordSignedAttempt(tx, { matchId: match.id, chain: match.chain, attempts: sentAttempts, attempt }));
-            previous = { ...attempt, sentAt: this.o.clock() };
+            previous = attempt;
           },
           onSent: async (txHash) => {
             this.trace(match, sentAttempts, "sent", { txHash });
@@ -352,8 +374,8 @@ export class SettlementWorker {
         if (tries >= this.o.maxAttempts || attempts >= this.o.maxAttempts) {
           return this.giveUp(adapter, match, attempts, lastError, previous);
         }
-        // While an attempt may still land the row keeps its tx hash (and its updated_at,
-        // the attempt's age after a restart) untouched.
+        // While an attempt may still land the row keeps its tx hash and its stored
+        // metadata (signed bytes, nonce or last valid block height) untouched.
         if (!inFlight) {
           await asServiceRole(this.o.db, (tx) =>
             writeSettlement(tx, {
@@ -399,6 +421,39 @@ export class SettlementWorker {
       ...(error !== undefined && { error: scrubUrls(error) }),
       ...more,
     });
+  }
+
+  /**
+   * EVM: `stuck` (the operator's next nonce, unmined for EVM_REPLACE_AFTER_BLOCKS blocks)
+   * is replaced with the SAME nonce and higher fees, so at most one of them is mined. Once
+   * the match can no longer land before expires_at (deadline margin, spec §2) the
+   * replacement is a cancellation (0 value to the operator), which frees the nonce. The
+   * new attempt is recorded before its broadcast like any send; it does not count as a
+   * new attempt. A failure here is logged and the match stays in flight.
+   */
+  private async replaceStuck(
+    adapter: SettlementAdapter,
+    match: Match,
+    attempts: number,
+    stuck: SentAttempt,
+    recorded: (attempt: SentAttempt) => void,
+  ): Promise<void> {
+    const cancel = match.expiresAt - this.o.clock() < this.o.deadlineMarginSecs;
+    try {
+      const r = await adapter.replace!(match, stuck, { cancel }, {
+        onSigned: async (attempt) => {
+          await asServiceRole(this.o.db, (tx) => recordSignedAttempt(tx, { matchId: match.id, chain: match.chain, attempts, attempt }));
+          recorded(attempt);
+        },
+      });
+      this.trace(match, attempts, "replaced", { txHash: r.txHash, replaces: stuck.txHash, cancel: r.cancel });
+    } catch (e) {
+      this.trace(match, attempts, "replace_failed", {
+        txHash: stuck.txHash,
+        errorClass: errorClassOf(e),
+        error: e instanceof Error ? e.message : String(e),
+      });
+    }
   }
 
   /** The previous attempt's state; an RPC error while finding out counts as `pending`. */

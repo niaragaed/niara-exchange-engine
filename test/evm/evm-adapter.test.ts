@@ -1,9 +1,16 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { getAddress, type Address } from "viem";
+import { bytesToHex, getAddress, keccak256, type Address, type Hex } from "viem";
 import { generatePrivateKey, privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
-import { EVM_UNKNOWN_ATTEMPT_MAX_AGE_SECS, EvmSettlementAdapter, decodeSettled, matchIdBytes16 } from "../../src/adapters/evm-adapter.ts";
+import {
+  EvmSettlementAdapter,
+  REPLACEMENT_BUMP_PCT,
+  decodeSettled,
+  feesOfSigned,
+  matchIdBytes16,
+  type EvmAdapterOptions,
+} from "../../src/adapters/evm-adapter.ts";
 import { SettlementFailure } from "../../src/adapters/failure.ts";
-import type { SentAttempt } from "../../src/adapters/settlement-adapter.ts";
+import type { SentAttempt, SignedAttempt } from "../../src/adapters/settlement-adapter.ts";
 import type { Match } from "../../src/engine/types.ts";
 import { WrongChainError, connectEvm, type EvmClient } from "../../src/evm/client.ts";
 import { evmCoverageChecker, evmDelegationReader } from "../../src/evm/coverage.ts";
@@ -17,10 +24,13 @@ import { MockEvmChain, T } from "./mock-chain.ts";
  */
 
 
-/** An attempt as a row written before E4a3e stores it: id and time only, no metadata. */
-function legacyAttempt(txHash: string, sentAt: number): SentAttempt {
-  return { txHash, sentAt, signedTx: null, lastValidBlockHeight: null, evmNonce: null };
+/** An attempt as a row written before E4a3e stores it: its id only, no metadata. */
+function legacyAttempt(txHash: string): SentAttempt {
+  return { txHash, signedTx: null, lastValidBlockHeight: null, evmNonce: null };
 }
+
+/** The stuck attempt's fee raised as a replacement raises it (ceil, REPLACEMENT_BUMP_PCT). */
+const bumped = (fee: bigint) => (fee * (100n + REPLACEMENT_BUMP_PCT) + 99n) / 100n;
 
 const SHARE = 10n ** 18n;
 const USDT = 1_000_000n;
@@ -90,8 +100,16 @@ async function setup(chain: EvmChainId = "base-sepolia"): Promise<void> {
   client = await connectEvm(chain, mock.transport());
 }
 
-function adapter(chain: EvmChainId = "base-sepolia", over: Partial<DeployedEvmChain> = {}) {
-  return EvmSettlementAdapter.create({ client, settings: settings(chain, over), operator, receiptTimeoutMs: 60, receiptPollMs: 5, logChunk: 1_000n });
+function adapter(chain: EvmChainId = "base-sepolia", over: Partial<DeployedEvmChain> = {}, extra: Partial<EvmAdapterOptions> = {}) {
+  return EvmSettlementAdapter.create({ client, settings: settings(chain, over), operator, receiptTimeoutMs: 60, receiptPollMs: 5, logChunk: 1_000n, ...extra });
+}
+
+/** Settles `m` with the receipts held: the call times out (transient) and the signed attempt is returned as the worker records it. */
+async function sendHeld(a: EvmSettlementAdapter, m: Match): Promise<SignedAttempt> {
+  mock.holdReceipts = true;
+  let signed: SignedAttempt | undefined;
+  expect((await failure(a.settle(m, { onSigned: async (x) => void (signed = x) }))).kind).toBe("transient");
+  return signed!;
 }
 
 async function failure(p: Promise<unknown>): Promise<SettlementFailure> {
@@ -206,69 +224,82 @@ describe("settle on Base Sepolia (EIP-1559)", () => {
     mock.holdReceipts = true;
     expect((await failure(a.settle(m))).kind).toBe("transient"); // receipt timeout
     expect((await failure(a.settle(m))).message).toMatch(/still pending/);
-    expect(mock.count("eth_sendRawTransaction")).toBe(1);
+    // One transaction: the second call only broadcast its same bytes again (same hash).
+    expect(mock.sent()).toHaveLength(1);
     mock.release();
     const out = await a.settle(m);
     expect(out).toEqual({ txHash: mock.sent()[0]!.hash, alreadySettled: false });
-    expect(mock.count("eth_sendRawTransaction")).toBe(1);
+    expect(mock.sent()).toHaveLength(1);
   });
 });
 
-describe("EVM attempt state (before any resend)", () => {
-  it("a sent transaction without a receipt is pending while its nonce is unmined, landed once mined", async () => {
+describe("EVM attempt state: by nonce only, never by the clock (E4a3e)", () => {
+  it("records the hash, the exact signed bytes and the nonce before the broadcast; pending while the nonce is unmined, landed once mined", async () => {
     const a = await adapter();
     const m = match("base-sepolia");
     mock.holdReceipts = true;
     const steps: string[] = [];
+    let signed: SignedAttempt | undefined;
     const settling = a.settle(m, {
-      onSigned: async (a) => void steps.push(`signed ${a.txHash} (sends so far: ${mock.count("eth_sendRawTransaction")})`),
+      onSigned: async (x) => {
+        signed = x;
+        steps.push(`signed ${x.txHash} (sends so far: ${mock.count("eth_sendRawTransaction")})`);
+      },
       onSent: async (h) => void steps.push(`sent ${h}`),
     });
     expect((await failure(settling)).kind).toBe("transient");
     const hash = mock.sent()[0]!.hash;
-    // Recorded before the broadcast (E4a3d), reported again after it, both before the receipt wait.
     expect(steps).toEqual([`signed ${hash} (sends so far: 0)`, `sent ${hash}`]);
-    expect(await a.attemptState(m, legacyAttempt(hash, 0))).toMatchObject({ state: "pending" });
+    // Our id is keccak256 of the bytes we signed; the stored bytes are the ones broadcast.
+    expect(signed).toMatchObject({ txHash: hash, evmNonce: 0, lastValidBlockHeight: null });
+    expect(keccak256(bytesToHex(signed!.signedTx))).toBe(hash);
+    expect(await a.attemptState(m, signed!)).toMatchObject({ state: "pending", reason: expect.stringMatching(/nonce 0 is the operator's next/) });
     mock.release();
-    expect(await a.attemptState(m, legacyAttempt(hash, 0))).toEqual({ state: "landed", txHash: hash });
+    expect(await a.attemptState(m, signed!)).toEqual({ state: "landed", txHash: hash });
   });
 
-  it("a transaction the node forgot is NOT final while its nonce is free: its same signed bytes go out again, never a second transaction; final once the nonce is used by another", async () => {
+  it("no receipt and unknown to the node, even after a restart: the stored bytes go out again (same hash, same nonce), never a second transaction; failed only once the mined nonce passes it", async () => {
+    const m = match("base-sepolia");
+    const signed = await sendHeld(await adapter(), m);
+    mock.forget(signed.txHash as Hex); // dropped from the mempool
+    const restarted = await adapter(); // no memory of the send
+    expect(await restarted.attemptState(m, signed)).toMatchObject({ state: "pending" });
+    expect(mock.count("eth_sendRawTransaction")).toBe(2);
+    expect(mock.sent().map((tx) => tx.hash)).toEqual([signed.txHash]);
+    // Known again: "already known" leads to the nonce check, never to a new send.
+    expect(await restarted.attemptState(m, signed)).toMatchObject({ state: "pending" });
+    expect(mock.sent().map((tx) => tx.hash)).toEqual([signed.txHash]);
+    // Another transaction uses nonce 0: "nonce too low" on the rebroadcast, and the nonce check says final.
+    mock.mineOtherWithNonce(operator.address, 0);
+    expect(await restarted.attemptState(m, signed)).toMatchObject({ state: "failed", reason: expect.stringMatching(/nonce 0 was used by another transaction/) });
+    expect(mock.sent()).toHaveLength(0);
+    mock.holdReceipts = false;
+    expect((await restarted.settle(m)).alreadySettled).toBe(false); // now a new send (nonce 1) is safe
+    expect(mock.sent().map((tx) => tx.nonce)).toEqual([1]);
+  });
+
+  it("the nonce passed without its receipt but the match is settled (by a same-nonce sibling): landed with the transaction that settled it", async () => {
     const a = await adapter();
     const m = match("base-sepolia");
-    mock.holdReceipts = true;
-    await failure(a.settle(m));
-    const hash = mock.sent()[0]!.hash;
-    mock.forget(hash);
-    expect(await a.attemptState(m, legacyAttempt(hash, 0))).toMatchObject({ state: "pending" });
-    // E4a3d: the node knows it again (the same bytes, the same hash and nonce).
-    expect(mock.count("eth_sendRawTransaction")).toBe(2);
-    expect(mock.sent().map((tx) => tx.hash)).toEqual([hash]);
-    expect((await failure(a.settle(m))).message).toMatch(/still pending/);
-    expect(mock.sent().map((tx) => tx.hash)).toEqual([hash]);
-    mock.mineOtherWithNonce(operator.address, 0);
-    expect(await a.attemptState(m, legacyAttempt(hash, 0))).toMatchObject({ state: "failed", reason: expect.stringMatching(/nonce 0 was used/) });
-    mock.holdReceipts = false;
-    expect((await a.settle(m)).alreadySettled).toBe(false); // now a second send is safe
-    expect(mock.sent()).toHaveLength(2);
+    const settled = await a.settle(m);
+    const sibling: SentAttempt = { txHash: `0x${"5e".repeat(32)}`, signedTx: null, lastValidBlockHeight: null, evmNonce: 0 };
+    expect(await a.attemptState(m, sibling)).toEqual({ state: "landed", txHash: settled.txHash });
   });
 
-  it("after a restart, a transaction the node still knows is resolved through its own nonce; an unknown one is pending, final only EVM_UNKNOWN_ATTEMPT_MAX_AGE_SECS after it was recorded", async () => {
-    const first = await adapter();
+  it("a halted chain never makes an attempt stuck; it is stuck only as the operator's next nonce, unmined for replaceAfterBlocks blocks", async () => {
+    const a = await adapter("base-sepolia", {}, { replaceAfterBlocks: 5 });
     const m = match("base-sepolia");
-    mock.holdReceipts = true;
-    await failure(first.settle(m));
-    const hash = mock.sent()[0]!.hash;
-    const restarted = await adapter(); // empty in-memory state
-    expect(await restarted.attemptState(m, legacyAttempt(hash, 0))).toMatchObject({ state: "pending" });
-    mock.forget(hash);
-    const recordedAt = Math.floor(Date.now() / 1000);
-    expect(await restarted.attemptState(m, legacyAttempt(hash, recordedAt))).toMatchObject({ state: "pending", reason: expect.stringMatching(/nonce is unknown/) });
-    expect(await restarted.attemptState(m, legacyAttempt(hash, recordedAt - EVM_UNKNOWN_ATTEMPT_MAX_AGE_SECS - 1))).toMatchObject({
-      state: "failed",
-      reason: expect.stringMatching(/never broadcast, or dropped/),
-    });
-    expect(mock.sent()).toHaveLength(0); // nothing re-sent: after a restart the signed bytes are gone
+    const signed = await sendHeld(a, m);
+    for (let i = 0; i < 20; i += 1) expect(await a.attemptState(m, signed)).not.toHaveProperty("stuck"); // no new block: halted
+    mock.advance(4);
+    expect(await a.attemptState(m, signed)).toMatchObject({ state: "pending", reason: expect.stringMatching(/unmined for 4 of 5 blocks/) });
+    mock.advance(1);
+    expect(await a.attemptState(m, signed)).toEqual({ state: "pending", stuck: true, reason: expect.stringMatching(/not mined for 5 blocks/) });
+    // Not the operator's next nonce (an earlier one is unmined): waits, never stuck.
+    const later: SentAttempt = { ...signed, evmNonce: 1 };
+    mock.advance(50);
+    expect(await a.attemptState(m, later)).toMatchObject({ state: "pending", reason: expect.stringMatching(/waits for the operator's nonce 0/) });
+    expect(await a.attemptState(m, later)).not.toHaveProperty("stuck");
   });
 
   it("a reverted receipt is final; an RPC error while reading the state is thrown as transient", async () => {
@@ -277,9 +308,166 @@ describe("EVM attempt state (before any resend)", () => {
     await a.settle(m);
     const hash = mock.sent()[0]!.hash;
     mock.txs.get(hash)!.status = "reverted";
-    expect(await a.attemptState(m, legacyAttempt(hash, 0))).toMatchObject({ state: "failed" });
+    expect(await a.attemptState(m, legacyAttempt(hash))).toMatchObject({ state: "failed", reason: "reverted on-chain" });
     mock.failNext.set("eth_getTransactionReceipt", new Error("503 Service Unavailable"));
-    expect((await failure(a.attemptState(m, legacyAttempt(hash, 0)))).kind).toBe("transient");
+    expect((await failure(a.attemptState(m, legacyAttempt(hash)))).kind).toBe("transient");
+  });
+
+  it("if recording the signed attempt fails, nothing is broadcast, and the unrecorded bytes are never sent later", async () => {
+    const a = await adapter();
+    const m = match("base-sepolia");
+    await expect(a.settle(m, { onSigned: async () => Promise.reject(new Error("TEST: database down")) })).rejects.toThrow("TEST: database down");
+    expect(mock.count("eth_sendRawTransaction")).toBe(0);
+    const out = await a.settle(m);
+    expect(mock.sent().map((tx) => [tx.hash, tx.nonce])).toEqual([[out.txHash, 0]]);
+    expect(mock.count("eth_sendRawTransaction")).toBe(1);
+  });
+});
+
+describe("EVM replacement of a stuck attempt: same nonce, higher fees (E4a3e)", () => {
+  it.each([
+    ["base-sepolia", "eip1559"],
+    ["tempo-testnet", "tempo"],
+    ["hyperevm-testnet", "legacy"],
+  ] as const)("%s (%s): the replacement keeps the nonce, raises each fee by REPLACEMENT_BUMP_PCT, is recorded before its broadcast and takes the stuck one's place; mined, it settles the match", async (chain, type) => {
+    await setup(chain);
+    const a = await adapter(chain, {}, { replaceAfterBlocks: 5 });
+    const m = match(chain);
+    const stuck = await sendHeld(a, m);
+    await a.attemptState(m, stuck);
+    mock.advance(5);
+    expect(await a.attemptState(m, stuck)).toMatchObject({ stuck: true });
+    const order: string[] = [];
+    let next: SignedAttempt | undefined;
+    const r = await a.replace(m, stuck, { cancel: false }, {
+      onSigned: async (x) => {
+        next = x;
+        order.push(`signed (sends so far: ${mock.count("eth_sendRawTransaction")})`);
+      },
+    });
+    const sends = mock.count("eth_sendRawTransaction");
+    expect(order).toEqual([`signed (sends so far: ${sends - 1})`]);
+    expect(r).toEqual({ txHash: next!.txHash, cancel: false });
+    expect(next!.evmNonce).toBe(stuck.evmNonce);
+    const before = feesOfSigned(bytesToHex(stuck.signedTx!));
+    expect(feesOfSigned(bytesToHex(next!.signedTx))).toEqual({ cap: bumped(before.cap), tip: bumped(before.tip) });
+    // The node took it in the stuck one's place (geth's rule: both fees +10% at least).
+    expect(mock.replaced.map((tx) => tx.hash)).toEqual([stuck.txHash]);
+    expect(mock.sent()).toMatchObject([{ hash: next!.txHash, nonce: 0, type }]);
+    mock.release();
+    expect(await a.attemptState(m, next!)).toEqual({ state: "landed", txHash: next!.txHash });
+    // The stuck one can never be mined now: its nonce is used, and the match is settled by its sibling.
+    expect(await a.attemptState(m, stuck)).toEqual({ state: "landed", txHash: next!.txHash });
+  });
+
+  it("takes the node's current fees when they are higher than the bumped ones", async () => {
+    await setup("hyperevm-testnet");
+    const b = await adapter("hyperevm-testnet", {}, { replaceAfterBlocks: 5 });
+    const m = match("hyperevm-testnet");
+    const stuck = await sendHeld(b, m);
+    mock.gasPrice *= 3n;
+    let next: SignedAttempt | undefined;
+    await b.replace(m, stuck, { cancel: false }, { onSigned: async (x) => void (next = x) });
+    expect(feesOfSigned(bytesToHex(next!.signedTx))).toEqual({ cap: mock.gasPrice, tip: mock.gasPrice });
+  });
+
+  it("cancel: a 0-value transfer to the operator with the same nonce; mined, it frees the nonce and the attempt is failed (no Settled event)", async () => {
+    const a = await adapter("base-sepolia", {}, { replaceAfterBlocks: 5 });
+    const m = match("base-sepolia");
+    const stuck = await sendHeld(a, m);
+    let next: SignedAttempt | undefined;
+    expect(await a.replace(m, stuck, { cancel: true }, { onSigned: async (x) => void (next = x) })).toMatchObject({ cancel: true });
+    expect(mock.sent()).toMatchObject([{ hash: next!.txHash, nonce: 0, to: operator.address, data: "0x", gas: (21_000n * 130n + 99n) / 100n }]);
+    mock.release();
+    expect(await a.attemptState(m, next!)).toEqual({ state: "failed", reason: expect.stringMatching(/cancellation used its nonce/) });
+    expect(await a.attemptState(m, stuck)).toMatchObject({ state: "failed", reason: expect.stringMatching(/nonce 0 was used/) });
+    expect(await a.findSettlement(m)).toBeNull();
+  });
+
+  it("a settle that would now revert is replaced by a cancellation; an already settled match is not replaced", async () => {
+    const a = await adapter("base-sepolia", {}, { replaceAfterBlocks: 5 });
+    const m = match("base-sepolia");
+    const stuck = await sendHeld(a, m);
+    mock.approve(T.usdt, T.buyer, T.settlement, 0n); // the buyer revoked the allowance meanwhile
+    let next: SignedAttempt | undefined;
+    expect(await a.replace(m, stuck, { cancel: false }, { onSigned: async (x) => void (next = x) })).toMatchObject({ cancel: true });
+    expect(mock.sent()).toMatchObject([{ hash: next!.txHash, to: operator.address, data: "0x" }]);
+
+    const other = match("base-sepolia");
+    mock.approve(T.usdt, T.buyer, T.settlement, 1_000n * USDT);
+    mock.release();
+    mock.holdReceipts = false;
+    await a.settle(other);
+    const f = await failure(a.replace(other, { txHash: `0x${"ab".repeat(32)}`, signedTx: null, lastValidBlockHeight: null, evmNonce: 1 }, { cancel: false }));
+    expect([f.kind, f.message]).toEqual(["transient", expect.stringMatching(/already settled on-chain/)]);
+  });
+
+  it("if recording the replacement fails, nothing is broadcast and the stuck one stays in the node", async () => {
+    const a = await adapter("base-sepolia", {}, { replaceAfterBlocks: 5 });
+    const m = match("base-sepolia");
+    const stuck = await sendHeld(a, m);
+    const sends = mock.count("eth_sendRawTransaction");
+    await expect(a.replace(m, stuck, { cancel: false }, { onSigned: async () => Promise.reject(new Error("TEST: database down")) })).rejects.toThrow("TEST: database down");
+    expect(mock.count("eth_sendRawTransaction")).toBe(sends);
+    expect(mock.sent().map((tx) => tx.hash)).toEqual([stuck.txHash]);
+  });
+
+  it("a replacement under the node's price bump is refused ('replacement transaction underpriced'): transient, the stuck one stays", async () => {
+    const a = await adapter("base-sepolia", {}, { replaceAfterBlocks: 5 });
+    const m = match("base-sepolia");
+    const stuck = await sendHeld(a, m);
+    mock.priceBumpPct = 20n; // a node stricter than geth's default 10%
+    expect((await failure(a.replace(m, stuck, { cancel: false }))).kind).toBe("transient");
+    expect(mock.sent().map((tx) => tx.hash)).toEqual([stuck.txHash]);
+  });
+});
+
+describe("EVM legacy attempt (row without a nonce, before E4a3e)", () => {
+  it("still known to the node: its own nonce decides; logged legacy_attempt", async () => {
+    const m = match("base-sepolia");
+    const signed = await sendHeld(await adapter(), m);
+    const lines: { event: string; data: Record<string, unknown> | undefined }[] = [];
+    const restarted = await adapter("base-sepolia", {}, { log: (event, data) => void lines.push({ event, data }) });
+    expect(await restarted.attemptState(m, legacyAttempt(signed.txHash))).toMatchObject({ state: "pending" });
+    expect(lines).toEqual([
+      {
+        event: "legacy_attempt",
+        data: expect.objectContaining({ level: "warn", chain: "base-sepolia", chainId: "eip155:84532", matchId: m.id, txHash: signed.txHash, p0: 1, nonce: 0, source: "node" }),
+      },
+    ]);
+    await restarted.attemptState(m, legacyAttempt(signed.txHash));
+    expect(lines).toHaveLength(1); // once per attempt and process
+    mock.release();
+    expect(await restarted.attemptState(m, legacyAttempt(signed.txHash))).toEqual({ state: "landed", txHash: signed.txHash });
+  });
+
+  it("unknown to the node: bounded by P0 = the pending nonce count at first sight; the replacement uses nonce P0; final once the mined nonce passes P0", async () => {
+    const m = match("base-sepolia");
+    const signed = await sendHeld(await adapter(), m);
+    mock.forget(signed.txHash as Hex); // never reached the node (or dropped): pending count back to 0
+    const lines: { event: string; data: Record<string, unknown> | undefined }[] = [];
+    const restarted = await adapter("base-sepolia", {}, { replaceAfterBlocks: 5, log: (event, data) => void lines.push({ event, data }) });
+    const legacy = legacyAttempt(signed.txHash);
+    // replace() needs the bound attemptState records at first sight.
+    expect((await failure(restarted.replace(m, legacy, { cancel: false }))).message).toMatch(/no known nonce yet/);
+    expect(await restarted.attemptState(m, legacy)).toMatchObject({ state: "pending" });
+    expect(lines[0]).toMatchObject({ event: "legacy_attempt", data: { p0: 0, nonce: 0, source: "pending_count" } });
+    mock.advance(5);
+    expect(await restarted.attemptState(m, legacy)).toMatchObject({ stuck: true });
+    let next: SignedAttempt | undefined;
+    await restarted.replace(m, legacy, { cancel: false }, { onSigned: async (x) => void (next = x) });
+    expect(next!.evmNonce).toBe(0);
+    expect(mock.sent().map((tx) => tx.nonce)).toEqual([0]);
+
+    // Another restart, the legacy row seen again with nothing mined: P0 is the bound; once it is used, final.
+    const m2 = match("base-sepolia");
+    const again = await adapter();
+    const old = legacyAttempt(`0x${"0d".repeat(32)}`);
+    expect(await again.attemptState(m2, old)).toMatchObject({ state: "pending" }); // P0 = 1 (the replacement is pending)
+    mock.release(); // nonce 0 mined (mined = 1): P0 = 1 not used yet
+    expect(await again.attemptState(m2, old)).toMatchObject({ state: "pending" });
+    mock.mineOtherWithNonce(operator.address, 1);
+    expect(await again.attemptState(m2, old)).toMatchObject({ state: "failed", reason: expect.stringMatching(/nonce 1 was used/) });
   });
 });
 

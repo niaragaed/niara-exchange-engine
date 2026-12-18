@@ -18,8 +18,8 @@ import { world, type World } from "../solana/world.ts";
 const SETTLE = idlInstruction("settle");
 
 /** An attempt as a row written before E4a3e stores it: id and time only, no metadata. */
-function legacyAttempt(txHash: string, sentAt: number): SentAttempt {
-  return { txHash, sentAt, signedTx: null, lastValidBlockHeight: null, evmNonce: null };
+function legacyAttempt(txHash: string): SentAttempt {
+  return { txHash, signedTx: null, lastValidBlockHeight: null, evmNonce: null };
 }
 
 async function adapterFor(w: World) {
@@ -188,7 +188,7 @@ describe("Solana attempt state (before any resend): block height only, never the
     expect(steps).toEqual([`signed ${signature} (sends so far: 0)`, `sent ${signature}`]);
     // E4a3e: the exact bytes sent and the blockhash's last valid height, before the send.
     expect(signed).toEqual({ txHash: signature, signedTx: w.rpc.sent[0]!.serialize(), lastValidBlockHeight: 1000, evmNonce: null });
-    const attempt = { ...signed!, sentAt: 0 };
+    const attempt: SentAttempt = signed!;
     w.rpc.finalizedHeight = 1000; // = lastValidBlockHeight: a leader may still include it
     expect(await adapter.attemptState(match, attempt)).toMatchObject({ state: "pending" });
     // The same bytes again: the same signature, never a new transaction.
@@ -206,7 +206,7 @@ describe("Solana attempt state (before any resend): block height only, never the
     const w = world();
     const adapter = await adapterFor(w);
     const match = w.match();
-    const attempt = { ...legacyAttempt("TEST-SIG-X", 0), lastValidBlockHeight: 1000 };
+    const attempt = { ...legacyAttempt("TEST-SIG-X"), lastValidBlockHeight: 1000 };
     w.rpc.statuses.set("TEST-SIG-X", { err: null, confirmationStatus: "processed" });
     expect(await adapter.attemptState(match, attempt)).toMatchObject({ state: "pending" });
     w.rpc.statuses.set("TEST-SIG-X", { err: null, confirmationStatus: "confirmed" });
@@ -222,7 +222,7 @@ describe("Solana attempt state (before any resend): block height only, never the
   it("the finalized height is read BEFORE the status, so a status that appears in between is never missed", async () => {
     const w = world();
     const adapter = await adapterFor(w);
-    await adapter.attemptState(w.match(), { ...legacyAttempt("TEST-SIG-ORDER", 0), lastValidBlockHeight: 1000 });
+    await adapter.attemptState(w.match(), { ...legacyAttempt("TEST-SIG-ORDER"), lastValidBlockHeight: 1000 });
     const reads = w.rpc.calls.filter((c) => c.startsWith("getBlockHeight") || c === "getSignatureStatus");
     expect(reads).toEqual(["getBlockHeight:finalized", "getSignatureStatus"]);
   });
@@ -231,7 +231,7 @@ describe("Solana attempt state (before any resend): block height only, never the
     const w = world();
     const lines: { event: string; data: Record<string, unknown> | undefined }[] = [];
     const adapter = await SolanaSettlementAdapter.create({ rpc: w.rpc, operator: w.operator, log: (event, data) => lines.push({ event, data }) });
-    const attempt = legacyAttempt("TEST-SIG-FROM-DB", 0); // sentAt 0: decades old by the clock, and irrelevant
+    const attempt = legacyAttempt("TEST-SIG-FROM-DB"); // no stored height: bounded by H0, never by its age
     w.rpc.confirmedHeight = 2000;
     w.rpc.finalizedHeight = 1990;
     expect(await adapter.attemptState(w.match(), attempt)).toMatchObject({ state: "pending", reason: expect.stringMatching(/H0 \+ 150 = 2150/) });
@@ -255,7 +255,7 @@ describe("Solana attempt state (before any resend): block height only, never the
     const w = world();
     const adapter = await adapterFor(w);
     w.rpc.failNextRead = new Error("429 Too Many Requests");
-    expect((await failure(adapter.attemptState(w.match(), legacyAttempt("TEST-SIG-1", 0)))).kind).toBe("transient");
+    expect((await failure(adapter.attemptState(w.match(), legacyAttempt("TEST-SIG-1")))).kind).toBe("transient");
   });
 
   it("a send that lands and fails after another send created the record is reported as already settled", async () => {
