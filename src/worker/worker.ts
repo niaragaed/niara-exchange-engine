@@ -3,7 +3,7 @@ import type { AttemptState, SentAttempt, SettlementAdapter } from "../adapters/s
 import { CHAINS, type ChainId } from "../chains.ts";
 import type { Database } from "../db/database.ts";
 import { addSettledQuantity, asServiceRole } from "../db/repository.ts";
-import { nextMatchToSettle, setMatchStatus, writeSettlement, type MatchToSettle } from "../db/settlements.ts";
+import { nextMatchToSettle, recordSignedAttempt, setMatchStatus, writeSettlement, type MatchToSettle } from "../db/settlements.ts";
 import { allowanceShortfall, type AllowanceReader } from "../solana/allowance.ts";
 import { hasPasskey, type NiaraWalletDirectory } from "../solana/niara-wallet.ts";
 import type { MatchFault } from "../engine/engine.ts";
@@ -308,13 +308,13 @@ export class SettlementWorker {
         });
         const sentAttempts = attempts;
         const outcome = await adapter.settle(match, {
-          // Before the broadcast (E4a3d): a process killed during or after it leaves the
-          // id here, and the next start resolves it on-chain before any new send.
-          onSigned: async (txHash) => {
-            await asServiceRole(this.o.db, (tx) =>
-              writeSettlement(tx, { matchId: match.id, chain: match.chain, status: "submitted", attempts: sentAttempts, txHash, error: null }),
-            );
-            previous = { txHash, sentAt: this.o.clock() };
+          // Before the broadcast (E4a3d, E4a3e): the id, the signed bytes and the chain's
+          // field in one statement. A process killed during or after the broadcast leaves
+          // them here, and the next start resolves the attempt on-chain before any new send.
+          // If the write throws, the adapter broadcasts nothing.
+          onSigned: async (attempt) => {
+            await asServiceRole(this.o.db, (tx) => recordSignedAttempt(tx, { matchId: match.id, chain: match.chain, attempts: sentAttempts, attempt }));
+            previous = { ...attempt, sentAt: this.o.clock() };
           },
           onSent: async (txHash) => {
             this.trace(match, sentAttempts, "sent", { txHash });

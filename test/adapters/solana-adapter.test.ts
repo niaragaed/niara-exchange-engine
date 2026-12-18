@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { Keypair } from "@solana/web3.js";
 import { describe, expect, it } from "vitest";
 import { SolanaSettlementAdapter } from "../../src/adapters/solana-adapter.ts";
+import type { SentAttempt } from "../../src/adapters/settlement-adapter.ts";
 import { uuidToBytes } from "../../src/engine/ids.ts";
 import { SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, pdas } from "../../src/solana/accounts.ts";
 import { SettlementFailure } from "../../src/solana/errors.ts";
@@ -15,6 +16,11 @@ import { settledEventData } from "../solana/mock-rpc.ts";
 import { world, type World } from "../solana/world.ts";
 
 const SETTLE = idlInstruction("settle");
+
+/** An attempt as a row written before E4a3e stores it: id and time only, no metadata. */
+function legacyAttempt(txHash: string, sentAt: number): SentAttempt {
+  return { txHash, sentAt, signedTx: null, lastValidBlockHeight: null, evmNonce: null };
+}
 
 async function adapterFor(w: World) {
   return SolanaSettlementAdapter.create({ rpc: w.rpc, operator: w.operator });
@@ -169,14 +175,14 @@ describe("Solana attempt state (before any resend)", () => {
     w.rpc.confirmResults = [new Error("Signature has expired: block height exceeded.")];
     const steps: string[] = [];
     const settling = adapter.settle(match, {
-      onSigned: async (h) => void steps.push(`signed ${h} (sends so far: ${w.rpc.sent.length})`),
+      onSigned: async (a) => void steps.push(`signed ${a.txHash} (sends so far: ${w.rpc.sent.length})`),
       onSent: async (h) => void steps.push(`sent ${h}`),
     });
     expect((await failure(settling)).kind).toBe("transient");
     const signature = base58.encode(w.rpc.sent[0]!.signatures[0]!);
     // Recorded before the send (E4a3d), reported again after it, both before the confirmation.
     expect(steps).toEqual([`signed ${signature} (sends so far: 0)`, `sent ${signature}`]);
-    const attempt = { txHash: signature, sentAt: 0 };
+    const attempt = legacyAttempt(signature, 0);
     w.rpc.finalizedHeight = 1000; // = lastValidBlockHeight: a leader may still include it
     expect(await adapter.attemptState(match, attempt)).toMatchObject({ state: "pending" });
     w.rpc.finalizedHeight = 1001;
@@ -187,7 +193,7 @@ describe("Solana attempt state (before any resend)", () => {
     const w = world();
     const adapter = await adapterFor(w);
     const match = w.match();
-    const attempt = { txHash: "TEST-SIG-X", sentAt: 0 };
+    const attempt = legacyAttempt("TEST-SIG-X", 0);
     w.rpc.statuses.set("TEST-SIG-X", { err: null, confirmationStatus: "processed" });
     expect(await adapter.attemptState(match, attempt)).toMatchObject({ state: "pending" });
     w.rpc.statuses.set("TEST-SIG-X", { err: null, confirmationStatus: "confirmed" });
@@ -200,7 +206,7 @@ describe("Solana attempt state (before any resend)", () => {
     const w = world();
     let clock = 10_000;
     const adapter = await SolanaSettlementAdapter.create({ rpc: w.rpc, operator: w.operator, clock: () => clock });
-    const attempt = { txHash: "TEST-SIG-FROM-DB", sentAt: 10_000 - 120 };
+    const attempt = legacyAttempt("TEST-SIG-FROM-DB", 10_000 - 120);
     expect(await adapter.attemptState(w.match(), attempt)).toMatchObject({ state: "pending" });
     clock = 10_000 + 181;
     expect(await adapter.attemptState(w.match(), attempt)).toMatchObject({ state: "failed" });
@@ -210,7 +216,7 @@ describe("Solana attempt state (before any resend)", () => {
     const w = world();
     const adapter = await adapterFor(w);
     w.rpc.failNextRead = new Error("429 Too Many Requests");
-    expect((await failure(adapter.attemptState(w.match(), { txHash: "TEST-SIG-1", sentAt: 0 }))).kind).toBe("transient");
+    expect((await failure(adapter.attemptState(w.match(), legacyAttempt("TEST-SIG-1", 0)))).kind).toBe("transient");
   });
 
   it("a send that lands and fails after another send created the record is reported as already settled", async () => {

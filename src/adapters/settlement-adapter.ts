@@ -20,13 +20,27 @@ export interface SettleOutcome {
   alreadySettled: boolean;
 }
 
-/** A settlement transaction handed to the chain, as the worker records it. */
+/**
+ * A settlement transaction handed to the chain, as the worker records it
+ * (`settlements` row, E4a3e): its id and what decides whether it is final. The three
+ * metadata fields are null on a row written before migration 20261217120000 (a legacy
+ * attempt: each adapter then bounds it from what it reads on-chain at first sight).
+ */
 export interface SentAttempt {
-  /** Solana signature or EVM transaction hash. */
+  /** Solana signature or EVM transaction hash: computed from the signed bytes, never the RPC's answer. */
   txHash: string;
   /** Unix seconds, when the worker recorded the send (a lower bound of its age). */
   sentAt: number;
+  /** The exact signed bytes, rebroadcast as they are (same id, never a second transaction). */
+  signedTx: Uint8Array | null;
+  /** Solana: the last block height at which the transaction's blockhash is valid. */
+  lastValidBlockHeight: number | null;
+  /** EVM: the transaction's nonce. */
+  evmNonce: number | null;
 }
+
+/** A transaction just signed, before its broadcast: its bytes and its chain's field are known. */
+export type SignedAttempt = Omit<SentAttempt, "sentAt"> & { signedTx: Uint8Array };
 
 /**
  * Where a sent attempt stands on-chain:
@@ -44,14 +58,15 @@ export type AttemptState =
 
 export interface SettleHooks {
   /**
-   * Called with the transaction's id (Solana signature, EVM hash) once it is signed and
-   * BEFORE it is broadcast (E4a3d). The worker records it here, so a process killed
-   * during or right after the broadcast leaves the id in the database for the next start
-   * to resolve on-chain. If this throws, nothing is broadcast. An id recorded but never
-   * broadcast (killed in between) resolves as `failed` once it can no longer land:
-   * `attemptState` on each chain.
+   * Called once the transaction is signed and BEFORE it is broadcast (E4a3d), with its id
+   * (Solana signature, EVM hash), its signed bytes and its chain's field (Solana
+   * lastValidBlockHeight, EVM nonce; E4a3e). The worker records all of it in one
+   * statement, so a process killed during or right after the broadcast leaves in the
+   * database everything the next start needs to resolve it on-chain. If this throws,
+   * nothing is broadcast. An id recorded but never broadcast (killed in between)
+   * resolves as `failed` once it can no longer land: `attemptState` on each chain.
    */
-  onSigned?: (txHash: string) => Promise<void>;
+  onSigned?: (attempt: SignedAttempt) => Promise<void>;
   /** Called once the transaction is handed to the chain, before waiting for it. */
   onSent?: (txHash: string) => Promise<void>;
 }

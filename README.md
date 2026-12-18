@@ -37,6 +37,7 @@ Supabase project `niara-exchange-dev` (Postgres 17). Migrations live in
 | `20261120120000_match_reversals` | **Applied** (by the founder; seen in `supabase_migrations.schema_migrations` on 2026-11-20). Failed matches after both orders were filled: settled/released/voided counters and the `match_reversals` audit table |
 | `20261120130000_cancel_reasons` | **Applied** (by the founder, 2026-11-22). `orders.cancel_reason` and `orders.cancel_signature`, written on every cancellation, expiry and stale |
 | `20261122120000_listing_metadata` | **Applied** (by the founder, 2026-11-22). `listings.symbol` and `listings.name`, from each token's on-chain metadata, filled by both listing syncs |
+| `20261217120000_settlement_attempts` | **Not applied** (written 2026-12-17, tested on PGlite only). `settlements.signed_tx`, `last_valid_block_height` (Solana), `evm_nonce` (EVM): what decides whether a settlement attempt is final, written with its id before the broadcast (E4a3e). Internal: no route, view, policy or grant serves them. Must be applied before the deploy that carries it (`docs/deploy-railway.md`) |
 
 The order service refuses to start while a migration it writes through is missing, and names it.
 

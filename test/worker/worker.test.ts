@@ -1,7 +1,7 @@
 import { base58 } from "@scure/base";
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import type { AttemptState, SentAttempt, SettleOutcome, SettlementAdapter } from "../../src/adapters/settlement-adapter.ts";
+import type { AttemptState, SentAttempt, SettleOutcome, SettlementAdapter, SignedAttempt } from "../../src/adapters/settlement-adapter.ts";
 import { SolanaSettlementAdapter } from "../../src/adapters/solana-adapter.ts";
 import { asServiceRole, insertMatch, insertOrder, insertWebAuthnAssertion, loadOrder } from "../../src/db/repository.ts";
 import { toBase64url } from "../../src/intents/webauthn.ts";
@@ -104,6 +104,11 @@ interface FakeAdapter extends SettlementAdapter {
   attemptCalls: SentAttempt[];
 }
 
+/** What the Solana adapter reports before a broadcast (E4a3e): made-up test bytes and height. */
+function signedSolana(txHash: string): SignedAttempt {
+  return { txHash, signedTx: Uint8Array.of(0x7e, 0x57), lastValidBlockHeight: 1_000, evmNonce: null };
+}
+
 function fakeAdapter(): FakeAdapter {
   const a: FakeAdapter = {
     chain: "solana-devnet",
@@ -124,11 +129,11 @@ function fakeAdapter(): FakeAdapter {
       if (r instanceof Error) throw r;
       // As the real adapters: the id is reported before the broadcast (onSigned), then after it (onSent).
       if ("sentThenThrow" in r) {
-        await hooks?.onSigned?.(`TEST-TX-${a.settleCalls.length}`);
+        await hooks?.onSigned?.(signedSolana(`TEST-TX-${a.settleCalls.length}`));
         await hooks?.onSent?.(`TEST-TX-${a.settleCalls.length}`);
         throw r.sentThenThrow;
       }
-      await hooks?.onSigned?.(r.txHash);
+      await hooks?.onSigned?.(signedSolana(r.txHash));
       await hooks?.onSent?.(r.txHash);
       a.settled.set(m.id, r.txHash);
       return r;

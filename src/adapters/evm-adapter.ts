@@ -2,6 +2,7 @@ import {
   decodeEventLog,
   encodeFunctionData,
   getAddress,
+  hexToBytes,
   isAddressEqual,
   keccak256,
   toEventSelector,
@@ -268,7 +269,7 @@ export class EvmSettlementAdapter implements SettlementAdapter {
     this.inflight.set(match.id, hash);
     this.sentNonces.set(hash, Number(tx["nonce"]));
     this.signed.set(hash, raw);
-    await hooks.onSigned?.(hash);
+    await hooks.onSigned?.({ txHash: hash, signedTx: hexToBytes(raw), lastValidBlockHeight: null, evmNonce: Number(tx["nonce"]) });
     const accepted = await this.call(() => this.client.sendRawTransaction({ serializedTransaction: raw }));
     if (accepted.toLowerCase() !== hash) {
       throw new SettlementFailure("transient", `the node answered hash ${accepted} for transaction ${hash}`);
@@ -339,7 +340,7 @@ export class EvmSettlementAdapter implements SettlementAdapter {
   private async resolveInflight(match: Match): Promise<SettleOutcome | null> {
     const hash = this.inflight.get(match.id);
     if (!hash) return null;
-    const st = await this.attemptState(match, { txHash: hash, sentAt: 0 });
+    const st = await this.attemptState(match, { txHash: hash, sentAt: 0, signedTx: null, lastValidBlockHeight: null, evmNonce: null });
     if (st.state === "landed") return { txHash: st.txHash, alreadySettled: false };
     if (st.state === "pending") throw new SettlementFailure("transient", `settle transaction ${hash} is still pending (${st.reason})`);
     return null; // failed for good: decide again from the replay guard and a fresh simulation

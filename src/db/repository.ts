@@ -526,10 +526,18 @@ export const REQUIRED_MIGRATIONS = [
   "20261124120000_time_in_force",
   "20261127120000_iceberg_orders",
   "20261206120000_webauthn_signatures",
+  "20261217120000_settlement_attempts",
 ] as const;
 
 /** The required migrations that are not applied yet (empty when the schema is ready). */
-type MigrationKey = "match_reversals" | "cancel_reasons" | "listing_metadata" | "time_in_force" | "iceberg_orders" | "webauthn_signatures";
+type MigrationKey =
+  | "match_reversals"
+  | "cancel_reasons"
+  | "listing_metadata"
+  | "time_in_force"
+  | "iceberg_orders"
+  | "webauthn_signatures"
+  | "settlement_attempts";
 
 export async function missingMigrations(tx: Queryable): Promise<string[]> {
   const r = await tx.query<Record<MigrationKey, boolean>>(
@@ -543,7 +551,10 @@ export async function missingMigrations(tx: Queryable): Promise<string[]> {
             exists (select 1 from information_schema.columns
                      where table_schema = 'public' and table_name = 'orders' and column_name = 'display_quantity') as iceberg_orders,
             exists (select 1 from information_schema.columns
-                     where table_schema = 'public' and table_name = 'orders' and column_name = 'signature_scheme') as webauthn_signatures`,
+                     where table_schema = 'public' and table_name = 'orders' and column_name = 'signature_scheme') as webauthn_signatures,
+            (select count(*) = 3 from information_schema.columns
+              where table_schema = 'public' and table_name = 'settlements'
+                and column_name in ('signed_tx', 'last_valid_block_height', 'evm_nonce')) as settlement_attempts`,
   );
   const row = r.rows[0];
   return REQUIRED_MIGRATIONS.filter((m) => row?.[m.slice(15) as MigrationKey] !== true);

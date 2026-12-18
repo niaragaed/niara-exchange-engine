@@ -1,4 +1,5 @@
 import { scrubUrls } from "../net/url-secrets.ts";
+import type { SentAttempt, SignedAttempt } from "../adapters/settlement-adapter.ts";
 import type { ChainId } from "../chains.ts";
 import type { Match, Side } from "../engine/types.ts";
 import type { Queryable } from "./database.ts";
@@ -10,7 +11,11 @@ import type { Queryable } from "./database.ts";
  *
  *   pending    created, or waiting for a retry after a transient failure
  *   submitted  handed to the chain adapter for this attempt; with tx_hash once the
- *              transaction was sent and its outcome is not known yet (it may still land)
+ *              transaction was signed (before its broadcast) and its outcome is not
+ *              known yet (it may still land), with its signed bytes and its chain's
+ *              field (signed_tx, last_valid_block_height / evm_nonce: migration
+ *              20261217120000). Those three are internal: no function here that serves
+ *              the API selects them.
  *   confirmed  settled on-chain (tx_hash set)
  *   failed     will not be settled (error set)
  */
@@ -32,9 +37,10 @@ export interface MatchToSettle {
   attempts: number;
   /**
    * The last attempt handed to the chain whose outcome was not recorded (settlement
-   * `submitted` with a tx hash, e.g. after a restart): resolved on-chain before any new send.
+   * `submitted` with a tx hash, e.g. after a restart), with its stored metadata:
+   * resolved on-chain before any new send.
    */
-  lastAttempt: { txHash: string; sentAt: number } | null;
+  lastAttempt: SentAttempt | null;
 }
 
 /**
@@ -65,6 +71,9 @@ export async function nextMatchToSettle(tx: Queryable, chains: readonly ChainId[
     settlement_status: string | null;
     tx_hash: string | null;
     sent_at: string | null;
+    signed_tx: string | null;
+    last_valid_block_height: string | null;
+    evm_nonce: string | null;
     buy_scheme: OrderSigner["scheme"];
     buy_signer: string | null;
     sell_scheme: OrderSigner["scheme"];
@@ -76,6 +85,7 @@ export async function nextMatchToSettle(tx: Queryable, chains: readonly ChainId[
             m.quantity::text, m.lot_size::text, m.price::text, m.payment_amount::text,
             extract(epoch from m.expires_at)::bigint::text as expires_at, m.status::text, st.attempts,
             st.status::text as settlement_status, st.tx_hash, extract(epoch from st.updated_at)::bigint::text as sent_at,
+            encode(st.signed_tx, 'hex') as signed_tx, st.last_valid_block_height::text, st.evm_nonce::text,
             b.signature_scheme::text as buy_scheme, encode(b.signer_public_key, 'hex') as buy_signer,
             s.signature_scheme::text as sell_scheme, encode(s.signer_public_key, 'hex') as sell_signer
        from public.matches m
@@ -98,7 +108,13 @@ export async function nextMatchToSettle(tx: Queryable, chains: readonly ChainId[
     },
     lastAttempt:
       row.settlement_status === "submitted" && row.tx_hash !== null && row.sent_at !== null
-        ? { txHash: row.tx_hash, sentAt: Number(row.sent_at) }
+        ? {
+            txHash: row.tx_hash,
+            sentAt: Number(row.sent_at),
+            signedTx: row.signed_tx === null ? null : Uint8Array.from(Buffer.from(row.signed_tx, "hex")),
+            lastValidBlockHeight: safeInt(row.last_valid_block_height, "last_valid_block_height"),
+            evmNonce: safeInt(row.evm_nonce, "evm_nonce"),
+          }
         : null,
     match: {
       id: row.id,
@@ -157,6 +173,20 @@ export async function setMatchStatus(tx: Queryable, matchId: string, status: Mat
 
 export type SettlementStatus = "pending" | "submitted" | "confirmed" | "failed";
 
+/** A stored block height or nonce (bigint column) as a number; refuses one beyond 2^53. */
+function safeInt(text: string | null, column: string): number | null {
+  if (text === null) return null;
+  const n = Number(text);
+  if (!Number.isSafeInteger(n)) throw new Error(`settlements.${column} ${text} is not a safe integer`);
+  return n;
+}
+
+/**
+ * Writes the settlement's status. The attempt metadata (signed_tx,
+ * last_valid_block_height, evm_nonce) belongs to its tx_hash: it is kept while the
+ * tx_hash stays the same and cleared when it changes (a new attempt is recorded only by
+ * `recordSignedAttempt`).
+ */
 export async function writeSettlement(
   tx: Queryable,
   s: { matchId: string; chain: ChainId; status: SettlementStatus; attempts: number; txHash: string | null; error: string | null },
@@ -165,9 +195,42 @@ export async function writeSettlement(
     `insert into public.settlements (match_id, chain_id, status, attempts, tx_hash, error)
      values ($1, $2, $3, $4, $5, $6)
      on conflict (match_id) do update set
-       status = excluded.status, attempts = excluded.attempts, tx_hash = excluded.tx_hash, error = excluded.error`,
+       status = excluded.status, attempts = excluded.attempts, tx_hash = excluded.tx_hash, error = excluded.error,
+       signed_tx = case when excluded.tx_hash is not distinct from public.settlements.tx_hash then public.settlements.signed_tx end,
+       last_valid_block_height = case when excluded.tx_hash is not distinct from public.settlements.tx_hash
+                                      then public.settlements.last_valid_block_height end,
+       evm_nonce = case when excluded.tx_hash is not distinct from public.settlements.tx_hash then public.settlements.evm_nonce end`,
     // Served by GET /v1/matches/:id: no URL (an RPC URL may carry its API key) is stored.
     [s.matchId, s.chain, s.status, s.attempts, s.txHash, s.error === null ? null : scrubUrls(s.error)],
+  );
+}
+
+/**
+ * Records a signed attempt BEFORE its broadcast (E4a3e), in ONE statement: `submitted`,
+ * its id, its exact signed bytes and its chain's field (Solana last valid block height,
+ * EVM nonce). The table's check refuses signed bytes without the chain's field. If this
+ * throws, the caller must not broadcast.
+ */
+export async function recordSignedAttempt(
+  tx: Queryable,
+  s: { matchId: string; chain: ChainId; attempts: number; attempt: SignedAttempt },
+): Promise<void> {
+  const { txHash, signedTx, lastValidBlockHeight, evmNonce } = s.attempt;
+  await tx.query(
+    `insert into public.settlements (match_id, chain_id, status, attempts, tx_hash, error, signed_tx, last_valid_block_height, evm_nonce)
+     values ($1, $2, 'submitted', $3, $4, null, decode($5, 'hex'), $6::bigint, $7::bigint)
+     on conflict (match_id) do update set
+       status = 'submitted', attempts = excluded.attempts, tx_hash = excluded.tx_hash, error = null,
+       signed_tx = excluded.signed_tx, last_valid_block_height = excluded.last_valid_block_height, evm_nonce = excluded.evm_nonce`,
+    [
+      s.matchId,
+      s.chain,
+      s.attempts,
+      txHash,
+      Buffer.from(signedTx).toString("hex"),
+      lastValidBlockHeight === null ? null : String(lastValidBlockHeight),
+      evmNonce === null ? null : String(evmNonce),
+    ],
   );
 }
 
@@ -180,7 +243,7 @@ export interface SettlementRow {
   error: string | null;
 }
 
-/** A match's settlement state (public fields only: no wallets). */
+/** A match's settlement state (public fields only: no wallets, no attempt metadata). */
 export async function loadSettlement(tx: Queryable, matchId: string): Promise<SettlementRow | null> {
   const r = await tx.query<{
     id: string;

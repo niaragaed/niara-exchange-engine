@@ -170,7 +170,7 @@ export class SolanaSettlementAdapter implements SettlementAdapter {
     // known before the send, so it is recorded before it (E4a3d).
     const signature = base58.encode(tx.transaction.signatures[0]!);
     this.inflight.set(signature, tx.lastValidBlockHeight);
-    await hooks.onSigned?.(signature);
+    await hooks.onSigned?.({ txHash: signature, signedTx: tx.transaction.serialize(), lastValidBlockHeight: tx.lastValidBlockHeight, evmNonce: null });
     const accepted = await this.rpcCall(() => this.rpc.send(tx.transaction));
     if (accepted !== signature) {
       throw new SettlementFailure("transient", `the RPC answered signature ${accepted} for transaction ${signature}`);
