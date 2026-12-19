@@ -1,13 +1,15 @@
 import type { ChainId } from "../chains.ts";
 import type { Match } from "../engine/types.ts";
+import type { SettlementFailure } from "./failure.ts";
 
 /**
  * The single off-chain settlement interface (spec §2). One implementation per chain:
  * Solana devnet in `solana-adapter.ts`, EVM testnets in `evm-adapter.ts`.
  *
  * `settle` submits `match` to the chain's settlement program/contract with
- * `match_id = match.id` (16 bytes, spec §3.4), `asset_amount = match.quantity` and
- * `payment_amount = match.paymentAmount`. The chain rejects a second settlement of the
+ * `match_id = match.id` (16 bytes, spec §3.4), `asset_amount = match.quantity`,
+ * `payment_amount = match.paymentAmount` and, on a chain with a measured clock margin,
+ * `deadline = match.expiresAt − margin` (E4a3g, `clock-margin.ts`: the guarantee is in UTC). The chain rejects a second settlement of the
  * same id (`SettlementRecord` on Solana, `settledMatches` on EVM).
  *
  * Extension of the spec's `{ txHash }`: `alreadySettled` is true when the chain already
@@ -54,7 +56,12 @@ export type SignedAttempt = SentAttempt & { signedTx: Uint8Array };
  */
 export type AttemptState =
   | { state: "landed"; txHash: string }
-  | { state: "failed"; reason: string }
+  /**
+   * `final` (E4a3g): it landed and the chain refused it for a reason no new send can fix
+   * (`expired_on_chain`: its deadline had passed; `engine_bug`: it carried no deadline).
+   * The worker fails the match with it instead of trying again.
+   */
+  | { state: "failed"; reason: string; final?: SettlementFailure }
   | { state: "pending"; reason: string; stuck?: true };
 
 /** What `replace` signed and broadcast: the new attempt's id and whether it is a cancellation. */

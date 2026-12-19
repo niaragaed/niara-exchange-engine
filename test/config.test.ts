@@ -39,11 +39,13 @@ describe("loadConfig", () => {
       webauthnAllowLocalhost: false,
       niaraWalletCacheSecs: 15,
       niaraWalletProgramCheckSecs: 3_600,
+      niaraExchangeProgramCheckSecs: 300,
       workerEnabled: false,
       solanaOperatorKeypair: null,
       workerPollSecs: 5,
       workerMaxAttempts: 6,
       settleDeadlineMarginSecs: 90,
+      clockMarginSecs: { "solana-devnet": 3 },
       evmSettlementChains: [],
       evmOperatorKeystore: null,
       evmOperatorKeystorePassword: null,
@@ -386,6 +388,27 @@ describe("loadConfig", () => {
     expect(() => loadConfig({ ...base, SWEEP_SECS: "9" })).toThrow("SWEEP_SECS must be between 10 and 300");
     expect(() => loadConfig({ ...base, SWEEP_SECS: "301" })).toThrow("SWEEP_SECS must be between 10 and 300");
     expect(() => loadConfig({ ...base, SWEEP_MAX_RPC_CALLS: "9" })).toThrow("SWEEP_MAX_RPC_CALLS must be between 10 and 10000");
+  });
+
+  it("settle clock margins (E4a3g): the measured margin per chain is the default and the floor; raised up to 60, leaving 30 s to land", () => {
+    const base = { DATABASE_URL: URL_OK, WORKER_ENABLED: "off" };
+    expect(loadConfig(base).clockMarginSecs).toEqual({ "solana-devnet": 3 });
+    expect(describeConfig(loadConfig(base)).clockMarginSecs).toBe("solana-devnet=3");
+    expect(loadConfig({ ...base, SETTLE_CLOCK_MARGIN_SECS_SOLANA_DEVNET: "10" }).clockMarginSecs["solana-devnet"]).toBe(10);
+    expect(() => loadConfig({ ...base, SETTLE_CLOCK_MARGIN_SECS_SOLANA_DEVNET: "2" })).toThrow(
+      "SETTLE_CLOCK_MARGIN_SECS_SOLANA_DEVNET must be between 3 and 60",
+    );
+    expect(() => loadConfig({ ...base, SETTLE_CLOCK_MARGIN_SECS_SOLANA_DEVNET: "61" })).toThrow(/between 3 and 60/);
+    expect(() => loadConfig({ ...base, SETTLE_CLOCK_MARGIN_SECS_SOLANA_DEVNET: "1.5" })).toThrow(/whole number/);
+    // With 60 s of deadline margin, a 31 s clock margin leaves 29 s to land: refused.
+    expect(() => loadConfig({ ...base, SETTLE_DEADLINE_MARGIN_SECS: "60", SETTLE_CLOCK_MARGIN_SECS_SOLANA_DEVNET: "31" })).toThrow(
+      /must leave at least 30 s of SETTLE_DEADLINE_MARGIN_SECS \(60\)/,
+    );
+    expect(loadConfig({ ...base, SETTLE_DEADLINE_MARGIN_SECS: "60", SETTLE_CLOCK_MARGIN_SECS_SOLANA_DEVNET: "30" }).clockMarginSecs["solana-devnet"]).toBe(30);
+    // A chain without a measurement has no margin to raise.
+    expect(() => loadConfig({ ...base, SETTLE_CLOCK_MARGIN_SECS_BASE_SEPOLIA: "5" })).toThrow(/base-sepolia has no measured clock margin yet/);
+    expect(loadConfig({ ...base, NIARA_EXCHANGE_PROGRAM_CHECK_SECS: "60" }).niaraExchangeProgramCheckSecs).toBe(60);
+    expect(() => loadConfig({ ...base, NIARA_EXCHANGE_PROGRAM_CHECK_SECS: "59" })).toThrow("NIARA_EXCHANGE_PROGRAM_CHECK_SECS must be between 60 and 86400");
   });
 
   it("EVM_REPLACE_AFTER_BLOCKS: the adapter's default (50 blocks), 5 to 100000", () => {

@@ -426,6 +426,59 @@ describe("settlement worker: an attempt that may still land is never duplicated"
   });
 });
 
+describe("on-chain settle deadline refusals are final (E4a3g)", () => {
+  it("a simulation refused as expired_on_chain fails the match at once with fault expired; no retry, no second send", async () => {
+    const m = await seedMatch();
+    const adapter = fakeAdapter();
+    adapter.script = [new SettlementFailure("expired_on_chain", "expired_on_chain: SettlementExpired (6062): Settlement deadline has passed", { code: 6062, name: "SettlementExpired" })];
+    const lines: Record<string, unknown>[] = [];
+    expect(await worker(adapter, { log: (event, data) => event === "settlement_attempt" && lines.push(data!) }).runOnce()).toBe("failed");
+    expect(sleeps).toEqual([]);
+    expect(adapter.settleCalls).toEqual([m.id]);
+    expect(failures).toEqual([{ matchId: m.id, fault: "expired", reason: "expired_on_chain: SettlementExpired (6062): Settlement deadline has passed" }]);
+    expect(lines.at(-1)).toMatchObject({ outcome: "failed", errorClass: "expired_on_chain", fault: "expired" });
+  });
+
+  it("an engine_bug refusal fails the match with fault none and one settlement_engine_bug error line; never retried", async () => {
+    const m = await seedMatch();
+    const adapter = fakeAdapter();
+    adapter.script = [new SettlementFailure("engine_bug", "engine_bug: ZeroDeadline (6061): Settlement deadline must be greater than zero", { code: 6061, name: "ZeroDeadline" })];
+    const events: { event: string; data: Record<string, unknown> }[] = [];
+    expect(await worker(adapter, { log: (event, data) => events.push({ event, data: data! }) }).runOnce()).toBe("failed");
+    expect(sleeps).toEqual([]);
+    expect(failures).toEqual([{ matchId: m.id, fault: "none", reason: "engine_bug: ZeroDeadline (6061): Settlement deadline must be greater than zero" }]);
+    const bug = events.filter((e) => e.event === "settlement_engine_bug");
+    expect(bug).toHaveLength(1);
+    expect(bug[0]!.data).toMatchObject({ level: "error", matchId: m.id, chain: "solana-devnet" });
+  });
+
+  it("an attempt that landed refused by its deadline (final) fails the match with that reason: no new send", async () => {
+    const m = await seedMatch();
+    const adapter = fakeAdapter();
+    adapter.script = [{ sentThenThrow: new SettlementFailure("transient", "RPC: confirmation timed out") }];
+    const final = new SettlementFailure("expired_on_chain", "expired_on_chain: SettlementExpired (6062): Settlement deadline has passed", { code: 6062, name: "SettlementExpired" });
+    adapter.attemptScript = [{ state: "failed", reason: "landed with an error", final }];
+    // The send's outcome is unknown, then the next run reads it: landed and refused for good.
+    expect(await worker(adapter, { maxAttempts: 1 }).runOnce()).toBe("failed");
+    expect(adapter.settleCalls).toEqual([m.id]);
+    expect(failures).toEqual([{ matchId: m.id, fault: "expired", reason: final.message }]);
+  });
+
+  it("a stored attempt read back after a restart as landed-and-expired fails the match the same way", async () => {
+    const m = await seedMatch();
+    const first = fakeAdapter();
+    first.script = [{ sentThenThrow: new SettlementFailure("transient", "RPC: confirmation timed out") }];
+    first.attemptScript = [{ state: "pending", reason: "not confirmed yet" }];
+    expect(await worker(first, { maxAttempts: 1 }).runOnce()).toBe("pending");
+    const next = fakeAdapter();
+    next.attemptScript = [{ state: "failed", reason: "landed with an error", final: new SettlementFailure("expired_on_chain", "expired_on_chain: SettlementExpired (6062)", { code: 6062 }) }];
+    expect(await worker(next).runOnce()).toBe("failed");
+    expect(next.settleCalls).toEqual([]);
+    expect(next.attemptCalls.map((a) => a.txHash)).toEqual(["TEST-TX-1"]);
+    expect(failures).toEqual([{ matchId: m.id, fault: "expired", reason: "expired_on_chain: SettlementExpired (6062)" }]);
+  });
+});
+
 describe("settlement attempt logs", () => {
   it("one structured settlement_attempt line per step: match, chain, CAIP-2 id, attempt, tx hash, outcome, error class", async () => {
     const m = await seedMatch();

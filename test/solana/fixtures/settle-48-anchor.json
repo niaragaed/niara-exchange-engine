@@ -1,0 +1,35 @@
+{
+  "generator": "niara-exchange-solana, @anchor-lang/core 1.2.2 BorshInstructionCoder.encode(\"settle\", ...)",
+  "idl": "target/idl/niara_exchange.json",
+  "idl_sha256": "d0db7848907934086e046f893171e083ee4170340b716f2b8ab87e1c506e6f7e",
+  "cases": [
+    {
+      "name": "typical",
+      "match_id": "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0",
+      "asset_amount": "100",
+      "payment_amount": "2500000000",
+      "deadline": "1797644825",
+      "length": 48,
+      "data_hex": "af2ab957908366d40f1e2d3c4b5a49688776a5b4c3d2e1f0640000000000000000f902950000000019e2256b00000000"
+    },
+    {
+      "name": "max",
+      "match_id": "ffffffff-ffff-4fff-bfff-ffffffffffff",
+      "asset_amount": "18446744073709551615",
+      "payment_amount": "18446744073709551615",
+      "deadline": "9223372036854775807",
+      "length": 48,
+      "data_hex": "af2ab957908366d4ffffffffffff4fffbfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+    },
+    {
+      "name": "one",
+      "match_id": "00000000-0000-4000-8000-000000000001",
+      "asset_amount": "1",
+      "payment_amount": "1",
+      "deadline": "1",
+      "length": 48,
+      "data_hex": "af2ab957908366d400000000000040008000000000000001010000000000000001000000000000000100000000000000"
+    }
+  ],
+  "note": "TEST DATA. Built by niara-exchange-solana's own Anchor coder from its new IDL (E4a3g): ~/niara-logs/e4a3g/fixture-gen/settle-fixture.mjs, run from that repo at 961280c. Not a real settlement."
+}

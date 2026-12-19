@@ -2,6 +2,8 @@ import { existsSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { base58, base64, hex } from "@scure/base";
+import { CLOCK_MARGINS, MAX_CLOCK_MARGIN_SECS, clockMarginVar } from "./adapters/clock-margin.ts";
+import { CHAIN_IDS, type ChainId } from "./chains.ts";
 import { EVM_CHAIN_IDS, isEvmChainId, type EvmChainId } from "./evm/settings.ts";
 import { describeKeySource, type KeySource } from "./key-source.ts";
 import type { ProxyTrust } from "./service/rate-limit.ts";
@@ -79,6 +81,13 @@ export interface ServiceConfig {
    * 2 RPC calls per check, outside the sweep's budget). Also checked once at start.
    */
   niaraWalletProgramCheckSecs: number;
+  /**
+   * How often the deployed niara_exchange program is read again and checked against the
+   * builds this engine knows (NIARA_EXCHANGE_PROGRAM_CHECK_SECS, 60..86400, default 300;
+   * 2 RPC calls per check). Also checked once before the worker starts. While it is not a
+   * known build, Solana settlement sends are paused (E4a3g).
+   */
+  niaraExchangeProgramCheckSecs: number;
   /** The settlement worker runs in this process (it needs the operator keypair). */
   workerEnabled: boolean;
   /**
@@ -90,6 +99,14 @@ export interface ServiceConfig {
   workerMaxAttempts: number;
   /** A settlement is sent only if it can land at least this long before expires_at. */
   settleDeadlineMarginSecs: number;
+  /**
+   * Per chain, the settle deadline's clock margin: the on-chain deadline is
+   * `expiresAt − margin` (E4a3g, src/adapters/clock-margin.ts). Default and floor: the
+   * chain's measured margin; SETTLE_CLOCK_MARGIN_SECS_<CHAIN> may raise it up to
+   * MAX_CLOCK_MARGIN_SECS, and must leave at least 30 s of SETTLE_DEADLINE_MARGIN_SECS
+   * for the transaction to land. Only chains with a measurement are listed.
+   */
+  clockMarginSecs: Partial<Record<ChainId, number>>;
   /** EVM testnets the worker settles on (and checks allowances on); empty = none. */
   evmSettlementChains: EvmChainId[];
   /**
@@ -326,6 +343,7 @@ export function loadConfig(env: Env = process.env): ServiceConfig {
     webauthnAllowLocalhost: webauthnAllowLocalhost(env, platform),
     niaraWalletCacheSecs: int(env, "NIARA_WALLET_CACHE_SECS", 15, 0, 300),
     niaraWalletProgramCheckSecs: int(env, "NIARA_WALLET_PROGRAM_CHECK_SECS", 3_600, 60, 86_400),
+    niaraExchangeProgramCheckSecs: int(env, "NIARA_EXCHANGE_PROGRAM_CHECK_SECS", 300, 60, 86_400),
     corsOrigins: corsOrigins(env["CORS_ORIGINS"]),
     rateLimitReadsPerMin: int(env, "RATE_LIMIT_READS_PER_MIN", 300, 1, 100_000),
     rateLimitWritesPerMin: int(env, "RATE_LIMIT_WRITES_PER_MIN", 30, 1, 10_000),
@@ -453,13 +471,44 @@ function workerConfig(env: Env) {
         "(or set WORKER_ENABLED=off)",
     );
   }
+  const settleDeadlineMarginSecs = int(env, "SETTLE_DEADLINE_MARGIN_SECS", 90, 30, 3_600);
   return {
     workerEnabled,
     solanaOperatorKeypair,
     workerPollSecs: int(env, "WORKER_POLL_SECS", 5, 1, 3_600),
     workerMaxAttempts: int(env, "WORKER_MAX_ATTEMPTS", 6, 1, 20),
-    settleDeadlineMarginSecs: int(env, "SETTLE_DEADLINE_MARGIN_SECS", 90, 30, 3_600),
+    settleDeadlineMarginSecs,
+    clockMarginSecs: clockMargins(env, settleDeadlineMarginSecs),
   };
+}
+
+/** The time a sent settlement keeps to land after the on-chain deadline's margin is taken off. */
+const MIN_LANDING_SECS = 30;
+
+/**
+ * Per chain, SETTLE_CLOCK_MARGIN_SECS_<CHAIN>: whole seconds from the chain's measured
+ * margin (the floor: never below what was measured) to MAX_CLOCK_MARGIN_SECS, leaving at
+ * least MIN_LANDING_SECS of SETTLE_DEADLINE_MARGIN_SECS. Refused for a chain without a
+ * measurement.
+ */
+function clockMargins(env: Env, settleDeadlineMarginSecs: number): Partial<Record<ChainId, number>> {
+  const out: Partial<Record<ChainId, number>> = {};
+  for (const chain of CHAIN_IDS) {
+    const name = clockMarginVar(chain);
+    const measured = CLOCK_MARGINS[chain];
+    if (!measured) {
+      if (env[name] !== undefined && env[name] !== "") throw new ConfigError(`${name}: ${chain} has no measured clock margin yet (src/adapters/clock-margin.ts)`);
+      continue;
+    }
+    const secs = int(env, name, measured.secs, measured.secs, MAX_CLOCK_MARGIN_SECS);
+    if (settleDeadlineMarginSecs - secs < MIN_LANDING_SECS) {
+      throw new ConfigError(
+        `${name} (${secs}) must leave at least ${MIN_LANDING_SECS} s of SETTLE_DEADLINE_MARGIN_SECS (${settleDeadlineMarginSecs}) for the settlement to land`,
+      );
+    }
+    out[chain] = secs;
+  }
+  return out;
 }
 
 /** A key from a file path variable or a content variable; both set is ambiguous and refused. */
@@ -505,6 +554,7 @@ export function describeConfig(c: ServiceConfig): Record<string, string | number
     corsOrigins,
     solanaOperatorKeypair,
     evmOperatorKeystore,
+    clockMarginSecs,
     ...rest
   } = c;
   return {
@@ -514,6 +564,7 @@ export function describeConfig(c: ServiceConfig): Record<string, string | number
     evmOperatorKeystore: describeKeySource(evmOperatorKeystore),
     corsOrigins: corsOrigins.join(",") || "(none)",
     evmSettlementChains: evmSettlementChains.join(",") || "(none)",
+    clockMarginSecs: Object.entries(clockMarginSecs).map(([chain, secs]) => `${chain}=${secs}`).join(",") || "(none)",
     evmOperatorKeystorePassword: pw ? "(set, not shown)" : null,
     databaseUrl: "(set, not shown)",
     // Worded without the URL's own parameter values: redactSecrets masks those.

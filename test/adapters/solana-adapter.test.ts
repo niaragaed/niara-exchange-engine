@@ -38,7 +38,7 @@ async function failure(p: Promise<unknown>): Promise<SettlementFailure> {
 }
 
 describe("Solana settle transaction", () => {
-  it("is built from the IDL: discriminator, the 16 bytes of the match UUID, u64 amounts, and the IDL's account order", async () => {
+  it("is built from the IDL: discriminator, the 16 bytes of the match UUID, u64 amounts, the i64 deadline, and the IDL's account order", async () => {
     const w = world();
     const adapter = await adapterFor(w);
     const match = w.match();
@@ -56,7 +56,9 @@ describe("Solana settle transaction", () => {
     const dv = new DataView(data.buffer, data.byteOffset);
     expect(dv.getBigUint64(24, true)).toBe(10n);
     expect(dv.getBigUint64(32, true)).toBe(250_000_000n);
-    expect(data.length).toBe(40);
+    // E4a3g: deadline = expiresAt − the Solana clock margin (3 s, measured), i64 LE.
+    expect(dv.getBigInt64(40, true)).toBe(BigInt(match.expiresAt - 3));
+    expect(data.length).toBe(48);
 
     const named = Object.fromEntries(SETTLE.accounts.map((a, i) => [a.name, keys[ix.accountKeyIndexes[i]!]!]));
     const p = pdas();
@@ -166,6 +168,75 @@ describe("Solana settle transaction", () => {
     expect(await adapter.isListed(w.asset.toBase58())).toBe(true);
     expect(await adapter.isListed(w.usdt.toBase58())).toBe(false);
     expect(await adapter.isListed(Keypair.generate().publicKey.toBase58())).toBe(false);
+  });
+});
+
+describe("Solana settle deadline (E4a3g)", () => {
+  it("is expiresAt minus the configured clock margin; a margin below 1 s is refused at construction", async () => {
+    const w = world();
+    const adapter = await SolanaSettlementAdapter.create({ rpc: w.rpc, operator: w.operator, clockMarginSecs: 7 });
+    const match = w.match();
+    await adapter.settle(match);
+    const data = Uint8Array.from(w.rpc.sent[0]!.message.compiledInstructions[0]!.data);
+    expect(new DataView(data.buffer, data.byteOffset).getBigInt64(40, true)).toBe(BigInt(match.expiresAt - 7));
+    await expect(SolanaSettlementAdapter.create({ rpc: w.rpc, operator: w.operator, clockMarginSecs: 0 })).rejects.toThrow(/clockMarginSecs/);
+  });
+
+  it("a match whose deadline would not be positive is an engine bug: never signed nor sent", async () => {
+    const w = world();
+    const adapter = await adapterFor(w);
+    const f = await failure(adapter.settle({ ...w.match(), expiresAt: 3 }));
+    expect(f.kind).toBe("engine_bug");
+    expect(f.transient).toBe(false);
+    expect(w.rpc.sent).toHaveLength(0);
+  });
+
+  it("a simulation refused with SettlementExpired (6062) is expired_on_chain, final; ZeroDeadline (6061) is engine_bug; nothing sent", async () => {
+    const w = world();
+    const adapter = await adapterFor(w);
+    w.rpc.simulateResults = [{ err: { InstructionError: [0, { Custom: 6062 }] }, logs: [] }];
+    const expired = await failure(adapter.settle(w.match()));
+    expect(expired).toMatchObject({ kind: "expired_on_chain", code: 6062, errorName: "SettlementExpired" });
+    expect(expired.transient).toBe(false);
+    w.rpc.simulateResults = [{ err: { InstructionError: [0, { Custom: 6061 }] }, logs: [] }];
+    expect(await failure(adapter.settle(w.match()))).toMatchObject({ kind: "engine_bug", code: 6061 });
+    expect(w.rpc.sent).toHaveLength(0);
+  });
+
+  it("an attempt that landed with 6062 or 6061 is failed with a final failure; other landed errors are failed without one", async () => {
+    const w = world();
+    const adapter = await adapterFor(w);
+    const match = w.match();
+    const attempt = { ...legacyAttempt("TEST-SIG-D"), lastValidBlockHeight: 1000 };
+    w.rpc.statuses.set("TEST-SIG-D", { err: { InstructionError: [0, { Custom: 6062 }] }, confirmationStatus: "confirmed" });
+    const expired = await adapter.attemptState(match, attempt);
+    expect(expired).toMatchObject({ state: "failed", final: { kind: "expired_on_chain", code: 6062 } });
+    w.rpc.statuses.set("TEST-SIG-D", { err: { InstructionError: [0, { Custom: 6061 }] }, confirmationStatus: "confirmed" });
+    expect(await adapter.attemptState(match, attempt)).toMatchObject({ state: "failed", final: { kind: "engine_bug" } });
+    w.rpc.statuses.set("TEST-SIG-D", { err: { InstructionError: [0, { Custom: 6026 }] }, confirmationStatus: "confirmed" });
+    const other = await adapter.attemptState(match, attempt);
+    expect(other.state).toBe("failed");
+    expect(other).not.toHaveProperty("final");
+  });
+
+  it("while the send gate names a reason (unknown program), nothing is signed, sent or rebroadcast; reads go on", async () => {
+    const w = world();
+    let gate: string | null = "unknown_program";
+    const adapter = await SolanaSettlementAdapter.create({ rpc: w.rpc, operator: w.operator, sendGate: () => gate });
+    const f = await failure(adapter.settle(w.match()));
+    expect(f.transient).toBe(true);
+    expect(f.message).toMatch(/settlement sends are paused \(unknown_program\)/);
+    expect(w.rpc.calls).not.toContain("simulate");
+    // A stored attempt is not rebroadcast while paused; its state is still read.
+    const signed: SentAttempt = { txHash: "TEST-SIG-G", signedTx: new Uint8Array([1, 2, 3]), lastValidBlockHeight: 10_000, evmNonce: null };
+    expect(await adapter.attemptState(w.match(), signed)).toMatchObject({ state: "pending" });
+    expect(w.rpc.calls).not.toContain("sendRaw");
+    expect(w.rpc.sent).toHaveLength(0);
+    gate = null;
+    await adapter.attemptState(w.match(), signed);
+    expect(w.rpc.calls).toContain("sendRaw");
+    await adapter.settle(w.match());
+    expect(w.rpc.sent).toHaveLength(1);
   });
 });
 

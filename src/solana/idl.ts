@@ -3,10 +3,14 @@ import { join } from "node:path";
 import { PublicKey } from "@solana/web3.js";
 
 /**
- * The `niara_exchange` Anchor IDL, vendored from `niara-exchange-solana`
- * (`target/idl/niara_exchange.json`, build of 2026-11-14, deployed to devnet as
- * B311xH3PcEx86gdRbuinrGrh1r9G2qzjDCji8uc6eD9v). A test checks that this copy equals the
- * Solana repo's when that repo is present. Instruction data, account order, account
+ * The `niara_exchange` Anchor IDL, vendored byte for byte from `niara-exchange-solana`
+ * (`target/idl/niara_exchange.json` of the E4p build: program source at commit 845946a,
+ * repo at 961280c; sha256 d0db7848907934086e046f893171e083ee4170340b716f2b8ab87e1c506e6f7e).
+ * Program B311xH3PcEx86gdRbuinrGrh1r9G2qzjDCji8uc6eD9v on devnet. Its `settle` takes
+ * `deadline: i64` after the two amounts (48 bytes of data). The program deployed on
+ * 2026-11-14 accepts those 48 bytes and ignores the deadline; the E4p build enforces it
+ * (niara-exchange-program.ts tells which one is live). A test checks that this copy equals
+ * the Solana repo's when that repo is present. Instruction data, account order, account
  * layouts, events and errors are all read from it: nothing about the program is
  * hand-copied elsewhere.
  */

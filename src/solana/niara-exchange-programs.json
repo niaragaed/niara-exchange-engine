@@ -1,0 +1,16 @@
+[
+  {
+    "id": "2026-11-14-deadline-ignored",
+    "sha256": "a2423edf39b497afac616b87f223c568ef2048b10783600413f244577ad892b2",
+    "size": 759704,
+    "enforcesDeadline": false,
+    "source": "niara-exchange-solana scripts/build.sh at 00d8393 (program sources unchanged since 60e7c7d), the binary upgraded on devnet on 2026-11-14 (slot 522155572), dumped 2026-12-18: docs/devnet-deploy.md 'Provenance of the deployed binary'. Accepts the 48-byte settle and ignores its deadline (E4p2)"
+  },
+  {
+    "id": "e4p-845946a-deadline-enforced",
+    "sha256": "d97bbdf9f9b1a35fe70ddf636d53ba05c175df03034a3c9267a9ec96f58333a1",
+    "size": 765048,
+    "enforcesDeadline": true,
+    "source": "niara-exchange-solana commit 845946a (later commits change no program source), target/deploy/niara_exchange.so, rebuilt twice to the same hash: docs/devnet-deploy.md 'The new binary'. Refuses a past deadline with SettlementExpired (6062)"
+  }
+]

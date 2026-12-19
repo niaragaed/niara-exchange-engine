@@ -24,6 +24,7 @@ import { base58 } from "@scure/base";
 import { assertDevnet, type SolanaRpc } from "../solana/rpc.ts";
 import type { AttemptState, SentAttempt, SettleHooks, SettleOutcome, SettlementAdapter } from "./settlement-adapter.ts";
 import type { RpcIdGuard } from "./rpc-id-guard.ts";
+import { CLOCK_MARGINS, settleDeadline } from "./clock-margin.ts";
 
 /**
  * Solana DEVNET settlement adapter: `niara_exchange::settle`, built from the IDL.
@@ -32,9 +33,14 @@ import type { RpcIdGuard } from "./rpc-id-guard.ts";
  * For each match:
  * 1. If the replay guard `["settled", match_id]` already exists, the match is settled:
  *    nothing is sent, and the transaction that created the record is returned.
- * 2. The settle transaction is built (instruction data and account order from the IDL;
- *    `match_id` = the 16 bytes of the match UUID), signed by the settlement operator,
- *    and SIMULATED. A failed simulation is never sent.
+ * 2. The settle transaction is built (instruction data and account order from the IDL:
+ *    `match_id` = the 16 bytes of the match UUID, the two amounts, and `deadline =
+ *    expiresAt − clockMarginSecs` as i64, E4a3g), signed by the settlement operator, and
+ *    SIMULATED. A failed simulation is never sent. A program that enforces the deadline
+ *    refuses a late one with SettlementExpired (6062): `expired_on_chain`, final; the
+ *    2026-11-14 build ignores it (and the trailing 8 bytes), so the 48 bytes work with both.
+ *    Nothing is signed or broadcast while `sendGate` names a reason (e.g. the deployed
+ *    program is not a known build: `unknown_program`) or the RPC is untrusted.
  * 3. Its signature (the first signature: the transaction's id, fixed once signed), its
  *    serialized bytes and its blockhash's `lastValidBlockHeight` go to the worker BEFORE
  *    the send (`onSigned`, E4a3d/E4a3e), which stores them, so a kill during or after the
@@ -65,6 +71,13 @@ export interface SolanaAdapterOptions {
   log?: (event: string, data?: Record<string, unknown>) => void;
   /** Counts the RPC's wrong signatures; once it pauses this chain, nothing is sent (E4a3e). */
   rpcIds?: RpcIdGuard;
+  /** The settle deadline's clock margin, seconds (E4a3g; default: the measured one for solana-devnet). */
+  clockMarginSecs?: number;
+  /**
+   * Why nothing may be sent on this chain right now, or null (E4a3g: the deployed program
+   * is not a known build). Checked before signing and before any rebroadcast.
+   */
+  sendGate?: () => string | null;
 }
 
 const SETTLE = idlInstruction("settle");
@@ -94,6 +107,8 @@ export class SolanaSettlementAdapter implements SettlementAdapter {
   private readonly pda: ReturnType<typeof pdas>;
   private readonly log: (event: string, data?: Record<string, unknown>) => void;
   private readonly rpcIds: RpcIdGuard | null;
+  private readonly clockMarginSecs: number;
+  private readonly sendGate: () => string | null;
   /** Legacy attempts (no stored height): H0, the confirmed block height at their first sight in this process. */
   private readonly legacyH0 = new Map<string, number>();
 
@@ -105,6 +120,16 @@ export class SolanaSettlementAdapter implements SettlementAdapter {
     this.pda = pdas(this.programId);
     this.rpcIds = options.rpcIds ?? null;
     this.rpcIds?.watch(this.chain);
+    const margin = options.clockMarginSecs ?? CLOCK_MARGINS[this.chain]?.secs;
+    if (margin === undefined || !Number.isSafeInteger(margin) || margin < 1) throw new RangeError(`clockMarginSecs must be a whole number >= 1, got ${margin}`);
+    this.clockMarginSecs = margin;
+    this.sendGate = options.sendGate ?? (() => null);
+  }
+
+  /** Why nothing may be sent now (untrusted RPC, unknown program), or null. */
+  private pausedReason(): string | null {
+    if (this.rpcIds?.paused(this.chain)) return "rpc_untrusted: the RPC answered wrong signatures, until the service restarts";
+    return this.sendGate();
   }
 
   /** Checks the cluster is devnet and the operator is the program's settlement operator. */
@@ -150,7 +175,11 @@ export class SolanaSettlementAdapter implements SettlementAdapter {
     if (status) {
       if (status.err !== null) {
         this.legacyH0.delete(signature);
-        return { state: "failed", reason: `landed with an error: ${JSON.stringify(status.err)}` };
+        const reason = `landed with an error: ${JSON.stringify(status.err)}`;
+        // Its deadline had passed (6062) or it had none (6061): no new send can do better (E4a3g).
+        const mapped = mapTransactionError(status.err, []);
+        const final = mapped !== "already_settled" && (mapped.kind === "expired_on_chain" || mapped.kind === "engine_bug") ? mapped : undefined;
+        return final ? { state: "failed", reason, final } : { state: "failed", reason };
       }
       if (status.confirmationStatus === "confirmed" || status.confirmationStatus === "finalized") {
         this.legacyH0.delete(signature);
@@ -193,7 +222,7 @@ export class SolanaSettlementAdapter implements SettlementAdapter {
    * (the next read decides). An answer with another signature is counted.
    */
   private async rebroadcast(signature: string, signed: Uint8Array): Promise<void> {
-    if (this.rpcIds?.paused(this.chain)) return;
+    if (this.pausedReason() !== null) return;
     const answer = await this.rpc.sendRaw(signed).catch(() => null);
     if (answer !== null && answer !== signature) this.rpcIds?.record(this.chain, signature, answer);
   }
@@ -210,9 +239,8 @@ export class SolanaSettlementAdapter implements SettlementAdapter {
     }
 
     // 2. Build, sign, simulate. Nothing is signed while this chain's sends are paused.
-    if (this.rpcIds?.paused(this.chain)) {
-      throw new SettlementFailure("transient", `${this.chain}: settlement sends are paused (rpc_untrusted: the RPC answered wrong signatures) until the service restarts`);
-    }
+    const paused = this.pausedReason();
+    if (paused !== null) throw new SettlementFailure("transient", `${this.chain}: settlement sends are paused (${paused})`);
     const tx = await this.buildSettle(match, matchId, record);
     const sim = await this.rpcCall(() => this.rpc.simulate(tx.transaction));
     if (sim.err) {
@@ -319,11 +347,18 @@ export class SolanaSettlementAdapter implements SettlementAdapter {
       if (a.address && a.address !== pubkey.toBase58()) throw new Error(`settle: ${a.name} must be ${a.address}`);
       return { pubkey, isSigner: a.signer === true, isWritable: a.writable === true };
     });
+    let deadline: bigint;
+    try {
+      deadline = settleDeadline(match.expiresAt, this.clockMarginSecs);
+    } catch (e) {
+      // Never sent: the program would refuse it (ZeroDeadline), and it means a bad match or margin.
+      throw new SettlementFailure("engine_bug", `engine_bug: no valid settle deadline: ${errorText(e)}`);
+    }
     let data: Uint8Array;
     try {
       data = concat([
         Uint8Array.from(SETTLE.discriminator),
-        encodeFields(SETTLE.args, { match_id: matchId, asset_amount: match.quantity, payment_amount: match.paymentAmount }),
+        encodeFields(SETTLE.args, { match_id: matchId, asset_amount: match.quantity, payment_amount: match.paymentAmount, deadline }),
       ]);
     } catch (e) {
       throw new SettlementFailure("precondition", `settle arguments out of range: ${errorText(e)}`);

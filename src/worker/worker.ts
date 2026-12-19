@@ -60,6 +60,11 @@ export { scrubUrls };
  * (warn); past `maxAttempts` polls, `landing_slot_unresolved` (error), every poll, until
  * the slot is read (E4a3b; docs/decisions.md).
  *
+ * A chain refusal of the settle deadline is final (E4a3g): `expired_on_chain` (the match
+ * expired on-chain: fault `expired`) or `engine_bug` (no valid deadline: fault `none`,
+ * logged `settlement_engine_bug`), whether the simulation refused it or an attempt landed
+ * with it; it is never retried.
+ *
  * A failure goes to `failMatch` (OrderService.failMatch) with a fault: `expired`; the
  * side(s) whose delegation or balance does not cover the match (`seller`, `buyer`,
  * `both`; for a chain refusal about delegation or funds, both legs are re-checked to
@@ -187,6 +192,8 @@ export type ErrorClass =
   | "account"
   | "operator_funds"
   | "precondition"
+  | "expired_on_chain"
+  | "engine_bug"
   | "expired"
   | "coverage"
   | "passkey_removed"
@@ -353,6 +360,12 @@ export class SettlementWorker {
             }
             return "pending";
           }
+          if (st.final) {
+            // Landed and refused for good (E4a3g): its deadline had passed, or it had none.
+            const failedHash = previous.txHash;
+            previous = null;
+            return this.failFinal(match, attempts, st.final, failedHash);
+          }
           this.trace(match, attempts, "not_landed", { txHash: previous.txHash, reason: scrubUrls(st.reason) });
           previous = null;
         }
@@ -425,6 +438,11 @@ export class SettlementWorker {
           // the record decides. Unknown (RPC down): retry rather than fail a settled match.
           const settledBy = await adapter.findSettlement(match).catch(() => undefined);
           if (settledBy) return this.confirm(match, attempts, settledBy, true);
+          if (settledBy === null && (failure.kind === "expired_on_chain" || failure.kind === "engine_bug")) {
+            const failedHash = previous?.txHash ?? null;
+            previous = null;
+            return this.failFinal(match, attempts, failure, failedHash);
+          }
           if (settledBy === null) {
             // A refusal about delegation, allowance or funds: find the side at fault on-chain.
             // Solana: DelegateNotSet (6025), InsufficientDelegation (6026), or a token transfer
@@ -548,6 +566,7 @@ export class SettlementWorker {
         const st = await adapter.attemptState(match, previous);
         if (st.state === "landed") return this.confirm(match, attempts, st.txHash, false);
         if (st.state === "pending") unresolved = `attempt ${attempts} (${previous.txHash}) may still land: ${st.reason}`;
+        if (st.state === "failed" && st.final) return this.failFinal(match, attempts, st.final, previous.txHash);
       }
     } catch (e) {
       unresolved = `chain unreachable (${e instanceof Error ? e.message : String(e)})`;
@@ -655,6 +674,27 @@ export class SettlementWorker {
         : "settled on-chain, landing slot unknown: the match stays unsettled and is read again on the next poll",
     });
     return "deferred";
+  }
+
+  /**
+   * E4a3g: the chain refused the match's settlement for good. `expired_on_chain` (its
+   * on-chain deadline had passed): fault `expired`, as for an expiry seen off-chain.
+   * `engine_bug` (no valid deadline was sent): fault `none`, and one error line
+   * (`settlement_engine_bug`) so it is investigated. Neither is retried.
+   */
+  private async failFinal(match: Match, attempts: number, failure: SettlementFailure, txHash: string | null): Promise<WorkerResult> {
+    if (failure.kind === "engine_bug") {
+      this.o.log?.("settlement_engine_bug", {
+        level: "error",
+        matchId: match.id,
+        chain: match.chain,
+        chainId: CHAINS[match.chain].caip2,
+        txHash,
+        error: scrubUrls(failure.message),
+        notice: "the chain refused a settlement the engine must never build (no valid deadline): the match fails, nothing is retried",
+      });
+    }
+    return this.fail(match, attempts, failure.message, failure.kind === "expired_on_chain" ? "expired" : "none", failure.kind, txHash);
   }
 
   private async fail(

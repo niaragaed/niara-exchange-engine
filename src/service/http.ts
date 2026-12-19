@@ -6,6 +6,7 @@ import type { RpcIdHealth } from "../adapters/rpc-id-guard.ts";
 import { isSolanaAddress } from "../intents/validate.ts";
 import { WALLET_ORIGIN } from "../intents/webauthn.ts";
 import type { ProgramHealth } from "../solana/niara-wallet-program.ts";
+import type { ExchangeProgramHealth } from "../solana/niara-exchange-program.ts";
 import { ClosedError } from "./in-flight.ts";
 import type { OrderService, Reply } from "./order-service.ts";
 import { NO_CLIENT_IP, RateLimiter } from "./rate-limit.ts";
@@ -30,7 +31,10 @@ import { deployedCommit } from "./version.ts";
  *                                                    niaraWalletProgram: present only while the deployed niara_wallet
  *                                                    program is not a known build; settlementRpc: while the worker
  *                                                    runs, per chain the RPC's wrong transaction ids and whether
- *                                                    sends are paused (E4a3e); status unchanged)
+ *                                                    sends are paused (E4a3e); niaraExchangeProgram: once
+ *                                                    checked, the live niara_exchange build (label, whether it
+ *                                                    enforces the settle deadline) and whether Solana sends are
+ *                                                    paused (E4a3g); status unchanged)
  *
  * Bodies above `maxBodyBytes` are refused with 413 before they are parsed.
  *
@@ -76,6 +80,12 @@ export interface EdgeOptions {
    * changing `status`. Absent or empty: no field.
    */
   settlementRpc?: () => Partial<Record<string, RpcIdHealth>>;
+  /**
+   * The niara_exchange program guard (src/solana/niara-exchange-program.ts): shown as
+   * `niaraExchangeProgram` once checked (which build is live, known or not), never
+   * changing `status`. Absent (or null): no field.
+   */
+  exchangeProgram?: () => ExchangeProgramHealth | null;
   /**
    * Limits of `POST /v1/wallets/:wallet/passkeys/recheck` (defaults: 6 per minute per
    * wallet, 30 per minute per client IP). The IP key and clock default to `rateLimit`'s.
@@ -170,6 +180,7 @@ export function createApp(service: OrderService, options: EdgeOptions & { maxBod
       notice: TESTNET_NOTICE,
       ...programField(options),
       ...settlementRpcField(options),
+      ...exchangeProgramField(options),
     }),
   );
 
@@ -242,6 +253,12 @@ function programField(options: EdgeOptions): { niaraWalletProgram?: ProgramHealt
   return field === null ? {} : { niaraWalletProgram: field };
 }
 
+/** `{ niaraExchangeProgram }` once the guard has checked, else nothing. */
+function exchangeProgramField(options: EdgeOptions): { niaraExchangeProgram?: ExchangeProgramHealth } {
+  const field = options.exchangeProgram?.() ?? null;
+  return field === null ? {} : { niaraExchangeProgram: field };
+}
+
 /** `{ settlementRpc }` once the worker's adapters watch a chain, else nothing. */
 function settlementRpcField(options: EdgeOptions): { settlementRpc?: Partial<Record<string, RpcIdHealth>> } {
   const field = options.settlementRpc?.() ?? {};
@@ -259,6 +276,7 @@ export function createStandbyApp(options: EdgeOptions): Hono {
       notice: TESTNET_NOTICE,
       detail: "waiting for the previous instance to stop and release the single-instance lock; not serving yet",
       ...programField(options),
+      ...exchangeProgramField(options),
     }),
   );
   app.all("*", (c) => {

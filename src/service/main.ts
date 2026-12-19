@@ -10,6 +10,7 @@ import { solanaCoverageChecker, splDelegationReader, type DelegationReader } fro
 import { niaraAllowanceReader, type AllowanceReader } from "../solana/allowance.ts";
 import { niaraWalletDirectory } from "../solana/niara-wallet.ts";
 import { NiaraWalletProgramGuard, checkNiaraWalletProgram } from "../solana/niara-wallet-program.ts";
+import { NiaraExchangeProgramGuard, checkNiaraExchangeProgram } from "../solana/niara-exchange-program.ts";
 import { webauthnOrigins } from "../intents/webauthn.ts";
 import { PROGRAM_ID } from "../solana/idl.ts";
 import { connectDevnet } from "../solana/rpc.ts";
@@ -126,6 +127,15 @@ async function main(): Promise<void> {
   const programGuard = new NiaraWalletProgramGuard({ check: () => checkNiaraWalletProgram(solana), log });
   await programGuard.run();
   programGuard.start(config.niaraWalletProgramCheckSecs * 1000);
+  // The deployed niara_exchange program against its known builds (E4a3g): once now, then
+  // every NIARA_EXCHANGE_PROGRAM_CHECK_SECS. While it is unknown or unreadable, nothing is
+  // signed or broadcast on Solana (settlement_paused, unknown_program); /health always
+  // shows which build is live (the 2026-11-14 one ignores the settle deadline, E4p's enforces it).
+  const exchangeGuard = new NiaraExchangeProgramGuard({ check: () => checkNiaraExchangeProgram(solana), log });
+  await exchangeGuard.run();
+  exchangeGuard.start(config.niaraExchangeProgramCheckSecs * 1000);
+  // Per chain, why nothing may be sent there now (null: sends allowed), besides an untrusted RPC.
+  const sendGates: Partial<Record<ChainId, () => string | null>> = { "solana-devnet": () => exchangeGuard.pausedReason() };
 
   // Niara Wallet devices, for passkey-signed orders (docs/webauthn-intent-spec.md).
   const niaraWallets = niaraWalletDirectory(solana, { ttlMs: config.niaraWalletCacheSecs * 1000, nowMs: Date.now });
@@ -197,6 +207,7 @@ async function main(): Promise<void> {
     log,
     programHealth: () => programGuard.health(),
     settlementRpc: () => rpcIds.health(),
+    exchangeProgram: () => exchangeGuard.health(),
   };
   // Listen at once, in standby (health "standby", API 503) until the service has the
   // single-instance lock and has rebuilt its books; then the real API takes over.
@@ -217,6 +228,7 @@ async function main(): Promise<void> {
     stopTimers: () => {
       for (const t of timers) clearInterval(t);
       programGuard.stop();
+      exchangeGuard.stop();
     },
     db,
     boundMs: config.shutdownDrainSecs * 1000,
@@ -298,7 +310,14 @@ async function main(): Promise<void> {
   // Settlement worker: in this process, so the advisory lock makes it the only one.
   if (solanaOperator) {
     const adapters: Partial<Record<ChainId, SettlementAdapter>> = {
-      "solana-devnet": await SolanaSettlementAdapter.create({ rpc: solana, operator: solanaOperator, log, rpcIds }),
+      "solana-devnet": await SolanaSettlementAdapter.create({
+        rpc: solana,
+        operator: solanaOperator,
+        log,
+        rpcIds,
+        clockMarginSecs: config.clockMarginSecs["solana-devnet"]!,
+        sendGate: () => exchangeGuard.pausedReason(),
+      }),
     };
     log("worker_starting", { chain: "solana-devnet", operator: solanaOperator.publicKey.toBase58() });
     if (evmOperator) {
@@ -326,7 +345,7 @@ async function main(): Promise<void> {
       failMatch: (failed) => service.failMatch(failed),
       onSettled: (match, txHash) => service.recordSettled(match, txHash),
       rpcHosts,
-      sendsPaused: (chain) => rpcIds.paused(chain),
+      sendsPaused: (chain) => rpcIds.paused(chain) || (sendGates[chain]?.() ?? null) !== null,
       clock: () => Math.floor(Date.now() / 1000),
       sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
       maxAttempts: config.workerMaxAttempts,

@@ -1,9 +1,12 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { PublicKey } from "@solana/web3.js";
+import type { PublicKey } from "@solana/web3.js";
 import { scrubUrls } from "../net/url-secrets.ts";
 import { NIARA_WALLET_PROGRAM_ID } from "./niara-wallet.ts";
+import { readProgramArea } from "./program-data.ts";
 import type { SolanaRpc } from "./rpc.ts";
+
+export { BPF_LOADER_UPGRADEABLE, PROGRAM_DATA_HEADER } from "./program-data.ts";
 
 /**
  * Which niara_wallet program is deployed (E4a3b). TESTNET ONLY. Mirrors Niara Wallet's
@@ -23,10 +26,6 @@ import type { SolanaRpc } from "./rpc.ts";
  * a layout they do not know (503, never a guess). Nothing here is ever "known" without a
  * hash match.
  */
-
-/** Header of an upgradeable loader ProgramData account: u32 tag 3, u64 slot, Option<Pubkey>. */
-export const PROGRAM_DATA_HEADER = 45;
-export const BPF_LOADER_UPGRADEABLE = new PublicKey("BPFLoaderUpgradeab1e11111111111111111111111");
 
 export interface KnownProgram {
   /** The build's label, as the wallet records it (e.g. w7j-2026-12-16). */
@@ -71,8 +70,6 @@ export function classifyProgram(elf: Uint8Array, known: readonly KnownProgram[] 
   return match ? { status: "known", label: match.id, ...d } : { status: "unknown", ...d };
 }
 
-const u32 = (b: Uint8Array, at: number) => new DataView(b.buffer, b.byteOffset, b.byteLength).getUint32(at, true);
-
 /**
  * Reads the deployed program (2 RPC calls; the ProgramData is about 650 KB) and classifies
  * it. Never rejects: any failure, including a timeout after `timeoutMs`, is `unreadable`.
@@ -81,33 +78,8 @@ export async function checkNiaraWalletProgram(
   rpc: Pick<SolanaRpc, "getAccounts">,
   options: { programId?: PublicKey; known?: readonly KnownProgram[]; timeoutMs?: number } = {},
 ): Promise<ProgramCheck> {
-  const programId = options.programId ?? NIARA_WALLET_PROGRAM_ID;
-  const read = async (): Promise<ProgramCheck> => {
-    const [program] = await rpc.getAccounts([programId]);
-    // Upgradeable loader `Program` account: u32 tag 2, then the ProgramData address.
-    if (!program) return { status: "unreadable", error: "the niara_wallet program account was not found" };
-    if (!program.owner.equals(BPF_LOADER_UPGRADEABLE) || program.data.length < 36 || u32(program.data, 0) !== 2) {
-      return { status: "unreadable", error: "the niara_wallet program account is not an upgradeable loader Program" };
-    }
-    const programData = new PublicKey(program.data.subarray(4, 36));
-    const [data] = await rpc.getAccounts([programData]);
-    if (!data || !data.owner.equals(BPF_LOADER_UPGRADEABLE) || data.data.length <= PROGRAM_DATA_HEADER || u32(data.data, 0) !== 3) {
-      return { status: "unreadable", error: "the niara_wallet ProgramData account was not found or is not a ProgramData account" };
-    }
-    return classifyProgram(data.data.subarray(PROGRAM_DATA_HEADER), options.known);
-  };
-  const timeoutMs = options.timeoutMs ?? 15_000;
-  let timer: NodeJS.Timeout | undefined;
-  const timeout = new Promise<ProgramCheck>((resolve) => {
-    timer = setTimeout(() => resolve({ status: "unreadable", error: `no answer within ${timeoutMs} ms` }), timeoutMs);
-  });
-  try {
-    return await Promise.race([read(), timeout]);
-  } catch (e) {
-    return { status: "unreadable", error: scrubUrls(e instanceof Error ? e.message : String(e)) };
-  } finally {
-    clearTimeout(timer);
-  }
+  const read = await readProgramArea(rpc, options.programId ?? NIARA_WALLET_PROGRAM_ID, "niara_wallet", options.timeoutMs);
+  return read.ok ? classifyProgram(read.area, options.known) : { status: "unreadable", error: read.error };
 }
 
 /** What /health shows while the program is not a known build (null when it is). */

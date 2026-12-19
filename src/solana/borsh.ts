@@ -10,6 +10,8 @@ import { idlTypeDef, type IdlField, type IdlType } from "./idl.ts";
 export type BorshValue = bigint | number | boolean | string | PublicKey | Uint8Array | BorshValue[] | { [k: string]: BorshValue };
 
 const U64_MAX = (1n << 64n) - 1n;
+const I64_MIN = -(1n << 63n);
+const I64_MAX = (1n << 63n) - 1n;
 
 export function encodeFields(fields: readonly IdlField[], values: Record<string, BorshValue>): Uint8Array {
   const parts: Uint8Array[] = [];
@@ -41,6 +43,8 @@ function encode(type: IdlType, value: BorshValue, path: string): Uint8Array {
       }
       case "i64": {
         if (typeof value !== "bigint") throw new TypeError(`${path} must be a bigint`);
+        // setBigInt64 would wrap a value outside i64 silently.
+        if (value < I64_MIN || value > I64_MAX) throw new RangeError(`${path} out of i64 range`);
         const out = new Uint8Array(8);
         new DataView(out.buffer).setBigInt64(0, value, true);
         return out;
