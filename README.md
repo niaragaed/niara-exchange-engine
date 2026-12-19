@@ -22,7 +22,19 @@ on-chain. This is not a decentralized exchange.
 npm ci --ignore-scripts
 npm run typecheck
 npm test
+scripts/check-vendored.sh    # before every vendoring and every deploy
 ```
+
+The test suite reads nothing outside this repository. Artifacts vendored from the
+sibling repositories (the niara_exchange IDL and builds, the NiaraSettlement ABI and
+runtime code, the other contract ABIs, the niara_wallet IDL and build) are checked
+against the hash and source commit recorded in `vendored.json`
+(`test/vendored.test.ts`). `scripts/check-vendored.sh` compares them with the sibling
+repositories themselves, read only (paths: `NIARA_EXCHANGE_SOLANA_DIR`,
+`NIARA_CONTRACTS_DIR`, `NIARA_WALLET_DIR`, `NIARA_LOGS_DIR`). It prints `MATCH`,
+`MISMATCH` or `ABSENT` per artifact with the recorded commit and the sibling's
+`HEAD`, and exits non-zero unless all match. Run it before vendoring anything new
+(then update `vendored.json`) and before every deploy.
 
 See `CLAUDE.md` for the repo rules and `docs/decisions.md` for the design
 decisions made on top of the spec. What must happen before any mainnet use is in

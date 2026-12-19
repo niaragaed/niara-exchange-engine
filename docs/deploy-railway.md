@@ -453,6 +453,10 @@ wait, for example a local `npm start` against the same database.
    - Stop any local instance that uses the same database.
    - Confirm every migration in the README table is applied. The service refuses to
      start with `SchemaNotReadyError` otherwise.
+   - Run `scripts/check-vendored.sh`; its last line must be `all <n> vendored artifacts match`: the
+     IDL, the ABIs, the runtime code and the program builds this build carries are the
+     ones their repositories have. A `MISMATCH` or `ABSENT` stops the deploy until it
+     is explained.
    - **E4a3e:** apply `supabase/migrations/20261217120000_settlement_attempts.sql` in
      production BEFORE `git push origin main:production`. The build that carries it
      refuses to start without the migration. The build running before it (71e3cfb) keeps
@@ -605,7 +609,8 @@ Solana keeps settling throughout.
 1. The migrations are applied (before the window). The build refuses to start otherwise
    (`SchemaNotReadyError`).
 2. Keep `EVM_SETTLEMENT_CHAINS` empty and the Base Sepolia row null.
-3. `git push origin main:production`.
+3. `scripts/check-vendored.sh` matches every artifact (section 7, step 1).
+4. `git push origin main:production`.
 
 At start the service cancels nothing on Base Sepolia: a frozen chain (row null) admits,
 pairs and cancels nothing. Solana serves and settles as before.

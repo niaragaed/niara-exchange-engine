@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { hex } from "@scure/base";
 import { Keypair, PublicKey } from "@solana/web3.js";
@@ -23,13 +22,9 @@ import { SettlementFailure, isTransientRpcError, mapTransactionError } from "../
 import { assertDevnet } from "../../src/solana/rpc.ts";
 import { configData, listingData, mintData, mockRpc, tokenAccountData } from "./mock-rpc.ts";
 
-const SOLANA_REPO_IDL = join(homedir(), "niara-exchange-solana", "target", "idl", "niara_exchange.json");
-
+// The vendored IDL against niara-exchange-solana's build: scripts/check-vendored.sh (this
+// suite reads no other repository; vendored.json records the hash and source commit).
 describe("vendored IDL", () => {
-  it.skipIf(!existsSync(SOLANA_REPO_IDL))("equals the Solana repo's build", () => {
-    expect(readFileSync(IDL_PATH, "utf8")).toBe(readFileSync(SOLANA_REPO_IDL, "utf8"));
-  });
-
   it("is the E4p build's IDL (845946a), byte for byte: sha256 d0db7848...", () => {
     expect(createHash("sha256").update(readFileSync(IDL_PATH)).digest("hex")).toBe("d0db7848907934086e046f893171e083ee4170340b716f2b8ab87e1c506e6f7e");
   });

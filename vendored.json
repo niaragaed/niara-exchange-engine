@@ -1,0 +1,144 @@
+{
+  "note": "TESTNET ONLY. Every artifact vendored from another repository, with the hash it must have and the source it was taken from (repository, path, commit). The test suite checks each artifact in this repository against this record only (test/vendored.test.ts) and never reads another repository. scripts/check-vendored.sh compares the artifacts with the sibling repositories themselves; run it before every vendoring and every deploy (README, docs/deploy-railway.md).",
+  "repos": {
+    "niara-exchange-solana": { "env": "NIARA_EXCHANGE_SOLANA_DIR", "default": "~/niara-exchange-solana" },
+    "niara-contracts": { "env": "NIARA_CONTRACTS_DIR", "default": "/mnt/c/Users/henri/niara-contracts" },
+    "niara-wallet": { "env": "NIARA_WALLET_DIR", "default": "~/niara-wallet" },
+    "niara-logs": { "env": "NIARA_LOGS_DIR", "default": "~/niara-logs" }
+  },
+  "artifacts": [
+    {
+      "id": "niara-exchange-idl",
+      "kind": "file",
+      "vendored": "src/solana/idl/niara_exchange.json",
+      "sha256": "d0db7848907934086e046f893171e083ee4170340b716f2b8ab87e1c506e6f7e",
+      "source": {
+        "repo": "niara-exchange-solana",
+        "path": "target/idl/niara_exchange.json",
+        "commit": "961280c",
+        "note": "anchor build output of the E4p program (program source 845946a; later commits change no program source), byte for byte"
+      }
+    },
+    {
+      "id": "niara-settlement-abi",
+      "kind": "abi",
+      "vendored": "src/evm/abi/NiaraSettlement.ts",
+      "export": "NIARA_SETTLEMENT_ABI",
+      "sha256": "b4e136ead04615ab094c22fadf0dfa52b9ef3bf19706ff94593e3f748db5b354",
+      "source": {
+        "repo": "niara-contracts",
+        "path": "out/NiaraSettlement.sol/NiaraSettlement.json",
+        "commit": "477b109",
+        "note": "forge build output (file sha256 c24567127a79cf34978564aac0d101653b79b60bb320fb3b5384d31a6d9d9011, solc 0.8.24); the hash is of its abi as JSON.stringify(abi, null, 2)"
+      }
+    },
+    {
+      "id": "niara-settlement-runtime-base-sepolia",
+      "kind": "runtime-code",
+      "vendored": "test/evm/fixtures/niara-settlement-477b109-base-sepolia.hex",
+      "sha256": "7ebdc23af76d5616870b88eb8c613ae7534a428fe2d99825baa924ab5907e7c0",
+      "immutable": "0x883081A2f4D1860aa92f03Cb3FE0f0aDcEc0C58f",
+      "source": {
+        "repo": "niara-contracts",
+        "path": "out/NiaraSettlement.sol/NiaraSettlement.json",
+        "commit": "477b109",
+        "note": "deployedBytecode with its one immutable (listingRegistry) filled in at its five references: the code deployed on Base Sepolia (keccak256 0x126ff652...a241, src/evm/settlement-code-hashes.json)"
+      }
+    },
+    {
+      "id": "listing-registry-abi",
+      "kind": "abi",
+      "vendored": "src/evm/abi/ListingRegistry.ts",
+      "export": "LISTING_REGISTRY_ABI",
+      "sha256": "594afb84cc9cbd716e9d9b842bee0121ee66f052cfb00bcc5374afd47b5c73b7",
+      "source": {
+        "repo": "niara-contracts",
+        "path": "out/ListingRegistry.sol/ListingRegistry.json",
+        "commit": "ffbfa68",
+        "note": "forge build output; the hash is of its abi as JSON.stringify(abi, null, 2)"
+      }
+    },
+    {
+      "id": "cashback-distributor-abi",
+      "kind": "abi",
+      "vendored": "src/evm/abi/CashbackDistributor.ts",
+      "export": "CASHBACK_DISTRIBUTOR_ABI",
+      "sha256": "305653dbda9f91d02fcd6d810ece9e8e6c6e7a2c342806a08046e0ca41622add",
+      "source": {
+        "repo": "niara-contracts",
+        "path": "out/CashbackDistributor.sol/CashbackDistributor.json",
+        "commit": "ffbfa68",
+        "note": "forge build output; the hash is of its abi as JSON.stringify(abi, null, 2)"
+      }
+    },
+    {
+      "id": "native-asset-token-abi",
+      "kind": "abi",
+      "vendored": "src/evm/abi/NativeAssetToken.ts",
+      "export": "NATIVE_ASSET_TOKEN_ABI",
+      "sha256": "7147b39bf87cef533b62e4cc67d9fc19d2909ed9c41613f43bf6b1587b30cfdf",
+      "source": {
+        "repo": "niara-contracts",
+        "path": "out/NativeAssetToken.sol/NativeAssetToken.json",
+        "commit": "ffbfa68",
+        "note": "forge build output; the hash is of its abi as JSON.stringify(abi, null, 2)"
+      }
+    },
+    {
+      "id": "niara-exchange-program-2026-11-14",
+      "kind": "exchange-program",
+      "vendored": "src/solana/niara-exchange-programs.json",
+      "entry": "2026-11-14-deadline-ignored",
+      "sha256": "a2423edf39b497afac616b87f223c568ef2048b10783600413f244577ad892b2",
+      "size": 759704,
+      "source": {
+        "repo": "niara-logs",
+        "path": "e4p/deployed-2026-12-18.so",
+        "commit": "00d8393",
+        "note": "not a repository: the binary dumped from devnet on 2026-12-18 (upgraded 2026-11-14, slot 522155572), built by niara-exchange-solana scripts/build.sh at 00d8393; its last bytes are zeros"
+      }
+    },
+    {
+      "id": "niara-exchange-program-e4p",
+      "kind": "exchange-program",
+      "vendored": "src/solana/niara-exchange-programs.json",
+      "entry": "e4p-845946a-deadline-enforced",
+      "sha256": "d97bbdf9f9b1a35fe70ddf636d53ba05c175df03034a3c9267a9ec96f58333a1",
+      "size": 765048,
+      "source": {
+        "repo": "niara-exchange-solana",
+        "path": "target/deploy/niara_exchange.so",
+        "commit": "845946a",
+        "note": "the E4p build, rebuilt twice to the same hash (niara-exchange-solana docs/devnet-deploy.md 'The new binary')"
+      }
+    },
+    {
+      "id": "niara-wallet-program-w7j",
+      "kind": "wallet-program",
+      "vendored": "src/solana/niara-wallet-programs.json",
+      "entry": "w7j-2026-12-16",
+      "sha256": "e74be95ab834bcfe9422a38f624198b1bac13480ddd272e081e5c2d97e3345ee",
+      "size": 648249,
+      "source": {
+        "repo": "niara-wallet",
+        "path": "target/deploy/niara_wallet.so",
+        "commit": "4a8dc50",
+        "registry": "app/src/lib/program-binaries.json",
+        "registryCommit": "9e58630",
+        "note": "hashed as the wallet's scripts/record-program-binary.ts records builds: trailing zero padding trimmed, then sha256"
+      }
+    },
+    {
+      "id": "niara-wallet-idl",
+      "kind": "git-file",
+      "vendored": "src/solana/idl/niara_wallet.json",
+      "sha256": "acbbd894f5f38660329ad2a5b7bc0104edaecfbf7d37df7a13f8a3bf72c835af",
+      "source": {
+        "repo": "niara-wallet",
+        "path": "client/idl/niara_wallet.json",
+        "commit": "4a8dc50",
+        "note": "the file at that commit (git show), byte for byte"
+      }
+    }
+  ]
+}

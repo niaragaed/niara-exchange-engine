@@ -1,7 +1,4 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
 import { Keypair, PublicKey } from "@solana/web3.js";
 import { describe, expect, it } from "vitest";
 import { createStandbyApp } from "../../src/service/http.ts";
@@ -20,13 +17,8 @@ import { mockRpc, type MockRpc } from "./mock-rpc.ts";
 /**
  * The niara_exchange program guard (E4a3g): the first `size` bytes of the deployed
  * program area, hashed, against the vendored builds, the rest all zeros. A mocked RPC;
- * the "ELF" bytes are test data, except in the sibling checks, which read the real
- * binaries (the dumped 2026-11-14 one in ~/niara-logs/e4p, the E4p build in
- * niara-exchange-solana) when they are on this machine. Nothing touches a network.
+ * the "ELF" bytes are test data. Nothing touches a network or another repository.
  */
-
-const OLD_DUMP = join(homedir(), "niara-logs", "e4p", "deployed-2026-12-18.so");
-const NEW_BUILD = join(homedir(), "niara-exchange-solana", "target", "deploy", "niara_exchange.so");
 
 const u32le = (n: number) => {
   const b = new Uint8Array(4);
@@ -71,28 +63,9 @@ describe("vendored niara_exchange builds", () => {
     ]);
   });
 
-  it.skipIf(!existsSync(OLD_DUMP))("the dumped devnet binary is the old build, as deployed (exactly its size) and after any zero padding", () => {
-    const elf = new Uint8Array(readFileSync(OLD_DUMP));
-    expect(elf.length).toBe(759704);
-    // Its own last bytes are zeros: trimming trailing zeros would not find it.
-    expect(elf.at(-1)).toBe(0);
-    expect(classifyExchangeProgram(elf, 1n)).toMatchObject({ status: "known", label: "2026-11-14-deadline-ignored", enforcesDeadline: false });
-    expect(classifyExchangeProgram(padded(elf, 10240), 1n)).toMatchObject({ status: "known", enforcesDeadline: false });
-  });
-
-  it.skipIf(!existsSync(NEW_BUILD))("the E4p build is the new build in the program area as the documented upgrade leaves it (769 944 bytes after the 10 240-byte extension)", () => {
-    const elf = new Uint8Array(readFileSync(NEW_BUILD));
-    expect(elf.length).toBe(765048);
-    const area = padded(elf, 769944 - elf.length);
-    expect(classifyExchangeProgram(area, 2n)).toMatchObject({ status: "known", label: "e4p-845946a-deadline-enforced", enforcesDeadline: true, slot: "2" });
-    // One flipped byte in the code, or a non-zero byte in the padding: unknown.
-    const flipped = Uint8Array.from(area);
-    flipped[1000] = flipped[1000]! ^ 1;
-    expect(classifyExchangeProgram(flipped, 2n).status).toBe("unknown");
-    const tail = Uint8Array.from(area);
-    tail[area.length - 1] = 1;
-    expect(classifyExchangeProgram(tail, 2n).status).toBe("unknown");
-  });
+  // The real binaries (the 2026-11-14 devnet dump, the E4p build) against these entries:
+  // vendored.json (test/vendored.test.ts) and scripts/check-vendored.sh, which also runs
+  // this guard's classification on them as deployed and zero-padded.
 });
 
 describe("classifyExchangeProgram", () => {

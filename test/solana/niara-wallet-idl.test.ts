@@ -1,7 +1,5 @@
-import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { PublicKey } from "@solana/web3.js";
 import fc from "fast-check";
@@ -186,12 +184,8 @@ const disc = (kind: string, name: string) => [...createHash("sha256").update(`${
 // --- The IDL at 4a8dc50 ---
 
 describe("niara_wallet IDL (niara-wallet 4a8dc50)", () => {
-  const repo = join(homedir(), "niara-wallet");
-
-  it.skipIf(!existsSync(join(repo, ".git")))("the vendored copy is that commit's client/idl/niara_wallet.json", () => {
-    const upstream = execFileSync("git", ["-C", repo, "show", "4a8dc50:client/idl/niara_wallet.json"], { encoding: "utf8" });
-    expect(readFileSync(IDL_PATH, "utf8")).toBe(upstream);
-  });
+  // The vendored copy against that commit's client/idl/niara_wallet.json: vendored.json
+  // (test/vendored.test.ts) and scripts/check-vendored.sh (git show in the wallet repo).
 
   it("is the devnet program, and its Wallet discriminator is the decoder's", () => {
     expect(IDL.address).toBe(NIARA_WALLET_PROGRAM_ID.toBase58());

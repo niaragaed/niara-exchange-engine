@@ -451,6 +451,27 @@ the teardown loudly, and the stalled operation can still write nothing.
 its test's timeout. `src/service/main.ts` does not call `close` yet: production
 shutdown is unchanged.
 
+**Hermetic tests, explicit sibling checks (E4a3h).** No test reads another
+repository's working tree, the home directory or a `/mnt` path, or runs a
+subprocess (`test/vendored.test.ts` scans `test/`). The checks that did are now
+these:
+- the niara_exchange IDL against `~/niara-exchange-solana` (`codec.test.ts`);
+- the NiaraSettlement ABI and its runtime-code fixture against niara-contracts'
+  build output (`evm-adapter.test.ts`, `settlement-code.test.ts`). Both used to
+  return early when the repository was absent;
+- the two niara_exchange binaries (`niara-exchange-program.test.ts`);
+- the niara_wallet build and registry (`niara-wallet-program.test.ts`);
+- the niara_wallet IDL through `git show` (`niara-wallet-idl.test.ts`).
+
+Each artifact is compared with the hash and source commit recorded in
+`vendored.json`. The comparison with the sibling repositories moved to
+`scripts/check-vendored.sh` (read only, paths from `NIARA_*_DIR`). It also runs the
+exchange program guard's classification on both real binaries, as deployed and
+zero-padded. It runs before every vendoring and every deploy
+(`docs/deploy-railway.md` §7). A skipped test used to pass silently on a machine
+without the siblings; now the suite means the same everywhere, and a missing sibling
+is an explicit `ABSENT`.
+
 ## Solana devnet settlement (`src/solana`, `src/adapters`, `src/worker`)
 
 - **The deployed niara_wallet program is checked (E4a3b).** As Niara Wallet

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { getAddress, keccak256, type Address, type Hex } from "viem";
 import { KNOWN_SETTLEMENT_CODE, SettlementCodeGuard, classifySettlementCode, type KnownSettlementCode } from "../../src/evm/settlement-code.ts";
@@ -50,17 +50,9 @@ describe("vendored settlement code hashes", () => {
     expect(keccak256(BASE_SEPOLIA_CODE)).toBe(BASE_SEPOLIA_HASH);
   });
 
-  it("the fixture is niara-contracts' build output at 477b109 with the registry immutable (when that repository is on this machine)", () => {
-    const out = "/mnt/c/Users/henri/niara-contracts/out/NiaraSettlement.sol/NiaraSettlement.json";
-    if (!existsSync(out)) return; // the build output is not part of this repository
-    const built = JSON.parse(readFileSync(out, "utf8")) as { deployedBytecode: { object: string; immutableReferences: Record<string, { start: number; length: number }[]> } };
-    let code = built.deployedBytecode.object.replace(/^0x/, "");
-    const registry = "883081a2f4d1860aa92f03cb3fe0f0adcec0c58f".padStart(64, "0");
-    const refs = Object.values(built.deployedBytecode.immutableReferences).flat();
-    expect(refs).toHaveLength(5);
-    for (const r of refs) code = code.slice(0, r.start * 2) + registry + code.slice((r.start + r.length) * 2);
-    expect(`0x${code}`).toBe(BASE_SEPOLIA_CODE);
-  });
+  // The fixture against niara-contracts' build output at 477b109 (its five immutable
+  // references filled with the registry): its hash in vendored.json (test/vendored.test.ts)
+  // and scripts/check-vendored.sh against that repository.
 });
 
 describe("classifySettlementCode", () => {

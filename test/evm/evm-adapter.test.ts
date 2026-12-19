@@ -1,4 +1,3 @@
-import { existsSync, readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   ContractFunctionExecutionError,
@@ -269,12 +268,8 @@ describe("EVM settle deadline (E4a3g)", () => {
     expect(errors["SettlementExpired"]).toBe("0x73e78319");
   });
 
-  it("the vendored ABI equals niara-contracts' build output at 477b109 (when that repository is on this machine)", () => {
-    const out = "/mnt/c/Users/henri/niara-contracts/out/NiaraSettlement.sol/NiaraSettlement.json";
-    if (!existsSync(out)) return; // the build output is not part of this repository
-    const built = JSON.parse(readFileSync(out, "utf8")) as { abi: unknown };
-    expect(JSON.parse(JSON.stringify(NIARA_SETTLEMENT_ABI))).toEqual(built.abi);
-  });
+  // The vendored ABI against niara-contracts' build output at 477b109: its hash in
+  // vendored.json (test/vendored.test.ts) and scripts/check-vendored.sh against that repository.
 
   it("sends the calldata byte for byte: selector 0x332ce398, then matchId, the two tokens, buyer, seller, both amounts and deadline = expiresAt - 2 (Base Sepolia's margin)", async () => {
     const a = await adapter();

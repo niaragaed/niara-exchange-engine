@@ -1,7 +1,4 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
 import { Keypair, PublicKey } from "@solana/web3.js";
 import { describe, expect, it } from "vitest";
 import { createStandbyApp } from "../../src/service/http.ts";
@@ -22,8 +19,7 @@ import { mockRpc, type MockRpc } from "./mock-rpc.ts";
 /**
  * The niara_wallet program guard (E4a3b): the deployed ProgramData, hashed as the wallet's
  * scripts/record-program-binary.ts does, against the vendored builds. A mocked RPC; the
- * "ELF" bytes are test data, except in the sibling check, which reads the wallet repo's
- * own build (skipped when that repo is not on this machine). Nothing touches a network.
+ * "ELF" bytes are test data. Nothing touches a network or another repository.
  */
 
 const W7J: KnownProgram = {
@@ -31,9 +27,6 @@ const W7J: KnownProgram = {
   sha256: "e74be95ab834bcfe9422a38f624198b1bac13480ddd272e081e5c2d97e3345ee",
   size: 648249,
 };
-const WALLET_REPO = join(homedir(), "niara-wallet");
-const WALLET_BUILD = join(WALLET_REPO, "target", "deploy", "niara_wallet.so");
-const WALLET_REGISTRY = join(WALLET_REPO, "app", "src", "lib", "program-binaries.json");
 
 const u32le = (n: number) => {
   const b = new Uint8Array(4);
@@ -76,25 +69,8 @@ describe("the method of record-program-binary.ts", () => {
     expect(KNOWN_NIARA_WALLET_PROGRAMS).toEqual([W7J]);
   });
 
-  it.skipIf(!existsSync(WALLET_BUILD))("the wallet repo's build, served as devnet ProgramData, is the recorded w7j-2026-12-16; one changed byte is unknown", async () => {
-    const elf = new Uint8Array(readFileSync(WALLET_BUILD));
-    const rpc = mockRpc();
-    deploy(rpc, elf);
-    expect(await checkNiaraWalletProgram(rpc)).toEqual({ status: "known", label: W7J.id, sha256: W7J.sha256, size: W7J.size });
-    const altered = Uint8Array.from(elf);
-    altered[1000] = altered[1000]! ^ 0xff;
-    deploy(rpc, altered);
-    const r = await checkNiaraWalletProgram(rpc);
-    expect(r).toMatchObject({ status: "unknown", size: W7J.size });
-    expect(r.status === "unknown" && r.sha256).not.toBe(W7J.sha256);
-  });
-
-  it.skipIf(!existsSync(WALLET_REGISTRY))("every vendored build is one the wallet recorded, with the same hash and size", () => {
-    const wallet = JSON.parse(readFileSync(WALLET_REGISTRY, "utf8")) as KnownProgram[];
-    for (const k of KNOWN_NIARA_WALLET_PROGRAMS) {
-      expect(wallet.find((w) => w.id === k.id)).toMatchObject({ sha256: k.sha256, size: k.size });
-    }
-  });
+  // The wallet repo's build and its program-binaries.json against this entry:
+  // vendored.json (test/vendored.test.ts) and scripts/check-vendored.sh.
 });
 
 describe("known only on a hash match", () => {
