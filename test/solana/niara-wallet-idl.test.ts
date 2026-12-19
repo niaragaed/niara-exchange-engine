@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { PublicKey } from "@solana/web3.js";
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
+import { propertyIt } from "../helpers/property-it.ts";
 import { decodeSettledEvent, EVENT_IX_TAG } from "../../src/solana/events.ts";
 import {
   DAY_COUNTER_WALLET_SIZE,
@@ -183,6 +184,10 @@ const disc = (kind: string, name: string) => [...createHash("sha256").update(`${
 
 // --- The IDL at 4a8dc50 ---
 
+
+// Measured timeouts of the property tests (E4a3h): test/helpers/property-timeouts.ts.
+const propIt = propertyIt("test/solana/niara-wallet-idl.test.ts");
+
 describe("niara_wallet IDL (niara-wallet 4a8dc50)", () => {
   // The vendored copy against that commit's client/idl/niara_wallet.json: vendored.json
   // (test/vendored.test.ts) and scripts/check-vendored.sh (git show in the wallet repo).
@@ -251,7 +256,7 @@ const arbs: Record<WalletLayout, fc.Arbitrary<Record<string, Value>>> = {
 
 describe("decodeNiaraWallet against the IDL layouts", () => {
   for (const layout of ["window", "day_counter", "legacy"] as const) {
-    it(`${layout} (${SIZE_OF[layout]} bytes): every encodable wallet decodes to its id, passkeys, nonce and bump`, () => {
+    propIt(`${layout} (${SIZE_OF[layout]} bytes): every encodable wallet decodes to its id, passkeys, nonce and bump`, () => {
       fc.assert(
         fc.property(arbs[layout], bytes(SIZE_OF[layout]), (v, fill) => {
           // Legacy: bytes after `bump` may be leftovers of a removed passkey (random here), never read.

@@ -472,6 +472,66 @@ zero-padded. It runs before every vendoring and every deploy
 without the siblings; now the suite means the same everywhere, and a missing sibling
 is an explicit `ABSENT`.
 
+**Property test timeouts (E4a3h).** The 300-run "no overfill" property once took
+5.5 s under load, past vitest's default 5 s. Every property test of 100 or more
+fast-check runs (21 tests; fast-check's default is 100) now has an explicit timeout
+from `test/helpers/property-timeouts.ts`, declared through `propIt`
+(`test/helpers/property-it.ts`). A name missing from the table throws at collection,
+and `test/property-timeouts.test.ts` fails if a property of 100 or more runs uses a
+plain `it`. Run counts are unchanged.
+
+- **Measured** on 2026-12-19 under `mem-cap.sh`, one vitest at a time, with vitest's
+  timeout lifted (`--testTimeout=600000`) so that a slow run is measured instead of
+  cut at 5 s. Each test ran 20 times by itself (`vitest run <file> -t <name>`) and 20
+  times inside the full suite (the suite's own configuration: one fork worker, no file
+  parallelism, run as two shards). `scripts/measure-property-tests.ts` takes and
+  tabulates the samples; the samples and reports are in `~/niara-logs/e4a3h-c`.
+- **What the data shows.** Medians run from 6 ms to 1 s, and most worst cases sit
+  within 1.3× the median. Five samples were far slower: 8.7 s and 11.1 s alone (tests
+  6 and 13), and 4.8 s, 5.0 s and 1.8 s for the three wallet layouts, back to back in
+  one suite run. Two earlier runs of test 13, capped at 5 s, timed out back to back.
+  These slow runs came at separate moments, and hit whichever test was running. The
+  inputs are not the cause: 18 000 generated command sequences of the engine
+  properties (60 seeds × 300 runs through their shared `run`) each ran in under 27 ms,
+  and 60 000 inputs of the minimum-notional property passed in 67 s. The machine (WSL on the 8 GB laptop) stalls for up to 10.3 s; dmesg shows
+  no cause at those times. A timeout of 3× a test's own worst would leave the tests
+  no stall happened to hit (most of them) below the length of a stall.
+- **The rule.** timeout = ceil(3 × worst) seconds. "Worst" is the larger of the
+  test's worst observed time (alone or in the suite) and its slower median plus the
+  longest stall seen in any measurement (10 284 ms: the largest excess of a sample
+  over its test's median). The multiple 3 covers a stall up to about three times the
+  longest one seen. A hung property then fails after about 31 to 34 s instead of 5 s.
+
+  | # | Property test | Runs | Alone p50 / max (ms) | Suite p50 / max (ms) | Worst observed (ms) | Timeout (s) |
+  |---|---|---|---|---|---|---|
+  | 0 | engine/engine.property.test.ts: no overfill: each order's fills sum to its filled quantity, and net... | 300 | 654 / 708 | 656 / 802 | 802 | 33 |
+  | 1 | engine/engine.property.test.ts: price within both limits, exact payment, USDT quote | 300 | 638 / 799 | 478 / 628 | 799 | 33 |
+  | 2 | engine/engine.property.test.ts: quantity conservation: quantity = filled + remaining for every orde... | 300 | 672 / 835 | 432 / 496 | 835 | 33 |
+  | 3 | engine/engine.property.test.ts: no self-match, and the book never crosses | 300 | 620 / 822 | 365 / 407 | 822 | 33 |
+  | 4 | engine/engine.property.test.ts: only approved equity markets match; every match id is a unique UUID... | 300 | 556 / 637 | 359 / 419 | 637 | 33 |
+  | 5 | engine/engine.property.test.ts: determinism: the same input sequence always gives the same matches ... | 300 | 960 / 1075 | 739 / 797 | 1075 | 34 |
+  | 6 | engine/engine.property.test.ts: determinism holds apart from the ids: other id seeds change only th... | 100 | 537 / 8684 | 216 / 263 | 8684 | 33 |
+  | 7 | engine/engine.property.test.ts: minimum notional: no match below the market's minimum, and no remai... | 300 | 630 / 674 | 356 / 403 | 674 | 33 |
+  | 8 | engine/engine.property.test.ts: reversals: every order's released + voided equals its reversed matc... | 300 | 611 / 660 | 409 / 468 | 660 | 33 |
+  | 9 | engine/engine.property.test.ts: IOC: never rests in the book, after any command (placement, release... | 300 | 571 / 636 | 374 / 416 | 636 | 33 |
+  | 10 | engine/engine.property.test.ts: IOC: never fills beyond its signed limit price | 300 | 508 / 620 | 322 / 368 | 620 | 33 |
+  | 11 | engine/engine.property.test.ts: IOC: its unfilled remainder is always cancelled at placement, as io... | 300 | 627 / 718 | 431 / 500 | 718 | 33 |
+  | 12 | engine/engine.property.test.ts: iceberg: a resting slice is always a positive part of min(display, ... | 300 | 512 / 679 | 330 / 366 | 679 | 33 |
+  | 13 | engine/engine.property.test.ts: iceberg: never a match above its visible slice while it rests, GTC ... | 300 | 839 / 11122 | 381 / 432 | 11122 | 34 |
+  | 14 | engine/restore.test.ts: the rebuilt state equals the state before the restart, and both eng... | 200 | 183 / 506 | 160 / 287 | 506 | 32 |
+  | 15 | intents/market-order.test.ts: rounds so the cap never exceeds the slippage, and never crosses bel... | 500 | 38 / 70 | 49 / 59 | 70 | 31 |
+  | 16 | intents/market-order.test.ts: is exactly what the service checks at admission (orderNeed on the w... | 100 | 10 / 14 | 6 / 9 | 14 | 31 |
+  | 17 | solana/niara-wallet-idl.test.ts: window (806 bytes): every encodable wallet decodes to its id, passk... | 200 | 200 / 268 | 243 / 4788 | 4788 | 32 |
+  | 18 | solana/niara-wallet-idl.test.ts: day_counter (534 bytes): every encodable wallet decodes to its id, ... | 200 | 184 / 239 | 153 / 4981 | 4981 | 32 |
+  | 19 | solana/niara-wallet-idl.test.ts: legacy (313 bytes): every encodable wallet decodes to its id, passk... | 200 | 170 / 239 | 129 / 1807 | 1807 | 32 |
+  | 20 | units.test.ts: round-trips | 100 | 8 / 9 | 7 / 9 | 9 | 31 |
+
+  To measure again (one heavy process at a time):
+  `mem-cap.sh node scripts/measure-property-tests.ts alone 20`; the suite runs with
+  `vitest run --shard=k/2 --testTimeout=600000 --reporter=default --reporter=json
+  --outputFile.json=<file>`, then `... suite <files>` and `... table`, which prints the
+  timeouts to copy into the table.
+
 ## Solana devnet settlement (`src/solana`, `src/adapters`, `src/worker`)
 
 - **The deployed niara_wallet program is checked (E4a3b).** As Niara Wallet

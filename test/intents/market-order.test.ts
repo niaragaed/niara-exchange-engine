@@ -1,5 +1,6 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
+import { propertyIt } from "../helpers/property-it.ts";
 import {
   MARKET_ORDER_DEFAULT_SLIPPAGE_BPS,
   MARKET_ORDER_MAX_SLIPPAGE_BPS,
@@ -10,6 +11,10 @@ import {
 import { orderNeed } from "../../src/solana/coverage.ts";
 
 /** Market order = IOC with a price cap set by the client from the best opposite price. */
+
+
+// Measured timeouts of the property tests (E4a3h): test/helpers/property-timeouts.ts.
+const propIt = propertyIt("test/intents/market-order.test.ts");
 
 describe("market order price cap", () => {
   it("defaults to 1% and allows at most 5%", () => {
@@ -28,7 +33,7 @@ describe("market order price cap", () => {
     expect(() => marketOrderLimitPrice("buy", 0n)).toThrow(MarketOrderError);
   });
 
-  it("rounds so the cap never exceeds the slippage, and never crosses below the best price on the wrong side", () => {
+  propIt("rounds so the cap never exceeds the slippage, and never crosses below the best price on the wrong side", () => {
     expect(marketOrderLimitPrice("buy", 99n, 100)).toBe(99n); // 99.99 -> 99
     expect(marketOrderLimitPrice("sell", 99n, 100)).toBe(99n); // 98.01 -> 99
     expect(marketOrderLimitPrice("sell", 1n, 500)).toBe(1n);
@@ -56,7 +61,7 @@ describe("approvals", () => {
     expect(requiredApproval({ ...base, side: "sell", limitPrice: 1n })).toEqual({ mint: "TEST-ASSET", amount: 7_000_000n });
   });
 
-  it("is exactly what the service checks at admission (orderNeed on the whole quantity)", () => {
+  propIt("is exactly what the service checks at admission (orderNeed on the whole quantity)", () => {
     fc.assert(
       fc.property(
         fc.constantFrom("buy" as const, "sell" as const),

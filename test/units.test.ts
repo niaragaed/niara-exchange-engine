@@ -1,6 +1,11 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
+import { propertyIt } from "./helpers/property-it.ts";
 import { formatUnits, parseUnits } from "../src/units.ts";
+
+
+// Measured timeouts of the property tests (E4a3h): test/helpers/property-timeouts.ts.
+const propIt = propertyIt("test/units.test.ts");
 
 describe("parseUnits / formatUnits", () => {
   it("converts decimal text to base units exactly", () => {
@@ -25,7 +30,7 @@ describe("parseUnits / formatUnits", () => {
     expect(formatUnits(-1_250_000n, 6)).toBe("-1.25");
   });
 
-  it("round-trips", () => {
+  propIt("round-trips", () => {
     fc.assert(
       fc.property(fc.bigInt({ min: 0n, max: 10n ** 30n }), fc.integer({ min: 0, max: 18 }), (v, d) => parseUnits(formatUnits(v, d), d) === v),
     );

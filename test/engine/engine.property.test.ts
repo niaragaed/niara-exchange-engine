@@ -1,5 +1,6 @@
 import fc from "fast-check";
-import { describe, expect, it } from "vitest";
+import { describe, expect } from "vitest";
+import { propertyIt } from "../helpers/property-it.ts";
 import { MatchingEngine, type CancelResult, type EngineEvent, type MatchFault, type OrderView } from "../../src/engine/engine.ts";
 import { isUuidV4 } from "../../src/engine/ids.ts";
 import type { Match, OrderInput, Side } from "../../src/engine/types.ts";
@@ -227,8 +228,12 @@ function orderOf(r: Run, id: string): OrderView {
   return o;
 }
 
+
+// Measured timeouts of the property tests (E4a3h): test/helpers/property-timeouts.ts.
+const propIt = propertyIt("test/engine/engine.property.test.ts");
+
 describe("matching engine invariants (fast-check)", () => {
-  it("no overfill: each order's fills sum to its filled quantity, and net matched never exceeds its quantity", () => {
+  propIt("no overfill: each order's fills sum to its filled quantity, and net matched never exceeds its quantity", () => {
     fc.assert(
       fc.property(commandsArb, fc.nat(), (commands, seed) => {
         const r = run(commands, seed);
@@ -249,7 +254,7 @@ describe("matching engine invariants (fast-check)", () => {
     );
   });
 
-  it("price within both limits, exact payment, USDT quote", () => {
+  propIt("price within both limits, exact payment, USDT quote", () => {
     fc.assert(
       fc.property(commandsArb, fc.nat(), (commands, seed) => {
         const r = run(commands, seed);
@@ -272,7 +277,7 @@ describe("matching engine invariants (fast-check)", () => {
     );
   });
 
-  it("quantity conservation: quantity = filled + remaining for every order, and the book holds exactly the live remainders (icebergs: their visible slices)", () => {
+  propIt("quantity conservation: quantity = filled + remaining for every order, and the book holds exactly the live remainders (icebergs: their visible slices)", () => {
     fc.assert(
       fc.property(commandsArb, fc.nat(), (commands, seed) => {
         const r = run(commands, seed);
@@ -305,7 +310,7 @@ describe("matching engine invariants (fast-check)", () => {
     );
   });
 
-  it("no self-match, and the book never crosses", () => {
+  propIt("no self-match, and the book never crosses", () => {
     fc.assert(
       fc.property(commandsArb, fc.nat(), (commands, seed) => {
         const r = run(commands, seed);
@@ -316,7 +321,7 @@ describe("matching engine invariants (fast-check)", () => {
     );
   });
 
-  it("only approved equity markets match; every match id is a unique UUID v4; matches leave time to settle", () => {
+  propIt("only approved equity markets match; every match id is a unique UUID v4; matches leave time to settle", () => {
     fc.assert(
       fc.property(commandsArb, fc.nat(), (commands, seed) => {
         const r = run(commands, seed);
@@ -331,7 +336,7 @@ describe("matching engine invariants (fast-check)", () => {
     );
   });
 
-  it("determinism: the same input sequence always gives the same matches and events", () => {
+  propIt("determinism: the same input sequence always gives the same matches and events", () => {
     fc.assert(
       fc.property(commandsArb, fc.nat(), (commands, seed) => {
         const a = run(commands, seed);
@@ -344,7 +349,7 @@ describe("matching engine invariants (fast-check)", () => {
     );
   });
 
-  it("determinism holds apart from the ids: other id seeds change only the match ids", () => {
+  propIt("determinism holds apart from the ids: other id seeds change only the match ids", () => {
     fc.assert(
       fc.property(commandsArb, fc.nat(), (commands, seed) => {
         const strip = (r: Run) => r.matches.map(({ match }) => ({ ...match, id: "" }));
@@ -354,7 +359,7 @@ describe("matching engine invariants (fast-check)", () => {
     );
   });
 
-  it("minimum notional: no match below the market's minimum, and no remainder below a fixed minimum rests", () => {
+  propIt("minimum notional: no match below the market's minimum, and no remainder below a fixed minimum rests", () => {
     fc.assert(
       fc.property(commandsArb, fc.nat(), (commands, seed) => {
         const r = run(commands, seed);
@@ -378,7 +383,7 @@ describe("matching engine invariants (fast-check)", () => {
     );
   });
 
-  it("reversals: every order's released + voided equals its reversed matches, and nothing is ever counted twice", () => {
+  propIt("reversals: every order's released + voided equals its reversed matches, and nothing is ever counted twice", () => {
     fc.assert(
       fc.property(commandsArb, fc.nat(), (commands, seed) => {
         const r = run(commands, seed);
@@ -399,7 +404,7 @@ describe("matching engine invariants (fast-check)", () => {
     );
   });
 
-  it("IOC: never rests in the book, after any command (placement, release by a failed match, restore of state)", () => {
+  propIt("IOC: never rests in the book, after any command (placement, release by a failed match, restore of state)", () => {
     fc.assert(
       fc.property(commandsArb, fc.nat(), (commands, seed) => {
         const r = run(commands, seed);
@@ -410,7 +415,7 @@ describe("matching engine invariants (fast-check)", () => {
     );
   });
 
-  it("IOC: never fills beyond its signed limit price", () => {
+  propIt("IOC: never fills beyond its signed limit price", () => {
     fc.assert(
       fc.property(commandsArb, fc.nat(), (commands, seed) => {
         const r = run(commands, seed);
@@ -426,7 +431,7 @@ describe("matching engine invariants (fast-check)", () => {
     );
   });
 
-  it("IOC: its unfilled remainder is always cancelled at placement, as ioc_unfilled unless self-trade or minimum rules cut it first", () => {
+  propIt("IOC: its unfilled remainder is always cancelled at placement, as ioc_unfilled unless self-trade or minimum rules cut it first", () => {
     fc.assert(
       fc.property(commandsArb, fc.nat(), (commands, seed) => {
         const r = run(commands, seed);
@@ -449,7 +454,7 @@ describe("matching engine invariants (fast-check)", () => {
       PARAMS,
     );
   });
-  it("iceberg: a resting slice is always a positive part of min(display, remaining), books stay in price-priority order, priorities are unique", () => {
+  propIt("iceberg: a resting slice is always a positive part of min(display, remaining), books stay in price-priority order, priorities are unique", () => {
     fc.assert(
       fc.property(commandsArb, fc.nat(), (commands, seed) => {
         expect(run(commands, seed).icebergBreaks).toEqual([]);
@@ -458,7 +463,7 @@ describe("matching engine invariants (fast-check)", () => {
     );
   });
 
-  it("iceberg: never a match above its visible slice while it rests, GTC only, and no slice below a fixed minimum while hidden quantity remains", () => {
+  propIt("iceberg: never a match above its visible slice while it rests, GTC only, and no slice below a fixed minimum while hidden quantity remains", () => {
     fc.assert(
       fc.property(commandsArb, fc.nat(), (commands, seed) => {
         const r = run(commands, seed);

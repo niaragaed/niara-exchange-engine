@@ -1,5 +1,6 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
+import { propertyIt } from "../helpers/property-it.ts";
 import { EngineInvariantError, MatchingEngine, type OrderView, type RestoredOrder } from "../../src/engine/engine.ts";
 import { MARGIN, MARKETS, SETTLEMENT, apply, commandArb, marketOf, type Command, type Context } from "./commands.ts";
 import { NOW, seededUuidV4 } from "./helpers.ts";
@@ -58,6 +59,10 @@ const order = (id: string, over: Partial<RestoredOrder> = {}): RestoredOrder => 
   status: "open",
   ...over,
 });
+
+
+// Measured timeouts of the property tests (E4a3h): test/helpers/property-timeouts.ts.
+const propIt = propertyIt("test/engine/restore.test.ts");
 
 describe("restore", () => {
   it("rebuilds price-time priority from seq, keeps fills, and continues the sequences", () => {
@@ -129,7 +134,7 @@ describe("restore", () => {
 });
 
 describe("restart equivalence (fast-check, engine only)", () => {
-  it("the rebuilt state equals the state before the restart, and both engines then behave identically", async () => {
+  propIt("the rebuilt state equals the state before the restart, and both engines then behave identically", async () => {
     const prefixArb = fc.array(commandArb, { minLength: 0, maxLength: 120 });
     const tailArb = fc.array(commandArb, { minLength: 1, maxLength: 80 });
     await fc.assert(
