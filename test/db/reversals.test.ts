@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { Queryable } from "../../src/db/database.ts";
-import { applyMigration, resetData, startPglite, type TestDb } from "./pglite.ts";
+import { applyMigration, resetData, setTestSettlementPrograms, startPglite, type TestDb } from "./pglite.ts";
 
 /**
  * Migration 20261120120000_match_reversals on PGlite (Postgres 17, real migrations).
@@ -90,6 +90,7 @@ afterAll(async () => {
 
 beforeEach(async () => {
   await resetData(t.pglite);
+  await setTestSettlementPrograms(t.pglite);
   await seedListing(t.db);
 });
 

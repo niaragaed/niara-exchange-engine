@@ -41,6 +41,7 @@ Supabase project `niara-exchange-dev` (Postgres 17). Migrations live in
 | `20261120130000_cancel_reasons` | **Applied** (by the founder, 2026-11-22). `orders.cancel_reason` and `orders.cancel_signature`, written on every cancellation, expiry and stale |
 | `20261122120000_listing_metadata` | **Applied** (by the founder, 2026-11-22). `listings.symbol` and `listings.name`, from each token's on-chain metadata, filled by both listing syncs |
 | `20261217120000_settlement_attempts` | **Not applied** (written 2026-12-17, tested on PGlite only). `settlements.signed_tx`, `last_valid_block_height` (Solana), `evm_nonce` (EVM): what decides whether a settlement attempt is final, written with its id before the broadcast (E4a3e). Internal: no route, view, policy or grant serves them. Must be applied before the deploy that carries it (`docs/deploy-railway.md`) |
+| `20261219120000_order_settlement_program` | **Not applied** (written 2026-12-19, tested on PGlite only). `orders.settlement_program`: the settlement program/contract each order was admitted under (E4a3h), backfilled from `public.chains`; the `settlement_changed` cancel reason; both orders of a match must carry the same one. Refuses (and changes nothing) while any order is live. Internal: never granted or served. Must be applied before the deploy that carries it (`docs/deploy-railway.md` §8) |
 
 The order service refuses to start while a migration it writes through is missing, and names it.
 
@@ -107,6 +108,16 @@ snapshot taken while a settlement of that wallet and mint landed, or older than
 `SNAPSHOT_MAX_LAG_SLOTS` (150) slots, `SNAPSHOT_MAX_LAG_BLOCKS` (30) blocks or
 `SNAPSHOT_MAX_AGE_SECS` (30), is read again (at most 3 reads, then 503
 `chain_unavailable`).
+
+**Settlement address.** Every order records the settlement program (Solana) or
+NiaraSettlement contract (EVM) of its chain when it was admitted, the address its intent
+is signed for (internal, never served). Only orders of the chain's current
+`public.chains.settlement_program` match. When the row names another address, at the next
+market refresh (`MARKET_REFRESH_SECS`) or at startup, the open, partially filled and stale
+orders of the old one are cancelled (`settlement_changed`, logged per chain with counts),
+and the worker refuses any match whose orders carry another address or whose stored
+signature does not verify for the current one (a final failure, never retried). A chain
+with no row (frozen) admits, matches and cancels nothing, and its matches wait.
 
 Lists page with `limit` and `before` (the `next` cursor of the previous page).
 Browsers may call the API only from the exact origins in `CORS_ORIGINS`.

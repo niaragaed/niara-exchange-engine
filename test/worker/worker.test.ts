@@ -4,9 +4,9 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import type { AttemptState, SentAttempt, SettleOutcome, SettlementAdapter, SignedAttempt } from "../../src/adapters/settlement-adapter.ts";
 import { SolanaSettlementAdapter } from "../../src/adapters/solana-adapter.ts";
 import { asServiceRole, insertMatch, insertOrder, insertWebAuthnAssertion, loadOrder } from "../../src/db/repository.ts";
-import { toBase64url } from "../../src/intents/webauthn.ts";
 import { niaraAllowanceReader } from "../../src/solana/allowance.ts";
 import { WALLET_DISCRIMINATOR, niaraWalletDirectory } from "../../src/solana/niara-wallet.ts";
+import { patternedSolanaAddress } from "../intents/fixtures.ts";
 import { testPasskey, type TestPasskey } from "../intents/passkey.ts";
 import { setAllowance, setWallet, testWallet, walletAccount } from "../solana/niara-wallet-data.ts";
 import { loadSettlement } from "../../src/db/settlements.ts";
@@ -21,6 +21,7 @@ import { SettlementWorker, scrubUrls, type WorkerOptions } from "../../src/worke
 import { resetData, startPglite, type TestDb } from "../db/pglite.ts";
 import { world, type World } from "../solana/world.ts";
 import { closeAfterTest, closeStarted } from "../helpers/teardown.ts";
+import { passkeySignedOrder, signedOrder, signingKeypair } from "../helpers/signed-orders.ts";
 
 /**
  * Settlement worker on PGlite (real migrations) with a mocked chain: a scripted fake
@@ -37,12 +38,14 @@ let sleeps: number[];
 const now = () => Math.floor(Date.now() / 1000);
 
 /**
- * A filled buy and sell order and their match, stored as the order service would.
- * `passkeys`: those sides are passkey-signed orders of the Niara (test) wallet of that
- * passkey, which holds it on the mocked chain (a TEST passkey's assertion, stored as the
- * service stores it; the worker does not verify it again).
+ * A filled buy and sell order and their match, stored as the order service would: each
+ * intent signed for the chain's settlement program (`PROGRAM_ID`) by its wallet (the
+ * world's test keypairs). `passkeys`: those sides are passkey-signed orders of the Niara
+ * (test) wallet of that passkey, which holds it on the mocked chain (a TEST passkey's
+ * assertion over the intent's challenge, stored as the service stores it). `signedFor`:
+ * both sides are signed for that program instead, still stamped `PROGRAM_ID`.
  */
-async function seedMatch(over: { expiresIn?: number; passkeys?: { buyer?: TestPasskey; seller?: TestPasskey } } = {}): Promise<Match> {
+async function seedMatch(over: { expiresIn?: number; passkeys?: { buyer?: TestPasskey; seller?: TestPasskey }; signedFor?: string } = {}): Promise<Match> {
   const expiresAt = now() + (over.expiresIn ?? 3600);
   const base = {
     chain: "solana-devnet" as const,
@@ -53,30 +56,27 @@ async function seedMatch(over: { expiresIn?: number; passkeys?: { buyer?: TestPa
     paymentAsset: w.usdt.toBase58(),
     expiresAt,
     intentVersion: 1,
-    intentSignature: "TEST-SIGNATURE",
     filledQuantity: 10n,
     status: "filled" as const,
   };
-  const signed = (key: TestPasskey | undefined) => {
-    if (!key) return { order: {}, assertion: null };
-    const assertion = key.assert(new Uint8Array(32));
-    return {
-      order: { signatureScheme: "webauthn" as const, signerPublicKey: key.publicKey, intentSignature: toBase64url(assertion.signature) },
-      assertion,
-    };
-  };
-  const s = signed(over.passkeys?.seller);
-  const b = signed(over.passkeys?.buyer);
+  const program = PROGRAM_ID.toBase58();
   const walletOf = (key: TestPasskey | undefined, fallback: string) => {
     if (!key) return fallback;
     const nw = testWallet(key.publicKey);
     setWallet(w.rpc, nw, [key.publicKey]);
     return nw.address.toBase58();
   };
-  const seller = walletOf(over.passkeys?.seller, w.seller.publicKey.toBase58());
-  const buyer = walletOf(over.passkeys?.buyer, w.buyer.publicKey.toBase58());
-  const sell = { ...base, ...s.order, id: randomUUID(), seq: ++seq, side: "sell" as const, wallet: seller, nonce: seq.toString(16).padStart(32, "0") };
-  const buy = { ...base, ...b.order, id: randomUUID(), seq: ++seq, side: "buy" as const, wallet: buyer, nonce: seq.toString(16).padStart(32, "0") };
+  const seller = walletOf(over.passkeys?.seller, signingKeypair(w.seller));
+  const buyer = walletOf(over.passkeys?.buyer, signingKeypair(w.buyer));
+  const signed = async <T extends Parameters<typeof signedOrder>[0]>(o: T, key: TestPasskey | undefined) =>
+    // `signedFor`: signed for another program than the one it is stamped with (E4a3h's second check).
+    key
+      ? (({ order, assertion }) => ({ order: { ...order, settlementProgram: program }, assertion }))(passkeySignedOrder(o, over.signedFor ?? program, key))
+      : { order: { ...(await signedOrder(o, over.signedFor ?? program)), settlementProgram: program }, assertion: null };
+  const s = await signed({ ...base, id: randomUUID(), seq: ++seq, side: "sell" as const, wallet: seller, nonce: seq.toString(16).padStart(32, "0") }, over.passkeys?.seller);
+  const b = await signed({ ...base, id: randomUUID(), seq: ++seq, side: "buy" as const, wallet: buyer, nonce: seq.toString(16).padStart(32, "0") }, over.passkeys?.buyer);
+  const sell = s.order;
+  const buy = b.order;
   const match = w.match({ id: randomUUID(), sequence: seq, buyOrderId: buy.id, sellOrderId: sell.id, makerOrderId: sell.id, expiresAt, seller, buyer });
   await asServiceRole(t.db, async (tx) => {
     await insertOrder(tx, sell);
@@ -155,6 +155,7 @@ function worker(adapter: SettlementAdapter, over: Partial<WorkerOptions> = {}): 
     db: t.db,
     adapters: { "solana-devnet": adapter },
     niaraWallets: niaraWalletDirectory(w.rpc, { ttlMs: 0, nowMs: Date.now }),
+    settlementProgram: (chain) => (chain === "solana-devnet" ? PROGRAM_ID.toBase58() : null),
     failMatch: async (f) => {
       failures.push({ matchId: f.match.id, fault: f.fault, reason: f.reason });
       return { status: 200 };
@@ -476,6 +477,111 @@ describe("on-chain settle deadline refusals are final (E4a3g)", () => {
     expect(next.settleCalls).toEqual([]);
     expect(next.attemptCalls.map((a) => a.txHash)).toEqual(["TEST-TX-1"]);
     expect(failures).toEqual([{ matchId: m.id, fault: "expired", reason: "expired_on_chain: SettlementExpired (6062)" }]);
+  });
+});
+
+describe("orders admitted under another settlement program are never settled (E4a3h)", () => {
+  /** A redeployed program id: a patterned TEST key, not a deployed program. */
+  const NEW_PROGRAM = patternedSolanaAddress(0x21);
+
+  it("a stamp that differs from the chain's current program fails the match at once: fault none, nothing sent, never retried", async () => {
+    const m = await seedMatch();
+    const adapter = fakeAdapter();
+    const lines: Record<string, unknown>[] = [];
+    const wk = worker(adapter, {
+      settlementProgram: () => NEW_PROGRAM,
+      log: (event, data) => event === "settlement_attempt" && lines.push(data!),
+    });
+    expect(await wk.runOnce()).toBe("failed");
+    expect(adapter.settleCalls).toEqual([]);
+    expect(adapter.findFailures).toEqual([]);
+    expect(sleeps).toEqual([]);
+    expect(failures).toEqual([
+      {
+        matchId: m.id,
+        fault: "none",
+        reason: `settlement_changed: the buyer and the seller orders were admitted under ${PROGRAM_ID.toBase58()}; public.chains.settlement_program of solana-devnet is now ${NEW_PROGRAM}`,
+      },
+    ]);
+    expect(lines.at(-1)).toMatchObject({ outcome: "failed", errorClass: "settlement_changed", fault: "none", txHash: null });
+  });
+
+  it("a stamp that names the current program but a stored signature that does not verify for it is refused the same way, with an error line", async () => {
+    const m = await seedMatch({ signedFor: NEW_PROGRAM });
+    const adapter = fakeAdapter();
+    const events: { event: string; data: Record<string, unknown> }[] = [];
+    expect(await worker(adapter, { log: (event, data) => events.push({ event, data: data! }) }).runOnce()).toBe("failed");
+    expect(adapter.settleCalls).toEqual([]);
+    expect(failures).toEqual([
+      {
+        matchId: m.id,
+        fault: "none",
+        reason: `settlement_changed: the stored intent signature of the buyer and the seller order does not verify for ${PROGRAM_ID.toBase58()}, the current settlement program of solana-devnet`,
+      },
+    ]);
+    const mismatch = events.filter((e) => e.event === "settlement_signature_mismatch");
+    expect(mismatch).toHaveLength(1);
+    expect(mismatch[0]!.data).toMatchObject({ level: "error", matchId: m.id, sides: ["buyer", "seller"], settlementProgram: PROGRAM_ID.toBase58() });
+  });
+
+  it("a passkey-signed order is re-verified against its stored assertion: one made for another program is refused", async () => {
+    const m = await seedMatch({ passkeys: { seller: testPasskey() }, signedFor: NEW_PROGRAM });
+    const adapter = fakeAdapter();
+    expect(await worker(adapter).runOnce()).toBe("failed");
+    expect(adapter.settleCalls).toEqual([]);
+    expect(failures).toEqual([
+      {
+        matchId: m.id,
+        fault: "none",
+        reason: `settlement_changed: the stored intent signature of the buyer and the seller order does not verify for ${PROGRAM_ID.toBase58()}, the current settlement program of solana-devnet`,
+      },
+    ]);
+    // Signed for the stamped program, a passkey order settles: the W5/W6 tests below.
+  });
+
+  it("a chain without a settlement program (frozen) leaves its matches pending: paused, nothing sent, nothing written", async () => {
+    const m = await seedMatch();
+    const adapter = fakeAdapter();
+    expect(await worker(adapter, { settlementProgram: () => null }).runOnce()).toBe("paused");
+    expect(adapter.settleCalls).toEqual([]);
+    expect(failures).toEqual([]);
+    expect(await loadSettlement(t.db, m.id)).toMatchObject({ matchStatus: "pending" });
+    // The same program back: it settles.
+    expect(await worker(adapter).runOnce()).toBe("settled");
+  });
+
+  it("through the real OrderService: the refused match releases both orders and they are cancelled as settlement_changed", async () => {
+    const m = await seedMatch();
+    const logs: { event: string; data: any }[] = [];
+    const service = closeAfterTest(await OrderService.start({
+      db: t.db,
+      clock: now,
+      newOrderId: randomUUID,
+      newMatchId: randomMatchId,
+      settlementMarginSecs: 60,
+      maxOpenOrdersPerWallet: 50,
+      onFatal: (e) => {
+        throw e;
+      },
+      log: (event, data) => logs.push({ event, data }),
+    }));
+    await t.pglite.query(`update public.chains set settlement_program = $1 where id = 'solana-devnet'`, [NEW_PROGRAM]);
+    expect((await service.refreshMarkets()).status).toBe(200);
+    const adapter = fakeAdapter();
+    const wk = worker(adapter, {
+      settlementProgram: (chain) => service.chainConfig(chain)?.settlementProgram ?? null,
+      failMatch: (f) => service.failMatch(f),
+    });
+    expect(await wk.runOnce()).toBe("failed");
+    expect(adapter.settleCalls).toEqual([]);
+    expect(await loadSettlement(t.db, m.id)).toMatchObject({ matchStatus: "failed", status: "failed" });
+    for (const id of [m.buyOrderId, m.sellOrderId]) {
+      expect(await loadOrder(t.db, id)).toMatchObject({ status: "cancelled", cancelReason: "settlement_changed", releasedQuantity: 10n });
+    }
+    expect(logs.filter((l) => l.event === "settlement_changed_orders_cancelled").map((l) => l.data)).toEqual([
+      expect.objectContaining({ source: "failed_match", chain: "solana-devnet", settlementProgram: NEW_PROGRAM, cancelled: 2, admittedUnder: { [PROGRAM_ID.toBase58()]: 2 } }),
+    ]);
+    expect(await wk.runOnce()).toBe("idle");
   });
 });
 

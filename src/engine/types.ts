@@ -35,6 +35,13 @@ export interface Market {
   lotSize: bigint;
   /** Minimum order notional in USDT base units (spec §9.12 item 1); 0n disables it. */
   minOrderNotional: bigint;
+  /**
+   * The chain's settlement program (Solana) or NiaraSettlement address (EVM) now
+   * (`chains.settlement_program`), in the spelling admission returns; "" while the chain
+   * has none. Only orders admitted under it (`OrderInput.settlement`) are accepted and
+   * matched (E4a3h).
+   */
+  settlement: string;
 }
 
 /** An order as submitted to the engine (after its signed intent was verified). */
@@ -45,6 +52,12 @@ export interface OrderInput {
   asset: string;
   /** Must equal the market's `quoteAsset`. */
   paymentAsset: string;
+  /**
+   * The settlement program/contract the order was admitted under: the address its intent
+   * is signed for (`orders.settlement_program`). It must equal the market's `settlement`
+   * to be accepted or matched (E4a3h).
+   */
+  settlement: string;
   wallet: string;
   side: Side;
   quantity: bigint;

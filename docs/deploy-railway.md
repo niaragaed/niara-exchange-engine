@@ -345,7 +345,7 @@ to recognise:
 
 **niara_exchange program (deploy logs and health, E4a3g).** Expect
 `niara_exchange_program` with the live build's label: `2026-11-14-deadline-ignored` until
-the program is upgraded (§8, step 5), then `e4p-845946a-deadline-enforced`. `/health`
+the program is upgraded (§8, step 6), then `e4p-845946a-deadline-enforced`. `/health`
 carries `niaraExchangeProgram` (`status`, `label`, `enforcesDeadline`, `sendsPaused`).
 `niara_exchange_program_unknown` with `settlement_paused` (`"reason":"unknown_program"`)
 means the program on devnet is not a build this engine knows, or could not be read:
@@ -459,6 +459,10 @@ wait, for example a local `npm start` against the same database.
      working on the migrated schema: the new columns are nullable, and the check and the
      kind trigger (`settlements_attempt_kind`, which reads `public.chains.kind`) bind only
      rows with signed bytes, which that build never writes.
+   - **E4a3h:** apply `supabase/migrations/20261219120000_order_settlement_program.sql`
+     after it, also BEFORE the push, while no order is open, partially filled or stale
+     (it refuses otherwise and changes nothing; §8, "Before the window"). The build before
+     it keeps working: a trigger stamps its inserts with the chain's current row.
    - **Rolling back past E4a3e** (to a build before `288eca7`, which was `28884d4` before the E4a3f history rewrite) once this build has run:
      clear the attempt metadata and remove the kind trigger and its function, in one
      transaction:
@@ -518,30 +522,54 @@ Why the order matters:
   It refuses to start while the row is empty for a chain in `EVM_SETTLEMENT_CHAINS`, and
   `EvmSettlementAdapter.create` refuses (precondition, the service exits) while the
   operator lacks `SETTLEMENT_OPERATOR_ROLE` on the bound contract, which the new contract
-  grants only in phase 2. So: phase 2, then the row, then the deployment.
+  grants only in phase 2. A chain outside `EVM_SETTLEMENT_CHAINS` needs no row: this build
+  starts with Base Sepolia frozen. So: phase 2, then this build with Base Sepolia frozen
+  and out of `EVM_SETTLEMENT_CHAINS`, then the row, then `EVM_SETTLEMENT_CHAINS`.
+- **Every order records the address it was admitted under** (E4a3h,
+  `orders.settlement_program`, migration `20261219120000_order_settlement_program`). This
+  build pairs only orders stamped with the row's current address. When the row names
+  another address it cancels the resting orders of the old one by itself (cancel reason
+  `settlement_changed`), and its worker refuses a match whose orders carry another stamp.
+  Resting Base Sepolia orders signed for `0x14C6…0B6F` therefore need no manual
+  cancellation: step 3 removes them.
 - **The replay guard is per contract.** The new `settledMatches` starts empty, so no Base
   Sepolia match may be pending or settling across the switch.
 - **Allowances name a spender.** Wallets approved the old address; they must approve
   `0xfDEF…c5c8dE` before their Base Sepolia orders are covered again. Admission and the
   sweep check the row's address (stale until then).
 
+### Before the window: apply the migrations (the old build keeps running)
+
+Apply `20261217120000_settlement_attempts.sql` (section 7, step 1) and then
+`20261219120000_order_settlement_program.sql`, the old build still serving. It keeps
+working on the migrated schema. Its inserts do not name the new column, so a trigger
+stamps them with the chain's current row, which is the address its admission checked the
+intent against.
+
+`20261219120000` refuses while any order is live (open, partially filled or stale), and
+then changes nothing: nothing records which address a live order was admitted under. Check
+first; this must return no row:
+
+```sql
+select chain_id, status, count(*) from public.orders
+ where status in ('open', 'partially_filled', 'stale') group by 1, 2;
+```
+
+If it is refused, wait for those orders to fill, be cancelled or expire, and apply it
+again.
+
+**Rollback:** none needed. The old build runs with the column. The new enum value
+`settlement_changed` cannot be removed (Postgres) and nothing writes it before this build.
+
 ### Step 0: freeze and drain Base Sepolia (production still runs the old build)
 
-1. Resting Base Sepolia orders were signed for the old contract (EIP-712
-   `verifyingContract`). Nothing in the database records that address per order, so after
-   the switch they could still match and settle through the new contract. Cancel them
-   first (each wallet signs its EIP-712 cancellation from the site; `scripts/cancel-order.ts`
-   covers Solana only), or let them expire. Check that none is left:
-
-   ```sql
-   select id, wallet, status, expires_at from public.orders
-    where chain_id = 'base-sepolia' and status in ('open', 'partially_filled', 'stale');
-   ```
-
-2. Freeze the chain: `update public.chains set settlement_program = null where id = 'base-sepolia';`
+1. Freeze the chain: `update public.chains set settlement_program = null where id = 'base-sepolia';`
    Within `MARKET_REFRESH_SECS` (60 s), new Base Sepolia orders and cancellations are
-   refused (`chain_not_ready`), so no new match can form. Solana is unaffected.
-3. Wait until the old build has settled or failed every Base Sepolia match (it still
+   refused (`chain_not_ready`), so no new match can form. Solana is unaffected. An order
+   the old build admits from its cached catalog inside those 60 s is refused by the
+   database (no row to stamp it with): that build treats the failed write as fatal and
+   restarts once, then refuses Base Sepolia orders.
+2. Wait until the old build has settled or failed every Base Sepolia match (it still
    settles through the old contract, before phase 2):
 
    ```sql
@@ -551,12 +579,15 @@ Why the order matters:
    ```
 
    Empty before going on.
-4. On Railway, set `EVM_SETTLEMENT_CHAINS` empty and let the old build redeploy. It then
+3. On Railway, set `EVM_SETTLEMENT_CHAINS` empty and let the old build redeploy. It then
    holds no Base Sepolia adapter and sends nothing there for the rest of the window.
+
+Resting Base Sepolia orders stay in the book, stamped `0x14C6…0B6F`. Nothing cancels them
+by hand: step 3 does.
 
 **Rollback:** set `EVM_SETTLEMENT_CHAINS=base-sepolia` again and
 `update public.chains set settlement_program = '0x14C6F9DeD6C97F67149B4305c57331F9d3820B6F' where id = 'base-sepolia';`
-Possible only before step 1.
+Possible only before step 1. The resting orders were never cancelled and trade again.
 
 ### Step 1: RedeploySettlement phase 2 on Base Sepolia (niara-contracts)
 
@@ -566,54 +597,83 @@ read-only: `hasRole(SETTLEMENT_OPERATOR_ROLE, 0x59ff48062E4BfAb0F0DD94377b0C6f82
 is true on `0xfDEF…c5c8dE` and false on `0x14C6…0B6F`.
 
 **Rollback: none on-chain**, by design. A phase 2 that stopped part-way is re-run: it
-skips what is done. The engine side stays frozen (step 0) until steps 2 and 3 are done.
+skips what is done. The engine side stays frozen (step 0) until steps 2 to 4 are done.
 Solana keeps settling throughout.
 
-### Step 2: point the row at the new contract (you apply it)
+### Step 2: deploy this build, Base Sepolia still frozen
+
+1. The migrations are applied (before the window). The build refuses to start otherwise
+   (`SchemaNotReadyError`).
+2. Keep `EVM_SETTLEMENT_CHAINS` empty and the Base Sepolia row null.
+3. `git push origin main:production`.
+
+At start the service cancels nothing on Base Sepolia: a frozen chain (row null) admits,
+pairs and cancels nothing. Solana serves and settles as before.
+
+**Rollback:** push the previous production commit (`git push origin <commit>:production`;
+it was `cc8baef` at the last fetch here, so check the Railway dashboard). With the row null
+and `EVM_SETTLEMENT_CHAINS` empty, it sends nothing on Base Sepolia. Going back past E4a3e
+also needs the SQL in section 7, step 1.
+
+### Step 3: point the row at the new contract (you apply it)
 
 ```sql
 update public.chains set settlement_program = '0xfDEF67ED2B3b0B30e16dB4834a7Ff74eB0C5c8dE' where id = 'base-sepolia';
 ```
 
-From here the old build accepts Base Sepolia orders again: intents must name the new
-address, and allowances to it are checked if `DELEGATE_CHECK` is on. Matches it makes stay
-pending, since it holds no Base Sepolia adapter (step 0.4). Keep this step short and go
-straight to step 3.
+Within `MARKET_REFRESH_SECS` (60 s), the market refresh cancels every open, partially filled
+or stale Base Sepolia order stamped with another address (`settlement_changed`, no wallet
+signature) and logs one line with the counts:
+
+```
+settlement_changed_orders_cancelled {"source":"refresh","chain":"base-sepolia","chainId":"eip155:84532",
+  "settlementProgram":"0xfDEF67ED2B3b0B30e16dB4834a7Ff74eB0C5c8dE","cancelled":N,
+  "admittedUnder":{"0x14C6F9DeD6C97F67149B4305c57331F9d3820B6F":N},"orders":[...]}
+```
+
+No line means there was nothing to cancel. Then check that no live order of the old stamp
+is left; this must return no row:
+
+```sql
+select settlement_program, status, count(*) from public.orders
+ where chain_id = 'base-sepolia' and status in ('open', 'partially_filled', 'stale')
+   and lower(settlement_program) <> lower('0xfDEF67ED2B3b0B30e16dB4834a7Ff74eB0C5c8dE')
+ group by 1, 2;
+```
+
+From here Base Sepolia admits intents signed for the new address only. Matches stay
+pending until step 4 (no adapter yet).
 
 **Rollback:** `update public.chains set settlement_program = null where id = 'base-sepolia';`
-(frozen again). Never back to `0x14C6…`: that contract can no longer settle.
+(frozen again). The cancellations are final: those wallets sign new orders. Never back to
+`0x14C6…`: that contract can no longer settle.
 
-### Step 3: deploy this build
+### Step 4: enable Base Sepolia settlement
 
-1. Apply every migration this build needs first. The E4a3e migration
-   `20261217120000_settlement_attempts.sql` comes before the push (section 7, step 1).
-2. On Railway, set `EVM_SETTLEMENT_CHAINS=base-sepolia` again, staged with the deployment.
-3. `git push origin main:production`.
+On Railway, set `EVM_SETTLEMENT_CHAINS=base-sepolia`; the service restarts. At start it
+reads the row, binds `0xfDEF…c5c8dE` into the Base Sepolia adapter, the allowance readers
+and the settlement code guard, and checks the code before the worker starts. The pending
+matches of step 3 then settle through the new contract.
 
-At start, the service reads the row, binds `0xfDEF…c5c8dE` into the Base Sepolia adapter,
-the allowance readers and the settlement code guard, and checks the code before the worker
-starts. The pending matches of step 2 then settle through the new contract.
+**Rollback:** set `EVM_SETTLEMENT_CHAINS` empty again: Base Sepolia matches stay pending,
+nothing is sent there. To stop new matches too, also freeze the row (step 3's rollback).
 
-**Rollback:** first set `EVM_SETTLEMENT_CHAINS` empty and the row to null (step 2's
-rollback): an older build would send the old `settle` to the old address. Then push the
-previous production commit (`git push origin <commit>:production`; it was `cc8baef` at the
-last fetch here, so check the Railway dashboard). Going back past E4a3e also needs the SQL
-in section 7, step 1. Base Sepolia stays frozen until this build returns.
-
-### Step 4: checks after the deployment
+### Step 5: checks after the deployment
 
 In the deploy log, in this order:
 1. `tls_policy` with `"pq":true`, `"node":"22.24.0"`, `"openssl":"3.5.10"`.
 2. One `tls_upstream` line each for `postgres`, `solana-rpc` and `evm-rpc:base-sepolia`.
 3. `niara_wallet_program` with `"label":"w7j-2026-12-16"`.
 4. `niara_exchange_program` with `"label":"2026-11-14-deadline-ignored"`. The program is
-   not upgraded yet (step 5). This build sends the 48-byte `settle`, which that build
+   not upgraded yet (step 6). This build sends the 48-byte `settle`, which that build
    accepts, ignoring the deadline. The engine's off-chain margins still hold.
 5. `settlement_code` for `base-sepolia`: `"address":"0xfDEF67ED2B3b0B30e16dB4834a7Ff74eB0C5c8dE"`,
    `"label":"niara-contracts-477b109-redeploy-phase1"`,
    `"codeHash":"0x126ff65263fe3bc49dd8fdedd32aec712cc7dee110e59614724bf911bb48a241"`.
 6. `worker_starting` for `solana-devnet` and `base-sepolia`, then `serving`.
-7. No `settlement_paused`, `refused_to_start`, `startup_failed` or `solana_program_mismatch`.
+7. No `settlement_paused`, `refused_to_start`, `startup_failed` or `solana_program_mismatch`,
+   and no `settlement_changed_orders_cancelled` at this start (step 3 already cancelled the
+   old stamp's orders).
 
 Then `/health`:
 
@@ -632,9 +692,9 @@ address, with `settlementEnabled: true`. A first Base Sepolia trade (for example
 **If a check fails:** `settlement_code_unknown` means the row or the contract is not the one
 above: fix the row (then restart) or stop and compare with the chain. An unknown
 niara_exchange program pauses Solana only. Either way the paused chain sends nothing, so
-there is time to look. Roll back (step 3) only if the service does not serve.
+there is time to look. Roll back (steps 4 and 2) only if the service does not serve.
 
-### Step 5, later: the niara_exchange upgrade on devnet (niara-exchange-solana)
+### Step 6, later: the niara_exchange upgrade on devnet (niara-exchange-solana)
 
 When the E4p program (`845946a`) is deployed (an `extend` of the program account, then the
 upgrade), the next check (within `NIARA_EXCHANGE_PROGRAM_CHECK_SECS`, 300 s) must log

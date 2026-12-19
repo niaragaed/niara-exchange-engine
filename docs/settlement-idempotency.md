@@ -87,7 +87,11 @@ E4a3g: the replay guard is per contract. Base Sepolia's NiaraSettlement moves to
 `0xfDEF67ED2B3b0B30e16dB4834a7Ff74eB0C5c8dE` (niara-contracts 477b109, the deadline
 version) in the E4d window, whose `settledMatches` starts empty: no Base Sepolia match may
 be pending or settling across the switch (`docs/deploy-railway.md` §8, step 0). The
-address the engine uses is `public.chains.settlement_program` only (§7).
+address the engine uses is `public.chains.settlement_program` only (§7). E4a3h: an order
+admitted under the old contract never settles through the new one. Each order records its
+address (`orders.settlement_program`), the worker refuses a match of another address
+(final, `settlement_changed`, nothing sent), and the service cancels those orders when the
+row changes (`docs/decisions.md`, "Settlement address per order").
 
 **Verdict: both chains reject a second settlement of the same match id. No program or
 contract fix is needed.** One documentation nit, not a defect: the NatSpec at

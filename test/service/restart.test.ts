@@ -6,7 +6,7 @@ import { persistEvents, persistPlacement } from "../../src/service/persist.ts";
 import { rebuildEngine } from "../../src/service/rebuild.ts";
 import type { Catalog } from "../../src/service/catalog.ts";
 import { resetData, startPglite, type TestDb } from "../db/pglite.ts";
-import { CHAIN_MIN, LOT, MARGIN, MARKETS, QUOTE, apply, commandArb, type Command, type Context, type Sink } from "../engine/commands.ts";
+import { CHAIN_MIN, LOT, MARGIN, MARKETS, QUOTE, SETTLEMENT, apply, commandArb, type Command, type Context, type Sink } from "../engine/commands.ts";
 import { seededUuidV4 } from "../engine/helpers.ts";
 
 /**
@@ -25,7 +25,7 @@ async function seed(): Promise<void> {
       `update public.chains set settlement_program = $2, quote_asset = $3, min_order_notional = $4 where id = $1`,
       [
         chain,
-        chain === "solana-devnet" ? "TEST-PROGRAM" : "0x00000000000000000000000000000000005E7701",
+        SETTLEMENT[chain],
         QUOTE[chain],
         CHAIN_MIN[chain].toString(),
       ],

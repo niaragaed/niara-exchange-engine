@@ -2,7 +2,9 @@ import { scrubUrls } from "../net/url-secrets.ts";
 import type { SentAttempt, SignedAttempt } from "../adapters/settlement-adapter.ts";
 import type { ChainId } from "../chains.ts";
 import type { Match, Side } from "../engine/types.ts";
+import type { StoredIntent } from "../intents/reverify.ts";
 import type { Queryable } from "./database.ts";
+import { ORDER_COLUMNS, loadWebAuthnAssertions, toOrderRow, type RawOrder } from "./repository.ts";
 
 /**
  * Settlement worker reads and writes (run as service_role by the caller). Settlement
@@ -33,6 +35,12 @@ export interface MatchToSettle {
   match: Match;
   /** The buy and the sell order's signers (passkey re-checks before settlement, W6). */
   signers: { buyer: OrderSigner; seller: OrderSigner };
+  /**
+   * The settlement program/contract each order was admitted under
+   * (`orders.settlement_program`, E4a3h): the worker settles only when both are the
+   * chain's current one.
+   */
+  settlementPrograms: { buyer: string; seller: string };
   status: MatchStatus;
   attempts: number;
   /**
@@ -77,6 +85,8 @@ export async function nextMatchToSettle(tx: Queryable, chains: readonly ChainId[
     buy_signer: string | null;
     sell_scheme: OrderSigner["scheme"];
     sell_signer: string | null;
+    buy_settlement: string;
+    sell_settlement: string;
   }>(
     `select m.id::text, m.seq::text, m.chain_id, m.asset, b.payment_asset, m.buy_order::text, m.sell_order::text,
             m.maker_order::text, b.wallet as buyer, s.wallet as seller,
@@ -86,7 +96,8 @@ export async function nextMatchToSettle(tx: Queryable, chains: readonly ChainId[
             st.status::text as settlement_status, st.tx_hash,
             encode(st.signed_tx, 'hex') as signed_tx, st.last_valid_block_height::text, st.evm_nonce::text,
             b.signature_scheme::text as buy_scheme, encode(b.signer_public_key, 'hex') as buy_signer,
-            s.signature_scheme::text as sell_scheme, encode(s.signer_public_key, 'hex') as sell_signer
+            s.signature_scheme::text as sell_scheme, encode(s.signer_public_key, 'hex') as sell_signer,
+            b.settlement_program as buy_settlement, s.settlement_program as sell_settlement
        from public.matches m
        join public.orders b on b.id = m.buy_order
        join public.orders s on s.id = m.sell_order
@@ -105,6 +116,7 @@ export async function nextMatchToSettle(tx: Queryable, chains: readonly ChainId[
       buyer: { scheme: row.buy_scheme, publicKey: row.buy_signer === null ? null : Uint8Array.from(Buffer.from(row.buy_signer, "hex")) },
       seller: { scheme: row.sell_scheme, publicKey: row.sell_signer === null ? null : Uint8Array.from(Buffer.from(row.sell_signer, "hex")) },
     },
+    settlementPrograms: { buyer: row.buy_settlement, seller: row.sell_settlement },
     lastAttempt:
       row.settlement_status === "submitted" && row.tx_hash !== null
         ? {
@@ -266,4 +278,38 @@ export async function loadSettlement(tx: Queryable, matchId: string): Promise<Se
     txHash: row.tx_hash,
     error: row.error,
   };
+}
+
+/**
+ * The signed fields of `orderIds` as stored, with a passkey order's intent assertion: what
+ * the worker verifies again against the chain's current settlement program before a send
+ * (E4a3h, `signedFor`). Internal: never served.
+ */
+export async function loadStoredIntents(tx: Queryable, orderIds: readonly string[]): Promise<Map<string, StoredIntent>> {
+  const r = await tx.query<RawOrder>(`select ${ORDER_COLUMNS} from public.orders where id::text = any($1::text[])`, [orderIds]);
+  const out = new Map<string, StoredIntent>();
+  for (const raw of r.rows) {
+    const o = toOrderRow(raw);
+    const scheme = o.signatureScheme ?? "ed25519";
+    out.set(o.id, {
+      orderId: o.id,
+      version: o.intentVersion,
+      chain: o.chain,
+      wallet: o.wallet,
+      side: o.side,
+      asset: o.asset,
+      quantity: o.quantity,
+      lotSize: o.lotSize,
+      limitPrice: o.limitPrice,
+      paymentAsset: o.paymentAsset,
+      nonce: o.nonce,
+      expiresAt: o.expiresAt,
+      timeInForce: o.timeInForce ?? "GTC",
+      displayQuantity: o.displayQuantity ?? null,
+      scheme,
+      signature: o.intentSignature,
+      assertion: scheme === "webauthn" ? ((await loadWebAuthnAssertions(tx, o.id)).intent ?? null) : null,
+    });
+  }
+  return out;
 }

@@ -43,6 +43,14 @@ import type { Market, Match, OrderInput, Side } from "./types.ts";
  *   the last slice is the remainder, which follows the remainder rule.
  * - Priority is the order's `priority`: its seq at arrival, a later sequence after each
  *   slice refresh. The public book shows visible slices only.
+ * - Settlement program (E4a3h): an order is accepted, and two orders are matched, only
+ *   when the order was admitted under the market's current settlement program/contract
+ *   (`OrderInput.settlement` equal to `Market.settlement`). An order of another one met
+ *   while matching (a resting maker, or an order re-entering after a failed match) is
+ *   cancelled (`settlement_changed`): it can never settle where it was signed to.
+ *   `cancelSettlementChanged` cancels all of them at once when the address changes. A
+ *   market without one ("", the chain frozen) accepts and matches nothing, and cancels
+ *   nothing: its orders wait for the address to come back or change.
  */
 
 export type RejectReason =
@@ -60,13 +68,20 @@ export type RejectReason =
   | "invalid_time_in_force"
   | "invalid_display_quantity"
   | "iceberg_requires_gtc"
-  | "display_below_min_notional";
+  | "display_below_min_notional"
+  | "settlement_changed";
 
 export type CancelRejectReason = "unknown_order" | "not_owner" | "not_live";
 
 export type OrderStatus = "open" | "partially_filled" | "filled" | "cancelled" | "expired" | "stale";
 
-export type CancelReason = "by_wallet" | "self_trade_prevention" | "below_min_notional" | "ioc_unfilled" | "passkey_removed";
+export type CancelReason =
+  | "by_wallet"
+  | "self_trade_prevention"
+  | "below_min_notional"
+  | "ioc_unfilled"
+  | "passkey_removed"
+  | "settlement_changed";
 
 export interface OrderView extends OrderInput {
   /** Arrival position in the engine, from 1: the time in price-time priority. */
@@ -353,7 +368,14 @@ export class MatchingEngine {
     const book = this.books.get(key)!;
     const market = this.markets.get(key)!;
     const opposite = taker.input.side === "buy" ? book.asks : book.bids;
-    while (remainingOf(taker) > 0n) {
+    // E4a3h: nothing pairs while the chain has no settlement program; an order of another
+    // program than the current one never trades again.
+    const frozen = market.settlement === "";
+    if (!frozen && taker.input.settlement !== market.settlement) {
+      this.cancelUnsettleable(taker, events);
+      return;
+    }
+    while (!frozen && remainingOf(taker) > 0n) {
       const maker = opposite[0];
       if (!maker) break;
       if (!this.live(maker, now)) {
@@ -363,6 +385,12 @@ export class MatchingEngine {
         continue;
       }
       if (!crosses(taker.input, maker.input)) break;
+      // A crossing maker of another program would block the book: it leaves it for good.
+      if (maker.input.settlement !== market.settlement) {
+        opposite.shift();
+        this.cancelUnsettleable(maker, events);
+        continue;
+      }
       if (maker.input.wallet === taker.input.wallet) {
         taker.status = "cancelled";
         events.push({
@@ -539,6 +567,26 @@ export class MatchingEngine {
     return [{ type: "order_stale", orderId, remaining: remainingOf(o) }];
   }
 
+  /**
+   * E4a3h: cancels (`settlement_changed`) every open, partially filled or stale order
+   * admitted under another settlement program/contract than its market's current one.
+   * Markets without one ("", the chain frozen) are left alone. In arrival order. Called
+   * whenever the markets were (re)loaded: on start and at each refresh.
+   */
+  cancelSettlementChanged(): Extract<EngineEvent, { type: "order_cancelled" }>[] {
+    const events: Extract<EngineEvent, { type: "order_cancelled" }>[] = [];
+    const candidates = [...this.orders.values()]
+      .filter((o) => o.status === "open" || o.status === "partially_filled" || o.status === "stale")
+      .sort((a, b) => a.seq - b.seq);
+    for (const o of candidates) {
+      const market = this.markets.get(marketKey(o.input.chain, o.input.asset));
+      if (!market || market.settlement === "" || o.input.settlement === market.settlement) continue;
+      this.removeFromBook(o);
+      this.cancelUnsettleable(o, events);
+    }
+    return events;
+  }
+
   /** Removes every resting order that is no longer matchable at `now`. */
   expire(now: number): EngineEvent[] {
     assertTime(now);
@@ -634,6 +682,7 @@ export class MatchingEngine {
         chain: r.chain,
         asset: r.asset,
         paymentAsset: r.paymentAsset,
+        settlement: r.settlement,
         wallet: r.wallet,
         side: r.side,
         quantity: r.quantity,
@@ -722,12 +771,14 @@ export class MatchingEngine {
     skip: ReadonlySet<string> = new Set(),
   ): OrderView[] {
     const book = this.books.get(marketKey(incoming.chain, incoming.asset));
-    if (!book) return [];
+    const market = this.markets.get(marketKey(incoming.chain, incoming.asset));
+    if (!book || !market) return [];
     const out: OrderView[] = [];
     for (const o of incoming.side === "buy" ? book.asks : book.bids) {
       if (out.length >= limit) break;
       if (!crosses(incoming as OrderInput, o.input)) break;
-      if (!this.live(o, now) || skip.has(o.input.id)) continue;
+      // An order of another settlement program is never matched (it is cancelled instead).
+      if (!this.live(o, now) || skip.has(o.input.id) || o.input.settlement !== market.settlement) continue;
       out.push(view(o));
     }
     return out;
@@ -755,6 +806,9 @@ export class MatchingEngine {
     if (market.assetClass !== "equity") return "not_order_book_asset";
     if (market.status !== "approved") return "market_not_approved";
     if (input.paymentAsset !== market.quoteAsset) return "wrong_payment_asset";
+    // Admitted under another program than the current one (the row changed since), or
+    // the chain has none now.
+    if (market.settlement === "" || input.settlement !== market.settlement) return "settlement_changed";
     if (input.lotSize !== market.lotSize) return "lot_size_mismatch";
     if (input.timeInForce !== undefined && input.timeInForce !== "GTC" && input.timeInForce !== "IOC") return "invalid_time_in_force";
     if (input.quantity <= 0n) return "invalid_quantity";
@@ -806,6 +860,12 @@ export class MatchingEngine {
   private cancelIocRemainder(o: OrderState, events: EngineEvent[]): void {
     o.status = "cancelled";
     events.push({ type: "order_cancelled", orderId: o.input.id, reason: "ioc_unfilled", remaining: remainingOf(o) });
+  }
+
+  /** Cancels an order (already out of the book) admitted under another settlement program than its market's. */
+  private cancelUnsettleable(o: OrderState, events: EngineEvent[]): void {
+    o.status = "cancelled";
+    events.push({ type: "order_cancelled", orderId: o.input.id, reason: "settlement_changed", remaining: remainingOf(o) });
   }
 
   /** Cancels an order's remainder (already out of the book) for being below the minimum. */

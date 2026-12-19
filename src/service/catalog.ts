@@ -79,6 +79,8 @@ export function buildCatalog(chainRows: readonly ChainRow[], listings: readonly 
         quoteAsset: chain.quoteAsset ?? "",
         lotSize: l.lotSize,
         minOrderNotional: chain.minOrderNotional,
+        // E4a3h: only orders admitted under it trade; "" (no program) trades nothing.
+        settlement: chain.settlementProgram ?? "",
       });
       shown.push({
         chain: l.chain,

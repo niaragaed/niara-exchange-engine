@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { EngineInvariantError, MatchingEngine, type OrderView, type RestoredOrder } from "../../src/engine/engine.ts";
-import { MARGIN, MARKETS, apply, commandArb, marketOf, type Command, type Context } from "./commands.ts";
+import { MARGIN, MARKETS, SETTLEMENT, apply, commandArb, marketOf, type Command, type Context } from "./commands.ts";
 import { NOW, seededUuidV4 } from "./helpers.ts";
 
 function freshEngine(newMatchId: () => string): MatchingEngine {
@@ -17,6 +17,7 @@ function toRestored(o: OrderView): RestoredOrder {
     chain: o.chain,
     asset: o.asset,
     paymentAsset: o.paymentAsset,
+    settlement: o.settlement,
     wallet: o.wallet,
     side: o.side,
     quantity: o.quantity,
@@ -45,6 +46,7 @@ const order = (id: string, over: Partial<RestoredOrder> = {}): RestoredOrder => 
   chain: MARKETS[0]!.chain,
   asset: MARKETS[0]!.asset,
   paymentAsset: "TEST-USDT",
+  settlement: SETTLEMENT["solana-devnet"],
   wallet: "TEST-WALLET-A",
   side: "sell",
   quantity: 500n,
@@ -82,6 +84,7 @@ describe("restore", () => {
         chain: MARKETS[0]!.chain,
         asset: MARKETS[0]!.asset,
         paymentAsset: "TEST-USDT",
+        settlement: SETTLEMENT["solana-devnet"],
         wallet: "TEST-WALLET-B",
         side: "buy",
         quantity: 600n,

@@ -36,7 +36,7 @@ describe("listing metadata migration", () => {
       onFatal: () => undefined,
     }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(SchemaNotReadyError);
-    expect((err as SchemaNotReadyError).missing).toEqual(["20261122120000_listing_metadata", "20261124120000_time_in_force", "20261127120000_iceberg_orders", "20261206120000_webauthn_signatures", "20261217120000_settlement_attempts"]);
+    expect((err as SchemaNotReadyError).missing).toEqual(["20261122120000_listing_metadata", "20261124120000_time_in_force", "20261127120000_iceberg_orders", "20261206120000_webauthn_signatures", "20261217120000_settlement_attempts", "20261219120000_order_settlement_program"]);
   });
 
   it("applies over existing listings (null metadata), and checks what is stored", async () => {

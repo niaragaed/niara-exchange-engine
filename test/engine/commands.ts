@@ -10,6 +10,7 @@ import { getAddress } from "viem";
 import type { ChainId } from "../../src/chains.ts";
 import type { EngineEvent, MatchingEngine, PlaceResult } from "../../src/engine/engine.ts";
 import type { Market, OrderInput, Side } from "../../src/engine/types.ts";
+import { SOL_PROGRAM } from "../intents/fixtures.ts";
 
 export const MARGIN = 60;
 export const LOT = 100n;
@@ -17,6 +18,11 @@ export const LOT = 100n;
 export const QUOTE = {
   "solana-devnet": "TEST-USDT",
   "base-sepolia": getAddress("0x000000000000000000000000000000000000d001"),
+} as const;
+/** Settlement program per chain (patterned test values; the EVM one checksummed, as admission returns it). */
+export const SETTLEMENT = {
+  "solana-devnet": SOL_PROGRAM,
+  "base-sepolia": getAddress("0x00000000000000000000000000000000005E7701"),
 } as const;
 /** Minimum notional per chain (the `chains` table holds it per chain). */
 export const CHAIN_MIN = { "solana-devnet": 5n, "base-sepolia": 0n } as const;
@@ -37,6 +43,7 @@ export function marketOf(i: number): Market {
     quoteAsset: QUOTE[m.chain],
     lotSize: LOT,
     minOrderNotional: CHAIN_MIN[m.chain],
+    settlement: SETTLEMENT[m.chain],
   };
 }
 
@@ -90,6 +97,7 @@ export async function apply(engine: MatchingEngine, c: Command, ctx: Context, si
         chain: m.chain as ChainId,
         asset: m.asset,
         paymentAsset: QUOTE[m.chain],
+        settlement: SETTLEMENT[m.chain],
         wallet: WALLETS[c.wallet]!,
         side: c.side,
         quantity: BigInt(c.lots) * LOT,

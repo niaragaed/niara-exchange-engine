@@ -7,7 +7,7 @@ import { asServiceRole, ChainKindMismatchError, insertMatch, insertOrder, loadCh
 import { recordSignedAttempt } from "../../src/db/settlements.ts";
 import { randomMatchId } from "../../src/engine/random-id.ts";
 import type { Match } from "../../src/engine/types.ts";
-import { DAY, EVM_ASSET, EVM_USDT, SOL_ASSET, SOL_USDT, evmSigner, solanaSigner } from "../intents/fixtures.ts";
+import { DAY, EVM_ASSET, EVM_SETTLEMENT, EVM_USDT, SOL_ASSET, SOL_PROGRAM, SOL_USDT, evmSigner, solanaSigner } from "../intents/fixtures.ts";
 import { startPglite, type TestDb } from "./pglite.ts";
 
 /**
@@ -86,12 +86,13 @@ beforeAll(async () => {
   t = await startPglite();
   solWallets = [(await solanaSigner()).wallet, (await solanaSigner()).wallet];
   evmWallets = [evmSigner().wallet, evmSigner().wallet];
-  // As a later migration adding two chains would: widen the id list, insert them with their kind.
+  // As a later migration adding two chains would: widen the id list, insert them with their
+  // kind (and, once deployed, their settlement program: orders are admitted under it).
   await t.pglite.exec(`
     alter table public.chains drop constraint chains_id_check;
-    insert into public.chains (id, kind, caip2, evm_chain_id) values
-      ('${TEST_SOLANA}', 'solana', 'solana:TEST-LOCALNET-GENESIS-000000', null),
-      ('${TEST_EVM}', 'evm', 'eip155:31337', 31337);
+    insert into public.chains (id, kind, caip2, evm_chain_id, settlement_program) values
+      ('${TEST_SOLANA}', 'solana', 'solana:TEST-LOCALNET-GENESIS-000000', null, '${SOL_PROGRAM}'),
+      ('${TEST_EVM}', 'evm', 'eip155:31337', 31337, '${EVM_SETTLEMENT}');
   `);
   await t.pglite.query(
     `insert into public.listings (chain_id, asset, issuer, asset_class, status, cashback_eligible, doc_hash, asset_decimals, lot_size) values

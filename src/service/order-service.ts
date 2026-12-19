@@ -540,8 +540,46 @@ export class OrderService {
     });
     const service = new OrderService(deps, engine, catalog);
     service.logSkipped();
+    // E4a3h: the orders admitted under a settlement program the rows no longer name leave
+    // the book before anything else runs.
+    const cancelled = await service.exclusive(async (tx) => {
+      await service.cancelSettlementChanged(tx, "startup");
+      return { status: 200, body: {} };
+    });
+    if (cancelled.status !== 200) throw new Error(`could not cancel the orders of a changed settlement program (status ${cancelled.status})`);
     deps.log?.("service_started", { openOrders: engine.exportState().orders.length, markets: catalog.markets.length });
     return service;
+  }
+
+  /**
+   * E4a3h: cancels (`settlement_changed`) every open, partially filled or stale order
+   * admitted under another settlement program/contract than its chain's current one
+   * (`MatchingEngine.cancelSettlementChanged`), in the caller's transaction (caller holds
+   * the mutex). One `settlement_changed_orders_cancelled` line per chain: the current
+   * address, the count, the count per address the orders were admitted under, and their ids.
+   */
+  private async cancelSettlementChanged(tx: Queryable, source: "startup" | "refresh" | "failed_match"): Promise<void> {
+    const events = this.engine.cancelSettlementChanged();
+    if (events.length === 0) return;
+    await persistEvents(tx, this.engine, events);
+    const byChain = new Map<ChainId, OrderView[]>();
+    for (const e of events) {
+      const o = this.engine.getOrder(e.orderId)!;
+      byChain.set(o.chain, [...(byChain.get(o.chain) ?? []), o]);
+    }
+    for (const [chain, orders] of byChain) {
+      const admittedUnder: Record<string, number> = {};
+      for (const o of orders) admittedUnder[o.settlement] = (admittedUnder[o.settlement] ?? 0) + 1;
+      this.deps.log?.("settlement_changed_orders_cancelled", {
+        source,
+        chain,
+        chainId: CHAINS[chain].caip2,
+        settlementProgram: this.catalog.chains.get(chain)?.settlementProgram ?? null,
+        cancelled: orders.length,
+        admittedUnder,
+        orders: orders.map((o) => o.id),
+      });
+    }
   }
 
   /** The admission config of a chain, as last read from `chains`. */
@@ -1170,6 +1208,9 @@ export class OrderService {
             .flatMap((id) => this.engine.cancelUnsigned(id, "passkey_removed")),
         );
         await persistEvents(tx, this.engine, after);
+        // E4a3h: a match refused for a changed settlement program left its orders stale (fault
+        // none): they can never settle where they were signed to, so they are cancelled now.
+        await this.cancelSettlementChanged(tx, "failed_match");
         this.deps.log?.("match_failed", {
           matchId: match.id,
           fault: failed.fault,
@@ -1377,6 +1418,8 @@ export class OrderService {
       }
       this.catalog = catalog;
       this.logSkipped();
+      // E4a3h: a row that names a new settlement program cancels the orders of the old one.
+      await this.cancelSettlementChanged(tx, "refresh");
       return { status: 200, body: { markets: catalog.markets.length } };
     });
   }

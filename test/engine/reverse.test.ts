@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { EngineInvariantError, MatchingEngine, type PlaceResult } from "../../src/engine/engine.ts";
 import type { Match } from "../../src/engine/types.ts";
-import { ASSET, CHAIN, DAY, LOT, NOW, market, order, seededUuidV4 } from "./helpers.ts";
+import { ASSET, CHAIN, DAY, LOT, NOW, PROGRAM, market, order, seededUuidV4 } from "./helpers.ts";
 
 /**
  * MatchingEngine.reverse: a match failed after both orders were filled. Nothing
@@ -119,7 +119,7 @@ describe("reverse", () => {
   it("works after a restart: a filled order with quantity in flight is restored out of the book", () => {
     const e = new MatchingEngine({ newMatchId: seededUuidV4(4) });
     e.upsertMarket(market());
-    const base = { chain: CHAIN, asset: ASSET, paymentAsset: "TEST-USDT", quantity: 10n * LOT, lotSize: LOT, limitPrice: 1_000n, expiresAt: NOW + DAY };
+    const base = { chain: CHAIN, asset: ASSET, paymentAsset: "TEST-USDT", settlement: PROGRAM, quantity: 10n * LOT, lotSize: LOT, limitPrice: 1_000n, expiresAt: NOW + DAY };
     e.restore({
       orders: [
         { ...base, id: "b", wallet: "bob", side: "buy", seq: 1, filledQuantity: 10n * LOT, status: "filled" },

@@ -11,7 +11,7 @@ import { createApp } from "../../src/service/http.ts";
 import { OrderService } from "../../src/service/order-service.ts";
 import { closeStarted, closeAfterTest } from "../helpers/teardown.ts";
 import { DAY, EVM_ASSET, EVM_SETTLEMENT, EVM_USDT, SOL_ASSET, SOL_PROGRAM, SOL_USDT, evmSigner, solanaSigner } from "../intents/fixtures.ts";
-import { applyMigration, startPglite, type TestDb } from "./pglite.ts";
+import { applyMigration, applyMigrationsAfter, startPglite, type TestDb } from "./pglite.ts";
 
 /**
  * Migration 20261217120000 (E4a3e): the attempt metadata stored before a settlement's
@@ -124,7 +124,7 @@ describe("migration 20261217120000_settlement_attempts", () => {
   let legacy: Match;
 
   it("is named as missing before, applies in ONE transaction over legacy rows (one submitted, 7 confirmed, as in production), which stay valid with no metadata", async () => {
-    expect(await missingMigrations(t.db)).toEqual(["20261217120000_settlement_attempts"]);
+    expect(await missingMigrations(t.db)).toEqual(["20261217120000_settlement_attempts", "20261219120000_order_settlement_program"]);
     // E4a3f: the 7 confirmed rows production holds, written before the migration: id only.
     const confirmed: Match[] = [];
     for (let i = 0; i < 7; i += 1) {
@@ -156,6 +156,9 @@ describe("migration 20261217120000_settlement_attempts", () => {
     await t.pglite.exec("begin");
     await applyMigration(t.pglite, MIGRATION);
     await t.pglite.exec("commit");
+    expect(await missingMigrations(t.db)).toEqual(["20261219120000_order_settlement_program"]);
+    // E4a3h's migration too (every order here is filled): the current repository reads its column.
+    await applyMigrationsAfter(t.pglite, MIGRATION);
     expect(await missingMigrations(t.db)).toEqual([]);
     expect(await stored(legacy.id)).toEqual({ status: "submitted", tx_hash: "TEST-LEGACY-SIG", signed_tx: null, lvbh: null, nonce: null });
     for (const [i, m] of confirmed.entries()) {

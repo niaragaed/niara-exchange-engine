@@ -29,6 +29,8 @@ export const OTHER_CHAIN: ChainId = "base-sepolia";
 export const ASSET = "TEST-EQUITY-A";
 export const ASSET_B = "TEST-EQUITY-B";
 export const USDT = "TEST-USDT";
+/** The chain's settlement program in these tests (a label, not a real program id). */
+export const PROGRAM = "TEST-PROGRAM";
 export const LOT = 100n;
 export const NOW = 1_800_000_000;
 export const DAY = 86_400;
@@ -42,6 +44,7 @@ export function market(overrides: Partial<Market> = {}): Market {
     quoteAsset: USDT,
     lotSize: LOT,
     minOrderNotional: 0n,
+    settlement: PROGRAM,
     ...overrides,
   };
 }
@@ -55,6 +58,7 @@ export function order(overrides: Partial<OrderInput> & Pick<OrderInput, "side" |
     chain: CHAIN,
     asset: ASSET,
     paymentAsset: USDT,
+    settlement: PROGRAM,
     quantity: 10n * LOT,
     limitPrice: 1_000n,
     lotSize: LOT,

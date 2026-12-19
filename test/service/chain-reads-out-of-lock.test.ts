@@ -439,6 +439,7 @@ describe("an unknown landing slot never under-counts the exposure (E4a3b)", () =
       db: t.db,
       adapters: { "solana-devnet": adapter },
       niaraWallets: niaraWalletDirectory(rpc, { ttlMs: 0, nowMs: Date.now }),
+      settlementProgram: (chain) => service.chainConfig(chain)?.settlementProgram ?? null,
       failMatch: async (f) => {
         failed.push(f.match.id);
         return { status: 200 };

@@ -12,7 +12,7 @@ import {
 import { sha256, toBase64url, type WebAuthnAssertion } from "../../src/intents/webauthn.ts";
 import { patternedSolanaAddress } from "../intents/fixtures.ts";
 import { testPasskey } from "../intents/passkey.ts";
-import { applyMigration, startPglite, type TestDb } from "./pglite.ts";
+import { applyMigration, applyMigrationsAfter, setTestSettlementPrograms, startPglite, type TestDb } from "./pglite.ts";
 
 /**
  * Migration 20261206120000_webauthn_signatures on PGlite (Postgres 17, real migrations):
@@ -103,7 +103,7 @@ afterAll(async () => {
 
 describe("applying the migration", () => {
   it("is named as missing before, applies in ONE transaction, and gives existing orders their chain's scheme", async () => {
-    expect(await missingMigrations(t.db)).toEqual(["20261206120000_webauthn_signatures", "20261217120000_settlement_attempts"]);
+    expect(await missingMigrations(t.db)).toEqual(["20261206120000_webauthn_signatures", "20261217120000_settlement_attempts", "20261219120000_order_settlement_program"]);
     // As the service built before the migration writes them: without the new columns.
     const oldInsert = (chain: string, asset: string, usdt: string, wallet: string) => {
       n += 1;
@@ -119,7 +119,14 @@ describe("applying the migration", () => {
     await t.pglite.exec("begin");
     await applyMigration(t.pglite, MIGRATION);
     await t.pglite.exec("commit");
-    expect(await missingMigrations(t.db)).toEqual(["20261217120000_settlement_attempts"]);
+    expect(await missingMigrations(t.db)).toEqual(["20261217120000_settlement_attempts", "20261219120000_order_settlement_program"]);
+    // The later migrations, for the rest of this file: the current repository reads their
+    // columns. 20261219120000 refuses while orders are live (their settlement program is not
+    // recorded): these two expire first, as production's would.
+    await t.pglite.query(`update public.orders set status = 'expired', cancel_reason = 'expired' where id = any($1::uuid[])`, [[old.id, oldEvm.id]]);
+    await setTestSettlementPrograms(t.pglite);
+    await applyMigrationsAfter(t.pglite, MIGRATION);
+    expect(await missingMigrations(t.db)).toEqual([]);
     expect((await asServiceRole(t.db, (tx) => loadOrder(tx, old.id)))!).toMatchObject({ signatureScheme: "ed25519", signerPublicKey: null });
     expect((await asServiceRole(t.db, (tx) => loadOrder(tx, oldEvm.id)))!).toMatchObject({ signatureScheme: "eip712", signerPublicKey: null });
   });

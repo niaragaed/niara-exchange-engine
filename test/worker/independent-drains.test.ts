@@ -8,7 +8,8 @@ import { randomMatchId } from "../../src/engine/random-id.ts";
 import type { Match } from "../../src/engine/types.ts";
 import { SettlementWorker, dependsOn, type WorkerOptions, type WorkerResult } from "../../src/worker/worker.ts";
 import { closeAfterTest, closeStarted } from "../helpers/teardown.ts";
-import { DAY, EVM_ASSET, EVM_USDT, SOL_ASSET, SOL_USDT, evmSigner, patternedSolanaAddress, solanaSigner } from "../intents/fixtures.ts";
+import { DAY, EVM_ASSET, EVM_SETTLEMENT, EVM_USDT, SOL_ASSET, SOL_PROGRAM, SOL_USDT, patternedSolanaAddress } from "../intents/fixtures.ts";
+import { signedOrder, signingEvmWallet, signingSolanaWallet } from "../helpers/signed-orders.ts";
 import { resetData, startPglite, type TestDb } from "../db/pglite.ts";
 
 /**
@@ -22,6 +23,8 @@ const SOL_ASSET_2 = patternedSolanaAddress(0x04);
 const SOL_ASSET_3 = patternedSolanaAddress(0x05);
 const EVM_ASSET_2 = "0x000000000000000000000000000000000000e002";
 const now = () => Math.floor(Date.now() / 1000);
+/** Each chain's settlement program in these tests (patterned test values, as in public.chains below). */
+const PROGRAMS: Partial<Record<ChainId, string>> = { "solana-devnet": SOL_PROGRAM, "base-sepolia": EVM_SETTLEMENT };
 
 let t: TestDb;
 let seq = 0;
@@ -77,6 +80,7 @@ function worker(adapters: Partial<Record<ChainId, SettlementAdapter>>, over: Par
         invalidate: () => undefined,
         passkeysOfMany: async () => new Map(),
       },
+      settlementProgram: (chain) => PROGRAMS[chain] ?? null,
       failMatch: async () => ({ status: 200 }),
       clock: now,
       sleep: async () => undefined,
@@ -102,12 +106,11 @@ async function seed(chain: ChainId, asset: string, seller: string, buyer: string
     paymentAsset: payment,
     expiresAt: now() + DAY,
     intentVersion: 1,
-    intentSignature: "TEST-SIGNATURE",
     filledQuantity: 10n,
     status: "filled" as const,
   };
-  const sell = { ...base, id: randomUUID(), seq: ++seq, side: "sell" as const, wallet: seller, nonce: seq.toString(16).padStart(32, "0") };
-  const buy = { ...base, id: randomUUID(), seq: ++seq, side: "buy" as const, wallet: buyer, nonce: seq.toString(16).padStart(32, "0") };
+  const sell = await signedOrder({ ...base, id: randomUUID(), seq: ++seq, side: "sell" as const, wallet: seller, nonce: seq.toString(16).padStart(32, "0") }, PROGRAMS[chain]!);
+  const buy = await signedOrder({ ...base, id: randomUUID(), seq: ++seq, side: "buy" as const, wallet: buyer, nonce: seq.toString(16).padStart(32, "0") }, PROGRAMS[chain]!);
   const match: Match = {
     id: randomMatchId(),
     sequence: seq,
@@ -169,8 +172,10 @@ beforeEach(async () => {
   await resetData(t.pglite);
   calls = [];
   logs = [];
-  sol = await Promise.all(Array.from({ length: 8 }, async () => (await solanaSigner()).wallet));
-  evm = Array.from({ length: 6 }, () => evmSigner().wallet);
+  sol = await Promise.all(Array.from({ length: 8 }, () => signingSolanaWallet()));
+  evm = Array.from({ length: 6 }, () => signingEvmWallet());
+  await t.pglite.query(`update public.chains set settlement_program = $1 where id = 'solana-devnet'`, [SOL_PROGRAM]);
+  await t.pglite.query(`update public.chains set settlement_program = $1 where id = 'base-sepolia'`, [EVM_SETTLEMENT]);
   await t.pglite.query(
     `insert into public.listings (chain_id, asset, issuer, asset_class, status, cashback_eligible, doc_hash, asset_decimals, lot_size) values
      ('solana-devnet', $1, 'TEST-ISSUER', 'equity', 'approved', true, repeat('ab', 32), 0, 1),

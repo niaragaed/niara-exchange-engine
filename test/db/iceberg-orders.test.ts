@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { insertOrder as insertOrderRow, loadOrder, loadSequences, missingMigrations, updateOrderState } from "../../src/db/repository.ts";
-import { applyMigration, resetData, startPglite, type TestDb } from "./pglite.ts";
+import { applyMigration, resetData, setTestSettlementPrograms, startPglite, type TestDb } from "./pglite.ts";
 
 /**
  * Migration 20261127120000_iceberg_orders on PGlite (Postgres 17, real migrations):
@@ -70,13 +70,13 @@ describe("applying the migration", () => {
   });
 
   it("is named as missing before, applies in ONE transaction, and leaves existing orders shown whole", async () => {
-    expect(await missingMigrations(t.db)).toEqual(["20261127120000_iceberg_orders", "20261206120000_webauthn_signatures", "20261217120000_settlement_attempts"]);
+    expect(await missingMigrations(t.db)).toEqual(["20261127120000_iceberg_orders", "20261206120000_webauthn_signatures", "20261217120000_settlement_attempts", "20261219120000_order_settlement_program"]);
     const old = await insert("partially_filled", {}, { quantity: 1000, filled: 300 });
     const before = await t.pglite.query("select side, price::text, quantity::text, orders::int from public.order_book");
     await t.pglite.exec("begin");
     await applyMigration(t.pglite, MIGRATION);
     await t.pglite.exec("commit");
-    expect(await missingMigrations(t.db)).toEqual(["20261206120000_webauthn_signatures", "20261217120000_settlement_attempts"]);
+    expect(await missingMigrations(t.db)).toEqual(["20261206120000_webauthn_signatures", "20261217120000_settlement_attempts", "20261219120000_order_settlement_program"]);
     const r = await t.pglite.query<Record<string, string | null>>(
       "select display_quantity::text as d, visible_quantity::text as v, priority_seq::text as p, book_quantity::text as b from public.orders where id = $1",
       [old],
@@ -96,6 +96,7 @@ describe("iceberg columns", () => {
   });
   beforeEach(async () => {
     await resetData(t.pglite);
+    await setTestSettlementPrograms(t.pglite);
     await seedListing();
   });
 

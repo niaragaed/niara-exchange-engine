@@ -21,6 +21,7 @@ import { SettlementWorker } from "../../src/worker/worker.ts";
 import { resetData, startPglite, type TestDb } from "../db/pglite.ts";
 import { MockEvmChain, T } from "../evm/mock-chain.ts";
 import { closeAfterTest, closeStarted } from "../helpers/teardown.ts";
+import { signedOrder, signingEvmWallet, signingKeypair } from "../helpers/signed-orders.ts";
 import { mockRpc } from "../solana/mock-rpc.ts";
 import { world, type World } from "../solana/world.ts";
 
@@ -42,12 +43,18 @@ let seq = 0;
 let failures: string[];
 let landings: { matchId: string; txHash: string; slot: bigint }[];
 const now = () => Math.floor(Date.now() / 1000);
+/** Each chain's settlement program here (public.chains is set to these in each describe). */
+const PROGRAMS: Partial<Record<ChainId, string>> = { "solana-devnet": PROGRAM_ID.toBase58(), "base-sepolia": getAddress(T.settlement) };
+/** The EVM seller and buyer: test keys generated per run, so their intents are really signed. */
+const EVM_SELLER = signingEvmWallet();
+const EVM_BUYER = signingEvmWallet();
 
 function newWorker(chain: ChainId, adapter: SettlementAdapter, landingSlot: (txHash: string) => Promise<bigint | null>): SettlementWorker {
   return new SettlementWorker({
     db: t.db,
     adapters: { [chain]: adapter },
     niaraWallets: niaraWalletDirectory(mockRpc(), { ttlMs: 0, nowMs: Date.now }),
+    settlementProgram: (c) => PROGRAMS[c] ?? null,
     failMatch: async (f) => {
       failures.push(`${f.match.id}: ${f.reason}`);
       return { status: 200 };
@@ -87,12 +94,11 @@ async function seed(chain: ChainId, m: Omit<Match, "id" | "sequence" | "buyOrder
     paymentAsset: m.paymentAsset,
     expiresAt: m.expiresAt,
     intentVersion: 1,
-    intentSignature: "TEST-SIGNATURE",
     filledQuantity: m.quantity,
     status: "filled" as const,
   };
-  const sell = { ...base, id: randomUUID(), seq: ++seq, side: "sell" as const, wallet: m.seller, nonce: seq.toString(16).padStart(32, "0") };
-  const buy = { ...base, id: randomUUID(), seq: ++seq, side: "buy" as const, wallet: m.buyer, nonce: seq.toString(16).padStart(32, "0") };
+  const sell = await signedOrder({ ...base, id: randomUUID(), seq: ++seq, side: "sell" as const, wallet: m.seller, nonce: seq.toString(16).padStart(32, "0") }, PROGRAMS[chain]!);
+  const buy = await signedOrder({ ...base, id: randomUUID(), seq: ++seq, side: "buy" as const, wallet: m.buyer, nonce: seq.toString(16).padStart(32, "0") }, PROGRAMS[chain]!);
   const match: Match = { ...m, id: randomUUID(), sequence: seq, buyOrderId: buy.id, sellOrderId: sell.id, makerOrderId: sell.id };
   await asServiceRole(t.db, async (tx) => {
     await insertOrder(tx, sell);
@@ -137,6 +143,8 @@ describe("Solana: killed while sending, a new worker reconciles", () => {
 
   beforeEach(async () => {
     w = world();
+    signingKeypair(w.seller);
+    signingKeypair(w.buyer);
     delete w.rpc.onSend; // a send lands only when the test says so (land)
     await t.pglite.query(`update public.chains set settlement_program = $1, quote_asset = $2 where id = 'solana-devnet'`, [PROGRAM_ID.toBase58(), w.usdt.toBase58()]);
     await t.pglite.query(
@@ -249,10 +257,10 @@ describe("EVM (Base Sepolia): killed while sending, a new worker reconciles", ()
     chain.genesisTime = BigInt(now()) - chain.block;
     chain.operators.add(operator.address.toLowerCase());
     chain.nativeBalances.set(operator.address.toLowerCase(), 10n ** 18n);
-    chain.fund(T.equity, T.seller, 100n * SHARE);
-    chain.fund(T.usdt, T.buyer, 1_000n * USDT);
-    chain.approve(T.equity, T.seller, T.settlement, 50n * SHARE);
-    chain.approve(T.usdt, T.buyer, T.settlement, 1_000n * USDT);
+    chain.fund(T.equity, EVM_SELLER, 100n * SHARE);
+    chain.fund(T.usdt, EVM_BUYER, 1_000n * USDT);
+    chain.approve(T.equity, EVM_SELLER, T.settlement, 50n * SHARE);
+    chain.approve(T.usdt, EVM_BUYER, T.settlement, 1_000n * USDT);
     client = await connectEvm("base-sepolia", chain.transport());
     await t.pglite.query(`update public.chains set settlement_program = $1, quote_asset = $2 where id = 'base-sepolia'`, [T.settlement, T.usdt]);
     await t.pglite.query(
@@ -266,8 +274,8 @@ describe("EVM (Base Sepolia): killed while sending, a new worker reconciles", ()
         chain: "base-sepolia",
         asset: getAddress(T.equity),
         paymentAsset: getAddress(T.usdt),
-        buyer: getAddress(T.buyer),
-        seller: getAddress(T.seller),
+        buyer: EVM_BUYER,
+        seller: EVM_SELLER,
         takerSide: "buy",
         quantity: 10n * SHARE,
         lotSize: SHARE,

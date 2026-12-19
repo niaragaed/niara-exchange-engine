@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { insertOrder as insertOrderRow, loadOrder, missingMigrations } from "../../src/db/repository.ts";
-import { applyMigration, resetData, startPglite, type TestDb } from "./pglite.ts";
+import { applyMigration, resetData, setTestSettlementPrograms, startPglite, type TestDb } from "./pglite.ts";
 
 /**
  * Migration 20261124120000_time_in_force on PGlite (Postgres 17, real migrations):
@@ -51,13 +51,13 @@ describe("applying the migration", () => {
   });
 
   it("is named as missing before, applies in ONE transaction, and makes existing orders GTC", async () => {
-    expect(await missingMigrations(t.db)).toEqual(["20261124120000_time_in_force", "20261127120000_iceberg_orders", "20261206120000_webauthn_signatures", "20261217120000_settlement_attempts"]);
+    expect(await missingMigrations(t.db)).toEqual(["20261124120000_time_in_force", "20261127120000_iceberg_orders", "20261206120000_webauthn_signatures", "20261217120000_settlement_attempts", "20261219120000_order_settlement_program"]);
     const old = await insert("open", { intent_version: 1 });
     // As `supabase db push` runs a migration file: inside one transaction.
     await t.pglite.exec("begin");
     await applyMigration(t.pglite, MIGRATION);
     await t.pglite.exec("commit");
-    expect(await missingMigrations(t.db)).toEqual(["20261127120000_iceberg_orders", "20261206120000_webauthn_signatures", "20261217120000_settlement_attempts"]);
+    expect(await missingMigrations(t.db)).toEqual(["20261127120000_iceberg_orders", "20261206120000_webauthn_signatures", "20261217120000_settlement_attempts", "20261219120000_order_settlement_program"]);
     const r = await t.pglite.query<{ tif: string }>("select time_in_force::text as tif from public.orders where id = $1", [old]);
     expect(r.rows[0]!.tif).toBe("gtc");
   });
@@ -72,6 +72,7 @@ describe("time_in_force and ioc_unfilled", () => {
   });
   beforeEach(async () => {
     await resetData(t.pglite);
+    await setTestSettlementPrograms(t.pglite);
     await seedListing();
   });
 

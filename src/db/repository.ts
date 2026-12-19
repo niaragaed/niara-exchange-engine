@@ -180,6 +180,13 @@ export interface OrderRow {
   signatureScheme?: SignatureScheme;
   /** webauthn only: the signing passkey (compressed P-256, 33 bytes). */
   signerPublicKey?: Uint8Array | null;
+  /**
+   * Migration 20261219120000 (E4a3h): the settlement program/contract the order was
+   * admitted under (the address its intent is signed for). Always read. The service always
+   * writes it; absent on insert, the database takes the chain's current
+   * `settlement_program` (the path of a service built before the migration).
+   */
+  settlementProgram?: string;
 }
 
 /**
@@ -200,7 +207,7 @@ export const ORDER_COLUMNS = `id::text, seq::text, chain_id, asset, side::text, 
   intent_version, intent_signature, filled_quantity::text, settled_quantity::text, released_quantity::text,
   voided_quantity::text, status::text, cancel_reason::text, cancel_signature, time_in_force::text,
   display_quantity::text, visible_quantity::text, priority_seq::text, signature_scheme::text,
-  encode(signer_public_key, 'hex') as signer_public_key`;
+  encode(signer_public_key, 'hex') as signer_public_key, settlement_program`;
 
 export interface RawOrder {
   id: string;
@@ -231,6 +238,7 @@ export interface RawOrder {
   signature_scheme: SignatureScheme;
   /** hex */
   signer_public_key: string | null;
+  settlement_program: string;
 }
 
 export function toOrderRow(o: RawOrder): OrderRow {
@@ -262,6 +270,7 @@ export function toOrderRow(o: RawOrder): OrderRow {
     prioritySeq: o.priority_seq === null ? null : Number(o.priority_seq),
     signatureScheme: o.signature_scheme,
     signerPublicKey: o.signer_public_key === null ? null : Uint8Array.from(Buffer.from(o.signer_public_key, "hex")),
+    settlementProgram: o.settlement_program,
   };
 }
 
@@ -389,14 +398,17 @@ export async function loadSequences(tx: Queryable): Promise<{ lastOrderSeq: numb
  * rebuilds the books in the original order.
  */
 export async function insertOrder(tx: Queryable, o: OrderRow): Promise<void> {
+  // Without a stamp the column is not named: the database fills it (as for a service built
+  // before migration 20261219120000). The service always passes it (persistPlacement).
+  const stamped = o.settlementProgram !== undefined;
   await tx.query(
     `insert into public.orders
        (id, seq, chain_id, asset, side, quantity, lot_size, limit_price, payment_asset, wallet, nonce,
         expires_at, intent_version, intent_signature, filled_quantity, status, cancel_reason, cancel_signature,
-        time_in_force, display_quantity, visible_quantity, priority_seq, signature_scheme, signer_public_key)
+        time_in_force, display_quantity, visible_quantity, priority_seq, signature_scheme, signer_public_key${stamped ? ", settlement_program" : ""})
      overriding system value
      values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, to_timestamp($12), $13, $14, $15, $16, $17, $18, $19,
-             $20, $21, $22, $23::public.signature_scheme, decode($24, 'hex'))`,
+             $20, $21, $22, $23::public.signature_scheme, decode($24, 'hex')${stamped ? ", $25" : ""})`,
     [
       o.id,
       o.seq,
@@ -422,6 +434,7 @@ export async function insertOrder(tx: Queryable, o: OrderRow): Promise<void> {
       o.prioritySeq ?? null,
       o.signatureScheme ?? null,
       o.signerPublicKey ? Buffer.from(o.signerPublicKey).toString("hex") : null,
+      ...(stamped ? [o.settlementProgram] : []),
     ],
   );
 }
@@ -543,6 +556,7 @@ export const REQUIRED_MIGRATIONS = [
   "20261127120000_iceberg_orders",
   "20261206120000_webauthn_signatures",
   "20261217120000_settlement_attempts",
+  "20261219120000_order_settlement_program",
 ] as const;
 
 /** The required migrations that are not applied yet (empty when the schema is ready). */
@@ -553,7 +567,8 @@ type MigrationKey =
   | "time_in_force"
   | "iceberg_orders"
   | "webauthn_signatures"
-  | "settlement_attempts";
+  | "settlement_attempts"
+  | "order_settlement_program";
 
 export async function missingMigrations(tx: Queryable): Promise<string[]> {
   const r = await tx.query<Record<MigrationKey, boolean>>(
@@ -573,7 +588,10 @@ export async function missingMigrations(tx: Queryable): Promise<string[]> {
                 and column_name in ('signed_tx', 'last_valid_block_height', 'evm_nonce'))
             and exists (select 1 from pg_catalog.pg_trigger
                          where tgrelid = 'public.settlements'::regclass and tgname = 'settlements_attempt_kind'
-                           and not tgisinternal) as settlement_attempts`,
+                           and not tgisinternal) as settlement_attempts,
+            exists (select 1 from information_schema.columns
+                     where table_schema = 'public' and table_name = 'orders' and column_name = 'settlement_program'
+                       and is_nullable = 'NO') as order_settlement_program`,
   );
   const row = r.rows[0];
   return REQUIRED_MIGRATIONS.filter((m) => row?.[m.slice(15) as MigrationKey] !== true);

@@ -202,6 +202,7 @@ describe("order admission (the server function's gate)", () => {
       quoteAsset: SOL_USDT,
       lotSize: 1_000_000n,
       minOrderNotional: 0n,
+      settlement: SOL_PROGRAM,
     });
     engine.place(sell.order, NOW);
     const r = engine.place(buy.order, NOW);

@@ -1,4 +1,4 @@
-# Proposed spec edits: passkey-signed orders (E4a), aggregate coverage (E4a2), settlement restart rules (E4a3e) and the settle deadline (E4a3g)
+# Proposed spec edits: passkey-signed orders (E4a), aggregate coverage (E4a2), settlement restart rules (E4a3e), the settle deadline (E4a3g) and the settlement address per order (E4a3h)
 
 For `niara-exchange-solana/EXCHANGE-MULTICHAIN-DESIGN.md`, which is edited only in that
 repo. Founder decisions W1-W9 of 2026-12-06 (`docs/wallet-settlement-design.md` §6.4, §7).
@@ -39,6 +39,12 @@ margin "from the EVM side's measurement", which is given here. The engine side i
 as of 2026-12-19 (niara-exchange-solana `de092e1`).
 
 ---
+
+E4a3h binds every order to the settlement program or contract it was admitted under
+(Edits 22 to 25): `orders.settlement_program`, the `settlement_changed` cancel reason, the
+worker's refusal and the automatic cancel when `chains.settlement_program` changes. The
+engine side is in `docs/decisions.md` ("Settlement address per order"). Line numbers for
+Edits 22 to 25 refer to the spec as of 2026-12-19 (niara-exchange-solana `de092e1`).
 
 ## §2 Architecture overview
 
@@ -364,6 +370,24 @@ Append:
 
 ---
 
+### Edit 22: new bullet after "Status." (Edit 4), the settlement address in the signature
+
+Add:
+
+> **The intent binds the settlement address.** The EIP-712 domain's `verifyingContract`
+> is the chain's NiaraSettlement, and the Solana text's `Program:` line is the
+> niara_exchange program id. A passkey's challenge is the hash of that same text, so it
+> binds the program too. Until on-chain intent verification exists, the binding is
+> enforced off-chain. Admission checks the intent against `chains.settlement_program`,
+> and the order records that address (`orders.settlement_program`, §5). The worker refuses
+> a match whose orders carry another address than the current row, or whose stored
+> signature does not verify for it (final, `settlement_changed`). On-chain intent
+> verification (contracts v2, the signed-intents milestone) must keep the binding:
+> NiaraSettlement computes its domain separator with `address(this)`, and
+> niara_exchange checks that the `Program:` line equals its own program id. Then an
+> intent signed for a replaced contract or program cannot settle through its successor
+> even if the operator sends it.
+
 ## §4.2 EVM vs Solana differences (intentional)
 
 ### Edit 20: new bullet under "Aligned on both chains" (line ~1375)
@@ -423,6 +447,46 @@ After "`settlement_program` and `quote_asset` (USDT) stay null until deployed." 
 > replay guard and needs new allowances: no match of that chain may be pending or
 > settling across the change, and orders signed for the old address are cancelled
 > first.
+
+### Edit 23: `orders(...)` table (line ~1328), the settlement address per order
+
+Add `settlement_program` to the column list (after Edit 7's columns), and append:
+
+> `settlement_program` is the `chains.settlement_program` in force when the order was
+> admitted: the program or contract its intent is signed for (§3.6). It is not null and
+> immutable, and it is internal (never granted to clients, never served). Both orders of a
+> match carry the same one (EVM addresses compared without letter case). Only orders whose
+> `settlement_program` equals their chain's current row are matched. Migration
+> `20261219120000_order_settlement_program`, which backfills existing rows from `chains`
+> and refuses while any order is open, partially filled or stale.
+
+### Edit 24: cancellation audit trail table (line ~1440), `settlement_changed`
+
+Add to the `cancelled` row (after Edit 8's text):
+
+> or `settlement_changed` (the chain's settlement program or contract changed after the
+> order was admitted: it can never settle where it was signed to; no `cancel_signature`)
+
+In the paragraph below, extend Edit 8's sentence: `stale` can also become
+`settlement_changed`.
+
+### Edit 25: `chains(...)` table (Edit 21) and the settlement worker, a changed address
+
+In Edit 21, replace "and orders signed for the old address are cancelled first." with:
+
+> and the orders admitted under the old address leave the book by themselves. When the
+> service reads a row that names another address, at its market refresh or at startup, it
+> cancels that chain's open, partially filled and stale orders of another
+> `settlement_program` (`settlement_changed`) and logs the count per chain. A row set to
+> null freezes the chain: nothing is admitted, matched or cancelled, and its matches wait.
+
+In the settlement worker's checks before a send (after the expiry check), add:
+
+> Both orders' `settlement_program` must equal the chain's current
+> `chains.settlement_program`, and their stored signatures must verify for it (§3.6).
+> Otherwise the match fails at once with fault `none` (`settlement_changed`): nothing is
+> sent, it is never retried, and both orders, released as `stale`, are then cancelled
+> `settlement_changed`. While the row is null the match is left pending.
 
 ### Edit 14: `settlements(...)` table and the `submitted` status (lines ~1547, ~1563)
 

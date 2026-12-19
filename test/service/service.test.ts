@@ -400,7 +400,7 @@ describe("single instance", () => {
       if (sql.includes("pg_has_role")) return { rows: [{ ok: answers.member }] as T[] };
       if (sql.includes("match_reversals")) {
         return {
-          rows: [{ match_reversals: true, cancel_reasons: true, listing_metadata: true, time_in_force: true, iceberg_orders: true, webauthn_signatures: true, settlement_attempts: true }] as T[],
+          rows: [{ match_reversals: true, cancel_reasons: true, listing_metadata: true, time_in_force: true, iceberg_orders: true, webauthn_signatures: true, settlement_attempts: true, order_settlement_program: true }] as T[],
         };
       }
       throw new Error(`unexpected query: ${sql}`);

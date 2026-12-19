@@ -128,6 +128,7 @@ change with v2.
   | `self_trade_prevention` | cancelled | the engine, newest order of a wallet that would trade with itself |
   | `below_min_notional` | cancelled | the engine, remainder or next match below the minimum |
   | `ioc_unfilled` | cancelled | the engine, the unmatched remainder of an IOC order (migration `20261124120000`) |
+  | `settlement_changed` | cancelled | the service, an order admitted under another settlement program/contract than its chain's current one (migration `20261219120000`, E4a3h) |
   | `expired` | expired | the expiry sweep, matching, or a failed match |
   | `stale` | stale | the delegate check, or a failed match (`match_reversals`) |
 
@@ -1099,6 +1100,66 @@ wallet's own orders belongs with the mainnet sign-in above.
   (`REQUIRED_MIGRATIONS`); the previous build keeps working on the migrated
   schema (it writes no iceberg, and `book_quantity` is generated).
 
+## Settlement address per order (E4a3h, migration `20261219120000`)
+
+- **Every order records the address it was admitted under.** That is
+  `orders.settlement_program`: the chain's `public.chains.settlement_program` at
+  admission, the program (Solana) or NiaraSettlement (EVM) its intent is signed
+  for. The service writes it from its catalog (EVM checksummed). It is not
+  null, immutable (`orders_guard_update`), and internal: never granted to
+  `anon`/`authenticated`, never served. Both orders of a match must carry the
+  same one (`matches_check_orders`; EVM compared without letter case, since a row
+  may be stored lowercase).
+- **Backfill, guarded.** Existing rows get their chain's current row. Nothing
+  records which address a live order was admitted under, so the migration
+  refuses, and changes nothing (not even the enum), while any order is open,
+  partially filled or stale, or while an order's chain has no row. A filled
+  order of a still unsettled match gets the row too: that is the address its
+  match settles through today, and no row has changed yet (the first change is
+  the E4d window, which drains first). An insert that omits the column (the
+  build before this one) gets its chain's current row from a trigger. That is
+  the address that build's admission checked the intent against.
+- **Only orders of the current address trade.** `Market.settlement` is the
+  chain's current row ("" when null). The engine refuses a new order of another
+  stamp (`settlement_changed`). A released order of another stamp, as a taker,
+  is cancelled. A crossing maker of another stamp leaves the book, cancelled,
+  when a taker reaches it: it would otherwise block the orders behind it.
+  `crossingOrders` skips them. A frozen market (row null) admits, matches and
+  cancels nothing: its orders wait for the address to come back or change.
+- **A changed row cancels the old address's orders by itself.** The service
+  does this at startup (before `service_started`), at each market refresh, and
+  after a failed match (released orders). `MatchingEngine.cancelSettlementChanged`
+  cancels every open, partially filled or stale order of another stamp (cancel
+  reason `settlement_changed`, no wallet signature, final). Each run logs one
+  `settlement_changed_orders_cancelled` line per chain: `source`, chain, CAIP-2
+  id, the current address, `cancelled`, `admittedUnder` (count per old
+  address) and the order ids.
+- **The worker checks both orders before a send** (after the expiry check,
+  before the passkey checks). A stamp that differs from the current row
+  (checksummed on EVM) fails the match at once with fault `none` and error class
+  `settlement_changed`. Nothing is sent and it is never retried. Both orders are
+  released `stale` and then cancelled `settlement_changed` by the service. While
+  the row is null the match is `paused` (left pending, nothing written).
+- **The signature binds the address, so it is the second check.** The EIP-712
+  domain's `verifyingContract` is `getAddress(i.settlement)`
+  (`src/intents/evm.ts:78`). The Solana text's `Program:` line is
+  `src/intents/solana.ts:31`. A passkey's challenge is the hash of that text
+  (`webauthnIntentChallenge`, `src/intents/solana.ts:84`). With the stamp equal
+  to the row, the worker rebuilds each order's intent from its stored fields with
+  the current address and verifies the stored signature (`src/intents/reverify.ts`
+  `signedFor`; a passkey against its stored assertion, with every origin
+  admission accepts). A failure is the same final `settlement_changed`, plus one
+  `settlement_signature_mismatch` line at error level: a stamp that disagrees
+  with its own signature is a bug or a tampered row. Test fixtures sign real
+  intents for this (`test/helpers/signed-orders.ts`). On-chain, neither
+  `settle` verifies intents yet: proposed spec edit 22 asks contracts v2 to
+  keep the binding.
+- **The E4d window no longer cancels by hand** (`docs/deploy-railway.md` §8).
+  The migration is applied before the window, under the old build. Then: freeze
+  and drain; phase 2; this build with Base Sepolia frozen; the row set to the new
+  contract, which cancels the old contract's orders automatically; then
+  `EVM_SETTLEMENT_CHAINS`.
+
 ## Not done yet
 
 - HyperEVM testnet: no v1 deployment yet; its settings are in the config
@@ -1119,13 +1180,6 @@ wallet's own orders belongs with the mainnet sign-in above.
   EVM) waits for the on-chain signed-intents milestone; until then a
   cancellation is enforced off-chain, and recorded in `orders.cancel_reason`
   and `orders.cancel_signature`.
-- Orders do not record the settlement address their intent was signed for
-  (EIP-712 `verifyingContract`, the Solana text's `Program` line); admission
-  checks it against the row at that moment. After a contract redeploy changes
-  the row, an order signed for the old contract could still match and settle
-  through the new one once its wallet approves the new address. The E4d window
-  removes such orders first (`docs/deploy-railway.md` §8, step 0). A lasting
-  fix needs the address stored per order (a migration).
 - Advisory lock contention between two processes is not tested against a
   real server (PGlite is one session). The `pg` adapter and `set local role
   service_role` were checked read-only against the remote database.
@@ -1163,9 +1217,9 @@ carried those numbers) is in the spec as of `niara-exchange-solana` `ed7d32c`:
 
 These go to `niara-exchange-solana`, which owns the spec.
 
-Item 18 (E4a3g) is the latest: the settle deadline in UTC with per-chain clock
-margins, the send guards and the one source of the EVM settlement address
-(`docs/proposed-spec-edits-e4.md`, Edits 18 to 21).
+Item 19 (E4a3h) is the latest: the settlement address per order, the
+`settlement_changed` reason and the worker's refusal
+(`docs/proposed-spec-edits-e4.md`, Edits 22 to 25).
 
 1. **§3.6, cancellation format.** Record the signed cancellation (Solana text
    and EIP-712 `CancelOrder(address wallet,bytes16 nonce)` above), bound to
@@ -1289,4 +1343,12 @@ margins, the send guards and the one source of the EVM settlement address
     README proposes `expiresAt − 1` (too small: the EVM testnets lag up to
     2.72 s), and niara-exchange-solana's E4p decisions name the EVM margin as
     "from the EVM side's measurement": it is measured here.
+19. **§3.6 and §5, the settlement address per order (E4a3h).** The intent binds
+    the settlement address (EIP-712 `verifyingContract`, the Solana text's
+    `Program:` line, a passkey's challenge over that text), and the binding
+    is enforced off-chain until on-chain intent verification, which must keep
+    it. `orders.settlement_program`, the `settlement_changed` cancel reason,
+    the automatic cancel when `chains.settlement_program` changes, and the
+    worker's final refusal. Exact text: `docs/proposed-spec-edits-e4.md`,
+    Edits 22 to 25.
 

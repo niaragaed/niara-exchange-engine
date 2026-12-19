@@ -3,7 +3,9 @@ import type { AttemptState, SentAttempt, SettlementAdapter } from "../adapters/s
 import { CHAINS, type ChainId, type ChainKind } from "../chains.ts";
 import type { Database } from "../db/database.ts";
 import { addSettledQuantity, asServiceRole } from "../db/repository.ts";
-import { nextMatchToSettle, recordSignedAttempt, setMatchStatus, writeSettlement, type MatchToSettle } from "../db/settlements.ts";
+import { loadStoredIntents, nextMatchToSettle, recordSignedAttempt, setMatchStatus, writeSettlement, type MatchToSettle } from "../db/settlements.ts";
+import { signedFor } from "../intents/reverify.ts";
+import { getAddress } from "viem";
 import { allowanceShortfall, type AllowanceReader } from "../solana/allowance.ts";
 import { hasPasskey, type NiaraWalletDirectory } from "../solana/niara-wallet.ts";
 import type { MatchFault } from "../engine/engine.ts";
@@ -60,6 +62,14 @@ export { scrubUrls };
  * (warn); past `maxAttempts` polls, `landing_slot_unresolved` (error), every poll, until
  * the slot is read (E4a3b; docs/decisions.md).
  *
+ * Settlement program (E4a3h), before any send: both orders must have been admitted under
+ * the chain's current `public.chains.settlement_program` (`settlementProgram`), by their
+ * stamp (`orders.settlement_program`) and by their signature, verified again against it
+ * (the address is part of what each wallet signed). Otherwise the match fails for good:
+ * `settlement_changed`, fault `none` (no side defaulted); the service then cancels both
+ * orders (`settlement_changed`). Never retried. While the chain has no settlement program
+ * (the row is null: frozen), nothing is sent and nothing is written (`paused`).
+ *
  * A chain refusal of the settle deadline is final (E4a3g): `expired_on_chain` (the match
  * expired on-chain: fault `expired`) or `engine_bug` (no valid deadline: fault `none`,
  * logged `settlement_engine_bug`), whether the simulation refused it or an attempt landed
@@ -87,6 +97,12 @@ export interface WorkerOptions {
   niaraAllowances?: AllowanceReader;
   /** Niara Wallet devices: read fresh before each settlement of a passkey-signed order (W6). */
   niaraWallets: NiaraWalletDirectory;
+  /**
+   * The chain's current `public.chains.settlement_program` (the service's catalog, as last
+   * read; null while the chain has none), E4a3h: a match settles only if both its orders
+   * were admitted under it.
+   */
+  settlementProgram: (chain: ChainId) => string | null;
   /**
    * OrderService.failMatch: fails the match and returns the innocent side's quantity;
    * with `passkeysRemoved`, also cancels the live orders those passkeys signed (W6).
@@ -197,6 +213,7 @@ export type ErrorClass =
   | "expired"
   | "coverage"
   | "passkey_removed"
+  | "settlement_changed"
   | "unclassified";
 
 
@@ -384,6 +401,11 @@ export class SettlementWorker {
             "expired",
           );
         }
+
+        // 3a. E4a3h: both orders admitted under the chain's current settlement program.
+        const program = await this.settlementRefusal(next);
+        if (program === "frozen") return "paused";
+        if (program !== null) return this.fail(match, attempts, program, "none", "settlement_changed");
 
         // 3b. W6: the passkeys that signed are still devices of their wallets.
         const removed = await this.removedPasskeys(next);
@@ -587,6 +609,42 @@ export class SettlementWorker {
       return "pending";
     }
     return this.fail(match, attempts, `gave up after ${attempts} attempts: ${lastError}`, "none", "transient");
+  }
+
+  /**
+   * E4a3h: why `next` must not settle under the chain's current settlement program (the
+   * `settlement_changed` reason), `frozen` while the chain has none, or null when both
+   * orders were admitted under it: first by their stamp, then by their stored signature
+   * verified again with it (`signedFor`). A stamp that matches with a signature that does
+   * not is an inconsistency of the stored order: refused too, and logged at error level.
+   */
+  private async settlementRefusal({ match, settlementPrograms }: MatchToSettle): Promise<string | "frozen" | null> {
+    const current = this.o.settlementProgram(match.chain);
+    if (current === null) return "frozen";
+    const evm = CHAINS[match.chain].kind === "evm";
+    const same = (a: string) => (evm ? getAddress(a) === getAddress(current) : a === current);
+    const stale = (["buyer", "seller"] as const).filter((side) => !same(settlementPrograms[side]));
+    if (stale.length > 0) {
+      const under = [...new Set(stale.map((side) => settlementPrograms[side]))].join(", ");
+      return `settlement_changed: the ${stale.join(" and the ")} order${stale.length === 2 ? "s were" : " was"} admitted under ${under}; public.chains.settlement_program of ${match.chain} is now ${current}`;
+    }
+    const stored = await asServiceRole(this.o.db, (tx) => loadStoredIntents(tx, [match.buyOrderId, match.sellOrderId]));
+    const unsigned: ("buyer" | "seller")[] = [];
+    for (const [side, id] of [["buyer", match.buyOrderId], ["seller", match.sellOrderId]] as const) {
+      const s = stored.get(id);
+      if (!s || !(await signedFor(s, current))) unsigned.push(side);
+    }
+    if (unsigned.length === 0) return null;
+    this.o.log?.("settlement_signature_mismatch", {
+      level: "error",
+      matchId: match.id,
+      chain: match.chain,
+      chainId: CHAINS[match.chain].caip2,
+      sides: unsigned,
+      settlementProgram: current,
+      notice: "the order's stamp names the current settlement program but its stored signature does not verify for it: the match is refused",
+    });
+    return `settlement_changed: the stored intent signature of the ${unsigned.join(" and the ")} order does not verify for ${current}, the current settlement program of ${match.chain}`;
   }
 
   /**

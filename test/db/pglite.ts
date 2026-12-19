@@ -8,6 +8,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { PGlite } from "@electric-sql/pglite";
 import type { Database, Queryable } from "../../src/db/database.ts";
+import { EVM_SETTLEMENT, SOL_PROGRAM } from "../intents/fixtures.ts";
 
 const MIGRATIONS = join(import.meta.dirname, "../../supabase/migrations");
 
@@ -34,6 +35,17 @@ export async function startPglite(options: { before?: string } = {}): Promise<Te
 
 export async function applyMigration(pglite: PGlite, file: string): Promise<void> {
   await pglite.exec(readFileSync(join(MIGRATIONS, file), "utf8"));
+}
+
+/**
+ * Applies every migration whose file name sorts after `file`, in order: a database built
+ * `before` a migration, once that migration's own test is done, gets the schema the
+ * current code reads (REQUIRED_MIGRATIONS).
+ */
+export async function applyMigrationsAfter(pglite: PGlite, file: string): Promise<void> {
+  for (const f of readdirSync(MIGRATIONS).filter((f) => f.endsWith(".sql")).sort()) {
+    if (f > file) await applyMigration(pglite, f);
+  }
 }
 
 export function pgliteDatabase(pglite: PGlite): Database {
@@ -66,4 +78,14 @@ export async function resetData(pglite: PGlite): Promise<void> {
     update public.chains set settlement_program = null, quote_asset = null, min_order_notional = 0,
       max_intent_validity_secs = 2592000;
   `);
+}
+
+/**
+ * Gives every chain a settlement program (patterned test values: SOL_PROGRAM on Solana
+ * chains, EVM_SETTLEMENT on EVM ones). An order is admitted under its chain's program
+ * (orders.settlement_program, E4a3h): a fixture that inserts orders without naming one
+ * gets this one from the database.
+ */
+export async function setTestSettlementPrograms(pglite: PGlite): Promise<void> {
+  await pglite.query(`update public.chains set settlement_program = case kind when 'solana' then $1 else $2 end`, [SOL_PROGRAM, EVM_SETTLEMENT]);
 }

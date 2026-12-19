@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { randomMatchId } from "../../src/engine/random-id.ts";
 import { OrderService, SchemaNotReadyError } from "../../src/service/order-service.ts";
-import { applyMigration, resetData, startPglite, type TestDb } from "./pglite.ts";
+import { applyMigration, resetData, setTestSettlementPrograms, startPglite, type TestDb } from "./pglite.ts";
 
 /**
  * Migration 20261120130000_cancel_reasons on PGlite (Postgres 17, real migrations):
@@ -73,7 +73,7 @@ describe("applying the migration", () => {
       onFatal: () => undefined,
     }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(SchemaNotReadyError);
-    expect((err as SchemaNotReadyError).missing).toEqual(["20261120130000_cancel_reasons", "20261122120000_listing_metadata", "20261124120000_time_in_force", "20261127120000_iceberg_orders", "20261206120000_webauthn_signatures", "20261217120000_settlement_attempts"]);
+    expect((err as SchemaNotReadyError).missing).toEqual(["20261120130000_cancel_reasons", "20261122120000_listing_metadata", "20261124120000_time_in_force", "20261127120000_iceberg_orders", "20261206120000_webauthn_signatures", "20261217120000_settlement_attempts", "20261219120000_order_settlement_program"]);
   });
 
   it("refuses to run while a cancelled order has no recorded reason, then backfills expired and stale", async () => {
@@ -102,6 +102,7 @@ describe("cancel_reason and cancel_signature", () => {
   });
   beforeEach(async () => {
     await resetData(t.pglite);
+    await setTestSettlementPrograms(t.pglite);
     await seedListing();
   });
 

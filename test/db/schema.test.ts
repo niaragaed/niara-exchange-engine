@@ -19,6 +19,8 @@ const USDT = "0x00000000000000000000000000000000000D0001";
 const ALICE = "0x00000000000000000000000000000000000A11CE";
 const BOB = "0x0000000000000000000000000000000000000B0B";
 const UUID_A = "6f1c1d4e-2a3b-4c5d-8e6f-7a8b9c0d1e2f";
+/** The settlement contract the orders were admitted under (orders.settlement_program, E4a3h). */
+const SETTLEMENT = "0x00000000000000000000000000000000005E7701";
 
 let db: PGlite;
 let nonce = 0;
@@ -45,8 +47,8 @@ async function insertOrder(o: {
   const r = await db.query<{ id: string }>(
     `insert into public.orders
        (chain_id, asset, side, quantity, lot_size, limit_price, payment_asset, wallet, nonce,
-        expires_at, intent_version, intent_signature)
-     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, now() + $10::interval, 1, 'test-signature')
+        expires_at, intent_version, intent_signature, settlement_program)
+     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, now() + $10::interval, 1, 'test-signature', $11)
      returning id`,
     [
       CHAIN,
@@ -59,6 +61,7 @@ async function insertOrder(o: {
       o.wallet,
       nonce.toString(16).padStart(32, "0"),
       o.expiresIn ?? "1 day",
+      SETTLEMENT,
     ],
   );
   return r.rows[0]!.id;

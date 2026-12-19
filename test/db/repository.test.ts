@@ -68,6 +68,8 @@ function row(overrides: Partial<OrderRow> & Pick<OrderRow, "seq" | "wallet" | "s
     // Migration 20261206120000: an EVM wallet's EIP-712 signature.
     signatureScheme: overrides.signatureScheme ?? "eip712",
     signerPublicKey: overrides.signerPublicKey ?? null,
+    // Migration 20261219120000: the contract the order was admitted under, as the service writes it.
+    settlementProgram: overrides.settlementProgram ?? SETTLEMENT,
   };
 }
 

@@ -375,6 +375,8 @@ async function main(): Promise<void> {
       coverage,
       ...(niaraAllowances && { niaraAllowances }),
       niaraWallets,
+      // E4a3h: a match settles only if both orders were admitted under the row's current address.
+      settlementProgram: (chain) => service.chainConfig(chain)?.settlementProgram ?? null,
       failMatch: (failed) => service.failMatch(failed),
       onSettled: (match, txHash) => service.recordSettled(match, txHash),
       rpcHosts,

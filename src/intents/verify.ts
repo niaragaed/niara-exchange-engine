@@ -129,6 +129,9 @@ export async function admitOrderIntent(args: {
       chain: intent.chain,
       asset: intent.asset,
       paymentAsset: intent.paymentAsset,
+      // E4a3h: the address the signature covers (equal to the chain's, checked above);
+      // validateIntent returns it checksummed on EVM, as the catalog spells it.
+      settlement: intent.settlement,
       wallet: intent.wallet,
       side: intent.side,
       quantity: intent.quantity,

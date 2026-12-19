@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { MatchingEngine, type CancelResult, type EngineEvent, type MatchFault, type OrderView } from "../../src/engine/engine.ts";
 import { isUuidV4 } from "../../src/engine/ids.ts";
 import type { Match, OrderInput, Side } from "../../src/engine/types.ts";
-import { CHAIN, LOT, NOW, OTHER_CHAIN, USDT, market, seededUuidV4 } from "./helpers.ts";
+import { CHAIN, LOT, NOW, OTHER_CHAIN, PROGRAM, USDT, market, seededUuidV4 } from "./helpers.ts";
 
 /**
  * Random command sequences over a few books and wallets, with small price and size
@@ -116,6 +116,7 @@ function run(commands: readonly Command[], seed: number): Run {
           chain: m.chain,
           asset: m.asset,
           paymentAsset: USDT,
+          settlement: PROGRAM,
           wallet: WALLETS[c.wallet]!,
           side: c.side,
           quantity: BigInt(c.lots) * LOT,

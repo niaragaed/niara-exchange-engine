@@ -373,6 +373,7 @@ describe("a removed passkey (W6)", () => {
       db: t.db,
       adapters: { "solana-devnet": adapter },
       niaraWallets: niaraWalletDirectory(rpc, { ttlMs: 15_000, nowMs: () => nowMs }),
+      settlementProgram: (chain) => service.chainConfig(chain)?.settlementProgram ?? null,
       failMatch: (f) => service.failMatch(f),
       clock,
       sleep: async () => {},

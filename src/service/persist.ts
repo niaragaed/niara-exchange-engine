@@ -99,6 +99,8 @@ export async function persistPlacement(
     lotSize: o.lotSize,
     limitPrice: o.limitPrice,
     paymentAsset: o.paymentAsset,
+    // E4a3h: the program/contract the intent is signed for (equal to the chain's at admission).
+    settlementProgram: o.settlement,
     wallet: o.wallet,
     nonce: record.nonce,
     expiresAt: o.expiresAt,

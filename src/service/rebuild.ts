@@ -27,7 +27,8 @@ export async function rebuildEngine(
   const orders: RestoredOrder[] = snapshot.open.map((r) => {
     const asset = canonicalAddress(r.chain, r.asset);
     const paymentAsset = canonicalAddress(r.chain, r.paymentAsset);
-    if (asset === null || paymentAsset === null || r.status === "cancelled" || r.status === "expired") {
+    const settlement = r.settlementProgram === undefined ? null : canonicalAddress(r.chain, r.settlementProgram);
+    if (asset === null || paymentAsset === null || settlement === null || r.status === "cancelled" || r.status === "expired") {
       throw new EngineInvariantError(`order ${r.id} cannot be restored`);
     }
     return {
@@ -35,6 +36,7 @@ export async function rebuildEngine(
       chain: r.chain,
       asset,
       paymentAsset,
+      settlement,
       wallet: r.wallet,
       side: r.side,
       quantity: r.quantity,
