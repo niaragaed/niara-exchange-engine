@@ -189,7 +189,7 @@ repository or in a `NEXT_PUBLIC_*` variable. The service refuses to start if a
 | `DATABASE_URL` | **yes** | `postgresql://LOGIN_ROLE:PASSWORD@<pooler host>:5432/postgres?sslmode=verify-full` | Use Supabase's **session-mode pooler** (port 5432, host `*.pooler.supabase.com`), as in the local `.env`. The direct host `db.<ref>.supabase.co` is IPv6-only, and Railway's outbound traffic may not reach it. Never port 6543 (refused). The login role must be a member of `service_role`. TLS: `sslmode` must be `verify-full` (added if absent; weaker modes refused). Without `sslrootcert`, the server is verified against the committed `config/supabase-ca.crt`, so no file has to be uploaded. Do not copy the local `sslrootcert=/home/...` path: that file does not exist on Railway, and the service would refuse to start |
 | `CORS_ORIGINS` | no | `https://niaraglobal.com,https://www.niaraglobal.com` | Exact origins, comma-separated. `*` and any wildcard are refused. `http://` is refused except for localhost. Add `http://localhost:3000` only to test a local site against the deployed API |
 | `SOLANA_OPERATOR_KEYPAIR_JSON` | **yes** | The content of `~/.config/niara-exchange/devnet/settlement-operator.json` (a JSON array of 64 numbers) | Required while the worker is on. Paste it without displaying it (section 4) |
-| `EVM_SETTLEMENT_CHAINS` | no | `base-sepolia` | EVM testnets the worker settles on. Empty means none. Each must be marked reviewed in `config/evm-testnets.json` |
+| `EVM_SETTLEMENT_CHAINS` | no | `base-sepolia` | EVM testnets the worker settles on. Empty means none. Each must be marked reviewed in `config/evm-testnets.json` and have `public.chains.settlement_program` set (its NiaraSettlement address, read at start; E4a3g) |
 | `EVM_OPERATOR_KEYSTORE_JSON` | **yes** | The content of the Foundry keystore `niara-evm-operator` (one line of JSON) | Required while `EVM_SETTLEMENT_CHAINS` is set. It is encrypted, but treat it as secret anyway |
 | `EVM_OPERATOR_KEYSTORE_PASSWORD` | **yes** | The keystore's password | Required with the keystore |
 
@@ -222,6 +222,9 @@ repository or in a `NEXT_PUBLIC_*` variable. The service refuses to start if a
 | `WEBAUTHN_ALLOW_LOCALHOST` | no | `off` | Development only: refused on Railway. Production accepts passkey assertions from `https://wallet.niaraglobal.com` only |
 | `NIARA_WALLET_CACHE_SECS` | no | `15` | How long a Niara wallet's devices read on-chain answer admission checks; settlement always reads the chain |
 | `NIARA_WALLET_PROGRAM_CHECK_SECS` | no | `3600` | How often the deployed niara_wallet program is checked against the builds the engine knows (also once at start; 2 RPC calls each). 60–86400 |
+| `NIARA_EXCHANGE_PROGRAM_CHECK_SECS` | no | `300` | How often the deployed niara_exchange program is checked against its two known builds (also once at start). While it is not a known build, no Solana settlement is sent (E4a3g). 60–86400 |
+| `SETTLEMENT_CODE_CHECK_SECS` | no | `300` | How often the code at each EVM settlement chain's NiaraSettlement (`public.chains.settlement_program`) is checked against the known deployments (also once at start; one `eth_getCode` per chain). While unknown, that chain sends nothing (E4a3g). 60–86400 |
+| `SETTLE_CLOCK_MARGIN_SECS_<CHAIN>` | no | *unset* (the measured margin: Solana 3, Base Sepolia 2, Robinhood 3, Tempo 3, HyperEVM 3) | The settle deadline is `expires_at` minus this. It can only be raised above the measured margin, up to 60, and must leave 30 s of `SETTLE_DEADLINE_MARGIN_SECS` (docs/settlement-idempotency.md §7). Example: `SETTLE_CLOCK_MARGIN_SECS_BASE_SEPOLIA` |
 | `WORKER_ENABLED` | no | `on` | `off` = matches stay pending (no keys needed) |
 | `WORKER_POLL_SECS` | no | `5` | |
 | `WORKER_MAX_ATTEMPTS` | no | `6` | |
@@ -340,6 +343,25 @@ to recognise:
 - `settlement_attempt` with `"outcome":"replaced"`: an EVM transaction stuck for
   `EVM_REPLACE_AFTER_BLOCKS` blocks, replaced with the same nonce and higher fees.
 
+**niara_exchange program (deploy logs and health, E4a3g).** Expect
+`niara_exchange_program` with the live build's label: `2026-11-14-deadline-ignored` until
+the program is upgraded (§8, step 5), then `e4p-845946a-deadline-enforced`. `/health`
+carries `niaraExchangeProgram` (`status`, `label`, `enforcesDeadline`, `sendsPaused`).
+`niara_exchange_program_unknown` with `settlement_paused` (`"reason":"unknown_program"`)
+means the program on devnet is not a build this engine knows, or could not be read:
+nothing is signed or sent on Solana until a check finds a known build again
+(`settlement_resumed`). Orders and cancellations keep working.
+
+**Settlement code (deploy logs and health, E4a3g).** For each EVM settlement chain, expect
+`settlement_code` with the address from `public.chains.settlement_program` and its label
+(Base Sepolia: `niara-contracts-477b109-redeploy-phase1`). `/health` carries
+`settlementCode` with `"status":"known"` and `"sendsPaused":false` per chain. On
+`settlement_code_unknown`, that chain sends nothing (`settlement_paused`):
+- `"reason":"unknown_settlement_code"`: the code at the address is not in
+  `src/evm/settlement-code-hashes.json`, there is no code, or it could not be read.
+- `"reason":"settlement_address_changed"`: the row now names another address than the one
+  the process bound at start. Restart the service to bind the new one.
+
 **Markets.**
 
 ```bash
@@ -347,7 +369,8 @@ curl -sS https://api.niaraglobal.com/v1/markets | jq '.chains[] | {id, ordersAcc
 ```
 
 Expect `solana-devnet` and `base-sepolia` with `ordersAccepted: true` and
-`settlementEnabled: true`. `settlementEnabled: false` means the worker has no adapter for
+`settlementEnabled: true`. Base Sepolia's `settlementProgram` is
+`0xfDEF67ED2B3b0B30e16dB4834a7Ff74eB0C5c8dE` after the E4d window (§8). `settlementEnabled: false` means the worker has no adapter for
 that chain: check `WORKER_ENABLED`, `EVM_SETTLEMENT_CHAINS` and the keys. The markets
 list each approved equity listing with its symbol and name.
 
@@ -419,7 +442,7 @@ Your address then waits up to a minute before it can POST again; reads are unaff
 - `listening`, then `service_started` and `serving`.
 - `worker_starting`, once per chain, with the operator's public address.
 
-There must be no `solana_program_mismatch` and no `config_error`. A `refused_to_start`
+There must be no `solana_program_mismatch`, no `config_error`, and no `settlement_paused`. A `refused_to_start`
 after `waiting_for_instance_lock` means another instance held the lock for the whole
 wait, for example a local `npm start` against the same database.
 
@@ -473,3 +496,154 @@ wait, for example a local `npm start` against the same database.
 8. **Fund the settlement operators.** Each settlement costs the operator gas. Top up the
    Solana operator with devnet SOL and the EVM operator with Base Sepolia ETH, from
    faucets.
+
+## 8. The E4d window: Base Sepolia's deadline contract and the E4a3g build
+
+E4a3g settles with an on-chain deadline on both chains (docs/settlement-idempotency.md §7).
+On Base Sepolia that needs the NiaraSettlement of niara-contracts 477b109,
+`0xfDEF67ED2B3b0B30e16dB4834a7Ff74eB0C5c8dE`, deployed by RedeploySettlement phase 1 in block
+73630354, whose code is the one this build knows. The old one, `0x14C6F9DeD6C97F67149B4305c57331F9d3820B6F`,
+has no deadline. Every step below is yours to run; nothing here has been done from this
+repository.
+
+Why the order matters:
+- **Phase 2 cannot be undone.** It revokes the operator's role and the distributor's
+  roles on the old contract and renounces its admin: the old contract can never settle
+  again (niara-contracts README, "Redeploying NiaraSettlement").
+- **A build before E4a3g sends the old `settle` to the old address** (it reads it from
+  `config/evm-testnets.json`). After phase 2 that reverts `AccessControlUnauthorizedAccount`,
+  a precondition failure: the worker fails the match with fault `none` and both orders go
+  stale. Step 0 keeps it from sending anything on Base Sepolia in the window.
+- **This build reads the address from `public.chains.settlement_program` only**, at start.
+  It refuses to start while the row is empty for a chain in `EVM_SETTLEMENT_CHAINS`, and
+  `EvmSettlementAdapter.create` refuses (precondition, the service exits) while the
+  operator lacks `SETTLEMENT_OPERATOR_ROLE` on the bound contract, which the new contract
+  grants only in phase 2. So: phase 2, then the row, then the deployment.
+- **The replay guard is per contract.** The new `settledMatches` starts empty, so no Base
+  Sepolia match may be pending or settling across the switch.
+- **Allowances name a spender.** Wallets approved the old address; they must approve
+  `0xfDEF…c5c8dE` before their Base Sepolia orders are covered again. Admission and the
+  sweep check the row's address (stale until then).
+
+### Step 0: freeze and drain Base Sepolia (production still runs the old build)
+
+1. Resting Base Sepolia orders were signed for the old contract (EIP-712
+   `verifyingContract`). Nothing in the database records that address per order, so after
+   the switch they could still match and settle through the new contract. Cancel them
+   first (each wallet signs its EIP-712 cancellation from the site; `scripts/cancel-order.ts`
+   covers Solana only), or let them expire. Check that none is left:
+
+   ```sql
+   select id, wallet, status, expires_at from public.orders
+    where chain_id = 'base-sepolia' and status in ('open', 'partially_filled', 'stale');
+   ```
+
+2. Freeze the chain: `update public.chains set settlement_program = null where id = 'base-sepolia';`
+   Within `MARKET_REFRESH_SECS` (60 s), new Base Sepolia orders and cancellations are
+   refused (`chain_not_ready`), so no new match can form. Solana is unaffected.
+3. Wait until the old build has settled or failed every Base Sepolia match (it still
+   settles through the old contract, before phase 2):
+
+   ```sql
+   select m.id, m.status, s.status as settlement from public.matches m
+     left join public.settlements s on s.match_id = m.id
+    where m.chain_id = 'base-sepolia' and m.status in ('pending', 'settling');
+   ```
+
+   Empty before going on.
+4. On Railway, set `EVM_SETTLEMENT_CHAINS` empty and let the old build redeploy. It then
+   holds no Base Sepolia adapter and sends nothing there for the rest of the window.
+
+**Rollback:** set `EVM_SETTLEMENT_CHAINS=base-sepolia` again and
+`update public.chains set settlement_program = '0x14C6F9DeD6C97F67149B4305c57331F9d3820B6F' where id = 'base-sepolia';`
+Possible only before step 1.
+
+### Step 1: RedeploySettlement phase 2 on Base Sepolia (niara-contracts)
+
+Run `executeRedeploy(84532)` after the timelock, then `verify(84532)`, as the
+niara-contracts README describes ("Redeploying NiaraSettlement", "Steps"). Then check
+read-only: `hasRole(SETTLEMENT_OPERATOR_ROLE, 0x59ff48062E4BfAb0F0DD94377b0C6f8203f078f3)`
+is true on `0xfDEF…c5c8dE` and false on `0x14C6…0B6F`.
+
+**Rollback: none on-chain**, by design. A phase 2 that stopped part-way is re-run: it
+skips what is done. The engine side stays frozen (step 0) until steps 2 and 3 are done.
+Solana keeps settling throughout.
+
+### Step 2: point the row at the new contract (you apply it)
+
+```sql
+update public.chains set settlement_program = '0xfDEF67ED2B3b0B30e16dB4834a7Ff74eB0C5c8dE' where id = 'base-sepolia';
+```
+
+From here the old build accepts Base Sepolia orders again: intents must name the new
+address, and allowances to it are checked if `DELEGATE_CHECK` is on. Matches it makes stay
+pending, since it holds no Base Sepolia adapter (step 0.4). Keep this step short and go
+straight to step 3.
+
+**Rollback:** `update public.chains set settlement_program = null where id = 'base-sepolia';`
+(frozen again). Never back to `0x14C6…`: that contract can no longer settle.
+
+### Step 3: deploy this build
+
+1. Apply every migration this build needs first. The E4a3e migration
+   `20261217120000_settlement_attempts.sql` comes before the push (section 7, step 1).
+2. On Railway, set `EVM_SETTLEMENT_CHAINS=base-sepolia` again, staged with the deployment.
+3. `git push origin main:production`.
+
+At start, the service reads the row, binds `0xfDEF…c5c8dE` into the Base Sepolia adapter,
+the allowance readers and the settlement code guard, and checks the code before the worker
+starts. The pending matches of step 2 then settle through the new contract.
+
+**Rollback:** first set `EVM_SETTLEMENT_CHAINS` empty and the row to null (step 2's
+rollback): an older build would send the old `settle` to the old address. Then push the
+previous production commit (`git push origin <commit>:production`; it was `cc8baef` at the
+last fetch here, so check the Railway dashboard). Going back past E4a3e also needs the SQL
+in section 7, step 1. Base Sepolia stays frozen until this build returns.
+
+### Step 4: checks after the deployment
+
+In the deploy log, in this order:
+1. `tls_policy` with `"pq":true`, `"node":"22.24.0"`, `"openssl":"3.5.10"`.
+2. One `tls_upstream` line each for `postgres`, `solana-rpc` and `evm-rpc:base-sepolia`.
+3. `niara_wallet_program` with `"label":"w7j-2026-12-16"`.
+4. `niara_exchange_program` with `"label":"2026-11-14-deadline-ignored"`. The program is
+   not upgraded yet (step 5). This build sends the 48-byte `settle`, which that build
+   accepts, ignoring the deadline. The engine's off-chain margins still hold.
+5. `settlement_code` for `base-sepolia`: `"address":"0xfDEF67ED2B3b0B30e16dB4834a7Ff74eB0C5c8dE"`,
+   `"label":"niara-contracts-477b109-redeploy-phase1"`,
+   `"codeHash":"0x126ff65263fe3bc49dd8fdedd32aec712cc7dee110e59614724bf911bb48a241"`.
+6. `worker_starting` for `solana-devnet` and `base-sepolia`, then `serving`.
+7. No `settlement_paused`, `refused_to_start`, `startup_failed` or `solana_program_mismatch`.
+
+Then `/health`:
+
+```bash
+curl -sS https://api.niaraglobal.com/health | jq '{status, commit, niaraExchangeProgram, settlementCode, settlementRpc}'
+```
+
+Expect `status` `ok`, the pushed commit, `niaraExchangeProgram.label`
+`2026-11-14-deadline-ignored` with `enforcesDeadline: false` and `sendsPaused: false`,
+`settlementCode["base-sepolia"]` `known` with `sendsPaused: false`, and `settlementRpc`
+without pauses. `GET /v1/markets` shows Base Sepolia's `settlementProgram` as the new
+address, with `settlementEnabled: true`. A first Base Sepolia trade (for example
+`scripts/e2e-evm.ts`, which approves the address from `/v1/markets`) should show a
+`settle` to `0xfDEF…c5c8dE` with selector `0x332ce398` on Basescan.
+
+**If a check fails:** `settlement_code_unknown` means the row or the contract is not the one
+above: fix the row (then restart) or stop and compare with the chain. An unknown
+niara_exchange program pauses Solana only. Either way the paused chain sends nothing, so
+there is time to look. Roll back (step 3) only if the service does not serve.
+
+### Step 5, later: the niara_exchange upgrade on devnet (niara-exchange-solana)
+
+When the E4p program (`845946a`) is deployed (an `extend` of the program account, then the
+upgrade), the next check (within `NIARA_EXCHANGE_PROGRAM_CHECK_SECS`, 300 s) must log
+`niara_exchange_program` with `"label":"e4p-845946a-deadline-enforced"`, and `/health` must
+show it with `enforcesDeadline: true`. After the extend alone, the old build is still
+recognized: the area is longer and its tail is zeros. If a check falls on an intermediate
+state that is neither build, Solana sends pause (`settlement_paused`, `unknown_program`)
+and resume at the next check that finds a known build. No engine deployment is needed.
+
+**Rollback:** redeploying the old program binary (`a2423edf…`) is again a known build. The
+guard shows it and sends go on, with the deadline ignored on-chain. Any other binary pauses
+Solana sends until it is vendored in `src/solana/niara-exchange-programs.json` after review.

@@ -1,4 +1,4 @@
-# Proposed spec edits: passkey-signed orders (E4a), aggregate coverage (E4a2) and settlement restart rules (E4a3e)
+# Proposed spec edits: passkey-signed orders (E4a), aggregate coverage (E4a2), settlement restart rules (E4a3e) and the settle deadline (E4a3g)
 
 For `niara-exchange-solana/EXCHANGE-MULTICHAIN-DESIGN.md`, which is edited only in that
 repo. Founder decisions W1-W9 of 2026-12-06 (`docs/wallet-settlement-design.md` §6.4, §7).
@@ -17,7 +17,7 @@ E4a3b (5c3184b, 8320bda) sharpens Edit 2 and Edit 12. An unknown landing slot is
 replaced by a stand-in: the match stays unsettled until the slot can be read. The sum is
 read atomically against fills, at admission and in the sweep.
 
-E4a3e (288eca7, 00529b5, 37b4edf, 88769cf, 41eb390) replaces the wall-clock restart rules
+E4a3e (288eca7, 00529b5, 37b4edf, 9861ee9, a54dfae) replaces the wall-clock restart rules
 of §2 and §5 with rules from chain data only (Edits 13 to 17). Each attempt is stored
 with its signed bytes and the field that decides its finality (Solana
 `lastValidBlockHeight`, EVM nonce) before its broadcast. A Solana attempt is final by
@@ -29,6 +29,14 @@ Edits 13 to 17 refer to the spec as of 2026-12-17.
 E4a3f extends Edit 14 (the field an attempt carries follows `chains.kind`, never a chain
 id) and Edit 17 (a pending match never blocks other chains or the matches of its chain
 that do not depend on it). The engine side is in `docs/settlement-idempotency.md` §6.
+
+E4a3g (ec8cbf4 Solana, 6452032 EVM) adds the settle deadline in UTC, the send guards and
+the single source of the EVM settlement address (Edits 18 to 21). It complements the
+spec edits niara-exchange-solana keeps for E4s2 (its `docs/decisions.md`, "Spec edits
+waiting for E4s2", items 1, 6, 9 and 10): those state the Solana side and leave the EVM
+margin "from the EVM side's measurement", which is given here. The engine side is in
+`docs/settlement-idempotency.md` §7. Line numbers for Edits 18 to 21 refer to the spec
+as of 2026-12-19 (niara-exchange-solana `de092e1`).
 
 ---
 
@@ -79,6 +87,62 @@ is broadcast." with:
 > the worker writes all of it in one statement, and if that write fails, nothing is
 > broadcast, then or later. The id is ours: an RPC that answers a send with another id
 > is never trusted (§5).
+
+### Edit 18: "A match never settles after `expiresAt`" (line ~178) and "Who enforces that today" (lines ~197-204)
+
+Replace the sentence at line ~178 with:
+
+> A match never settles after `expiresAt`, **by UTC**.
+
+Replace the "Who enforces that today" paragraph with:
+
+> **Who enforces that.** The chain, against its own clock: `settle` takes a
+> `deadline` (Solana `i64`, EVM `uint64`) and refuses a block past it
+> (`SettlementExpired`; inclusive: `now <= deadline` passes) and a zero deadline
+> (`ZeroDeadline`; Solana also refuses a negative one). A chain's clock lags UTC,
+> so the engine passes `deadline = expiresAt − margin(chain)`, where the margin is
+> the chain's worst measured lag behind UTC rounded up to a whole second (at least
+> 1 s). The lag is measured as an upper bound: the time an RPC answer was received
+> (NTP-corrected) minus the chain's timestamp, for each new block (EVM, polled every
+> 0.25 s) or Clock read (Solana). A settle accepted at its deadline then lands before
+> `expiresAt` by UTC.
+>
+> | Chain | Samples (2026-12-18/19) | Worst lag (upper bound) | Margin |
+> |---|---|---|---|
+> | Solana devnet | 117 Clock reads | 2.27 s | 3 s |
+> | Base Sepolia | 1 099 blocks | 1.06 s | 2 s |
+> | Robinhood Chain testnet | 436 blocks | 2.60 s | 3 s |
+> | Tempo testnet | 542 blocks | 2.08 s | 3 s |
+> | HyperEVM testnet | 253 blocks | 2.72 s | 3 s |
+>
+> A chain is settled only with a measured margin; configuration may raise a margin,
+> never lower it. The two off-chain margins stay as liveness margins (fail before
+> sending rather than send a settle that would be refused): the engine does not match
+> an order with less than `SETTLEMENT_MARGIN_SECS` (60 s) left, and the worker does not
+> send within `SETTLE_DEADLINE_MARGIN_SECS` (90 s) of `expires_at`, which must exceed
+> every chain's margin by at least 30 s. `SettlementExpired` is a final failure (reason
+> `expired_on_chain`, fault `expired`, never retried); `ZeroDeadline` is an engine bug
+> (final, fault `none`, logged at error level).
+
+### Edit 19: after the `SettlementAdapter` paragraph (Edit 13)
+
+Add:
+
+> A `failed` attempt state may carry the final refusal that made it fail
+> (`SettlementExpired`, `ZeroDeadline`); the worker then fails the match at once.
+> On EVM a reverted receipt is simulated again at its block to name the refusal.
+>
+> **Send guards.** An adapter signs and rebroadcasts only to code the engine has
+> been checked against. On Solana, the deployed `niara_exchange` ProgramData is
+> hashed over each known build's length, with zeros required after it. On EVM, the
+> keccak256 of `eth_getCode` at the chain's settlement address (the codeHash, one per
+> deployment because of the immutables) is compared with a vendored list. Both are
+> checked at start and on an interval (300 s by default). While a chain's code is
+> unknown or unreadable, its settlement sends pause (`settlement_paused`: reason
+> `unknown_program` on Solana, `unknown_settlement_code` on EVM); reads, expiry, order
+> admission and cancellation go on. The health endpoint shows the live build per
+> chain. An EVM chain whose `chains.settlement_program` changes while the service runs
+> pauses (`settlement_address_changed`) until a restart binds the new address.
 
 ---
 
@@ -300,6 +364,23 @@ Append:
 
 ---
 
+## §4.2 EVM vs Solana differences (intentional)
+
+### Edit 20: new bullet under "Aligned on both chains" (line ~1375)
+
+Add:
+
+> - **settle deadline**: both chains take a deadline after the amounts and check it
+>   after the replay guard and before any transfer, inclusively, against their own
+>   clock: Solana `deadline: i64` (≤ 0 refused, `ZeroDeadline` 6061;
+>   `SettlementExpired` 6062, logging both sides), EVM `uint64 deadline`
+>   (`settle(bytes16,address,address,address,address,uint256,uint256,uint64)`, selector
+>   `0x332ce398`; 0 refused, `ZeroDeadline()`; `SettlementExpired(bytes16 matchId,
+>   uint64 deadline, uint256 blockTimestamp)`). The engine sets it from `expiresAt`
+>   and the chain's clock margin (§2).
+
+---
+
 ## §5 Off-chain
 
 ### Edit 7: `orders(...)` table (line ~1328)
@@ -328,6 +409,20 @@ become `by_wallet`" with:
 
 > a recorded reason is final except `stale`, which can become `by_wallet` (the wallet
 > cancels it) or `passkey_removed`
+
+### Edit 21: `chains(...)` table (line ~1519)
+
+After "`settlement_program` and `quote_asset` (USDT) stay null until deployed." add:
+
+> `settlement_program` is the one source of the chain's program or contract address:
+> the engine keeps no other copy (no constant, no configuration key). The operator
+> sets it when a program or contract is deployed or replaced; the listing sync reads
+> it and never writes it. The service binds it at start into settlement, the
+> allowance checks (the EVM spender) and the code guard (§2), and refuses to start
+> for a settlement chain without it. Replacing an EVM NiaraSettlement starts an empty
+> replay guard and needs new allowances: no match of that chain may be pending or
+> settling across the change, and orders signed for the old address are cancelled
+> first.
 
 ### Edit 14: `settlements(...)` table and the `submitted` status (lines ~1547, ~1563)
 

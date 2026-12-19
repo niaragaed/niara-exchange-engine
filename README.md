@@ -9,8 +9,11 @@ pairs `Equity` orders per (chain, asset), and the settlement worker settles
 each match on-chain through a `SettlementAdapter`: **Solana devnet**, and the
 EVM testnets **Base Sepolia, Robinhood Chain testnet and Tempo testnet**
 (HyperEVM testnet once deployed). An EVM chain settles only when it is listed
-in `EVM_SETTLEMENT_CHAINS` and marked reviewed in `config/evm-testnets.json`;
-otherwise its matches stay `pending`.
+in `EVM_SETTLEMENT_CHAINS`, marked reviewed in `config/evm-testnets.json` and has
+`public.chains.settlement_program` set; otherwise its matches stay `pending`.
+Every `settle` carries an on-chain deadline, `expires_at` minus the chain's
+measured clock margin, so a match never settles after `expires_at` by UTC
+(`docs/settlement-idempotency.md` §7).
 
 Matching is off-chain and centralized by design; settlement is atomic and
 on-chain. This is not a decentralized exchange.
@@ -65,7 +68,7 @@ The order service refuses to start while a migration it writes through is missin
 | `GET /v1/markets` | | Chains (orders accepted? settlement enabled?) and their approved equity markets |
 | `GET /v1/books/:chain/:asset` | | Public book: price levels only |
 | `POST /v1/wallets/:wallet/passkeys/recheck` | (none) | Cancel a Niara wallet's live orders signed by a passkey no longer on it, read on-chain now; `{ cancelled: [ids] }`. No auth; 6/min per wallet, 30/min per IP; CORS also allows `https://wallet.niaraglobal.com` on this route only |
-| `GET /health` | | Liveness, with the testnet notice; `niaraWalletProgram` while the deployed niara_wallet program is not a known build (status unchanged) |
+| `GET /health` | | Liveness, with the testnet notice; `niaraWalletProgram` while the deployed niara_wallet program is not a known build; `niaraExchangeProgram` (the live niara_exchange build) and `settlementCode` (per EVM settlement chain, the NiaraSettlement code at the row's address) once checked; `settlementRpc` while the worker runs (status unchanged) |
 
 **Order types.** Plain orders sign intent v2 (v1 is still accepted, as GTC),
 which carries a `timeInForce`; icebergs sign v3 (below):
@@ -339,11 +342,14 @@ editing `.env.local`: `NEXT_PUBLIC_*` values are inlined at build time.
 ## EVM testnets
 
 `NiaraSettlement.settle` on Base Sepolia (84532), Robinhood Chain testnet
-(46630) and Tempo testnet (42431), at the addresses of the niara-contracts v1
-deployments (`config/evm-testnets.json`, with each value's source; the three
-chains share addresses). HyperEVM testnet (998) has no deployment yet. Every
-EVM entry point checks the node's chain id; ABIs are vendored in
-`src/evm/abi`.
+(46630) and Tempo testnet (42431). The registry, distributor and gas rules come
+from the niara-contracts v1 deployments (`config/evm-testnets.json`, with each
+value's source). The NiaraSettlement address comes from
+`public.chains.settlement_program` only (E4a3g): the deadline version of niara-contracts
+477b109, whose code hash must be listed in `src/evm/settlement-code-hashes.json`
+(Base Sepolia only so far; the other chains' sends stay paused until theirs are
+deployed and listed). HyperEVM testnet (998) has no deployment yet. Every EVM
+entry point checks the node's chain id; ABIs are vendored in `src/evm/abi`.
 
 - **Settlement.** The replay record (`settledMatches(bytes16)`) is read
   before every send, and `settle` is simulated before every send; gas is the
@@ -361,11 +367,14 @@ EVM entry point checks the node's chain id; ABIs are vendored in
   (`/mnt/c/Users/<you>/.foundry/keystores/niara-evm-operator` from WSL), with
   its password from `.env`. Decrypted in memory; never printed.
 - **Before enabling a chain:** review its entry in `config/evm-testnets.json`
-  and set `"reviewed": true`, then add it to `EVM_SETTLEMENT_CHAINS`.
+  and set `"reviewed": true`, set `public.chains.settlement_program` to its
+  NiaraSettlement (SQL, by the operator; the listing sync reads it and never
+  writes it), then add it to `EVM_SETTLEMENT_CHAINS`.
 
 ```bash
 # Mirror a chain's ListingRegistry listings (read-only on-chain: eth_call and
-# eth_getLogs from the deployment block). Dry run first; --apply writes, and only
+# eth_getLogs from the deployment block). Needs DATABASE_URL even for the dry run
+# (it reads chains.settlement_program). Dry run first; --apply writes, and only
 # once the chain is marked reviewed in config/evm-testnets.json.
 node --env-file=.env scripts/sync-evm-listings.ts --chain base-sepolia
 node --env-file=.env scripts/sync-evm-listings.ts --chain base-sepolia --apply

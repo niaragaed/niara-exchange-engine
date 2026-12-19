@@ -83,6 +83,12 @@ program data or contract code).
 | Solana devnet | program `B311xH3PcEx86gdRbuinrGrh1r9G2qzjDCji8uc6eD9v` | PDA `["settled", match_id]` created with Anchor `init`: `programs/niara_exchange/src/instructions/settle.rs:121-129`, seed `constants.rs:46`, account `state.rs:406-412` | `init` fails ("already in use") before the handler body runs, so no token moves on a replay; `settle.rs:121` | `state.rs:407` "Never closed"; no `close` of `SettlementRecord` anywhere in `programs/niara_exchange/src` | `programs/niara_exchange/tests/test_settle.rs:242` `same_match_id_cannot_settle_twice` |
 | Base Sepolia, Robinhood Chain testnet, Tempo testnet | `NiaraSettlement` `0x14C6F9DeD6C97F67149B4305c57331F9d3820B6F` on all three (`README.md:738, 901, 1058`) | `mapping(bytes16 => bool) settledMatches`: `src/NiaraSettlement.sol:63` | `if (settledMatches[matchId]) revert MatchAlreadySettled(matchId)`: `NiaraSettlement.sol:150`; set to true before any external call (checks-effects-interactions) at `:185`; `settle` is also `nonReentrant` (`:148`) | no write other than `:185`; the contract is not upgradeable (no proxy/UUPS in the source) | `test/NiaraSettlement.t.sol:1063, 1083`; invariant `test/invariant/Handler.sol:436` |
 
+E4a3g: the replay guard is per contract. Base Sepolia's NiaraSettlement moves to
+`0xfDEF67ED2B3b0B30e16dB4834a7Ff74eB0C5c8dE` (niara-contracts 477b109, the deadline
+version) in the E4d window, whose `settledMatches` starts empty: no Base Sepolia match may
+be pending or settling across the switch (`docs/deploy-railway.md` §8, step 0). The
+address the engine uses is `public.chains.settlement_program` only (§7).
+
 **Verdict: both chains reject a second settlement of the same match id. No program or
 contract fix is needed.** One documentation nit, not a defect: the NatSpec at
 `NiaraSettlement.sol:61-62` calls the Solana record `["settled", order_id]`; it is
@@ -284,12 +290,12 @@ text search for the match id).
 
 ## 6. A pending match never blocks other chains or unrelated matches (E4a3f)
 
-### Root cause (worker as of E4a3e, `7dd5080`)
+### Root cause (worker as of E4a3e, `64c8d7e`)
 
 One drain served every chain: it took the oldest unsettled match across all chains
 (`nextMatchToSettle(tx, this.chains, skip)`). An attempt that might still land was
 retried inside the run with backoff (`in_flight`, then a transient failure, up to
-`maxAttempts` rounds), and then `giveUp` THREW (`worker.ts:513` at `7dd5080`: "will retry
+`maxAttempts` rounds), and then `giveUp` THREW (`worker.ts:513` at `64c8d7e`: "will retry
 on the next run"). The throw ended the whole drain. So a halted Solana chain, whose
 attempt stays pending by design (§4: final only by block height), stopped every EVM
 settlement behind it, every poll, for as long as the halt lasted. A dead RPC on one chain
@@ -342,3 +348,137 @@ order, nothing is sent twice. An EVM pending attempt holds back an unrelated mat
 chain but not Solana. With `start()`, EVM matches added later keep settling while the
 Solana RPC hangs. An unreachable chain is `pending` and its dependents wait.
 `dependsOn` has its own unit cases.
+
+## 7. The on-chain settle deadline, its clock margins, and the send guards (E4a3g)
+
+### The guarantee
+
+Spec §2: a match never settles after its `expiresAt`, **by UTC** (decision E4p2 in
+`niara-exchange-solana`). Since E4p (Solana, `845946a`) and niara-contracts `477b109` (EVM),
+`settle` takes a `deadline` and refuses a block whose own clock is past it: inclusive on
+both chains (`now <= deadline` passes), with 0 refused (`ZeroDeadline`; Solana also refuses
+a negative i64).
+
+A chain's clock lags UTC: a settle accepted at the deadline second exists, in UTC, up to
+that chain's lag later. So the engine passes
+
+    deadline = expiresAt − margin(chain)
+
+with `margin` = the worst measured lag, as an upper bound, rounded up to a whole second
+(`src/adapters/clock-margin.ts`, `settleDeadline`). A settle then lands by
+`expiresAt − margin + lag < expiresAt` in UTC. The margin is at least 1 s, which also turns
+the spec's exclusive `expiresAt` into the chains' inclusive deadline.
+
+| | Solana | EVM |
+|---|---|---|
+| Call | `settle(match_id [u8;16], asset_amount u64, payment_amount u64, deadline i64)`, data 48 bytes: discriminator, match id, the two amounts and the deadline, little-endian (IDL vendored byte for byte, sha256 `d0db7848…`) | `settle(bytes16,address,address,address,address,uint256,uint256,uint64)`, selector `0x332ce398` (was `0x42c4c017`); ABI vendored from the 477b109 build output |
+| Clock | `Clock::unix_timestamp` | `block.timestamp` |
+| Expired | `SettlementExpired` (6062) | `SettlementExpired(bytes16 matchId, uint64 deadline, uint256 blockTimestamp)` (`0x73e78319`) |
+| Zero | `ZeroDeadline` (6061) | `ZeroDeadline()` (`0xf728a305`) |
+| Check order | after the replay guard, before any token CPI | after the replay guard, before any external call |
+
+The worker's two margins stay, as liveness margins: no match with less than
+`SETTLEMENT_MARGIN_SECS` (60 s) left, and no send within `SETTLE_DEADLINE_MARGIN_SECS` (90 s)
+of `expires_at`. The configuration requires `SETTLE_DEADLINE_MARGIN_SECS − margin ≥ 30 s`
+on every chain, so a send always keeps 30 s to land before its on-chain deadline.
+
+### How the margins were measured
+
+The lag is measured as a strict upper bound: the time the RPC's answer was **received**
+(local clock + the median NTP offset) minus the chain's timestamp.
+
+- **EVM** (`scripts/measure-evm-clock-lag.py`, read-only public RPCs, chain ids checked).
+  `eth_getBlockByNumber("latest")` is polled every 0.25 s, and each block is compared at its
+  first sight. The first block of a run is dropped. NTP: SNTP rounds to `time.google.com`,
+  `time.cloudflare.com` and `pool.ntp.org` before and after each run; median offsets 0.082,
+  0.060 and 0.066 s. Three runs on 2026-12-19: 03:44 UTC (90 s), 03:48 (90 s) and 04:02
+  (120 s). Raw data: `~/niara-logs/e4a3g/clock-lag-{1,2,3}.json` on the dev machine.
+- **Solana**: E4p's 117 reads of the devnet Clock sysvar at processed, confirmed and
+  finalized (niara-exchange-solana `docs/devnet-deploy.md`, "Devnet clock vs UTC"),
+  recomputed at the answer's receipt.
+
+| Chain | Samples | Lag median (midpoint) | Max (midpoint) | Max (upper bound) | Upper bound > 1 s | > 2 s | Margin |
+|---|---|---|---|---|---|---|---|
+| Solana devnet | 117 reads | about 1 s | 2.06 s | 2.27 s | | | **3 s** |
+| Base Sepolia (84532) | 1 099 blocks | 0.35 s | 0.95 s | 1.06 s | 0.2 % | 0 | **2 s** |
+| Robinhood Chain testnet (46630) | 436 blocks | 1.23 s | 2.15 s | 2.60 s | 85.6 % | 3.2 % | **3 s** |
+| Tempo testnet (42431) | 542 blocks | 1.20 s | 1.87 s | 2.08 s | 82.3 % | 0.2 % | **3 s** |
+| HyperEVM testnet (998) | 253 blocks | 0.51 s | 1.71 s | 2.72 s | 5.1 % | 0.8 % | **3 s** |
+
+Per-run maxima at the midpoint: Base Sepolia 0.95 / 0.88 / 0.89 s, Robinhood 2.15 / 2.01 /
+2.00 s, Tempo 1.87 / 1.75 / 1.81 s, HyperEVM 0.96 / 1.33 / 1.71 s. Base Sepolia blocks were
+sometimes seen up to 0.72 s **before** their timestamp: its clock can run ahead of UTC,
+which only makes the guarantee safer. niara-contracts' README proposes `expiresAt − 1` for
+EVM. That is not enough: a 1 s margin would have let a Robinhood, Tempo or HyperEVM settle
+land up to 1.7 s after `expiresAt` by UTC.
+
+Every chain of `src/chains.ts` must have a measured margin: `CLOCK_MARGINS` has no
+optional entry. `SETTLE_CLOCK_MARGIN_SECS_<CHAIN>` may only raise it, up to 60 s.
+Measure again, and raise the margin, if a chain's block production or RPC changes.
+
+### Outcomes
+
+| Refusal | Failure kind | Match fault | Retried |
+|---|---|---|---|
+| `SettlementExpired`, from a simulation, a landed attempt (Solana `status.err`; EVM: a reverted receipt, simulated again at its block to name the error) or the last round | `expired_on_chain` | `expired` | never |
+| `ZeroDeadline`, or a deadline the engine cannot compute (not positive, margin below 1 s) | `engine_bug`, logged `settlement_engine_bug` (error) | `none` | never |
+
+`AttemptState.failed.final` carries such a landed refusal, so the worker fails the match at
+once instead of resending (`worker.ts`, `failFinal`).
+
+### Send guards
+
+A settlement is signed or rebroadcast only to code the engine knows:
+
+- **Solana: the niara_exchange program guard** (`src/solana/niara-exchange-program.ts`).
+  At start and every `NIARA_EXCHANGE_PROGRAM_CHECK_SECS` (default 300), the ProgramData of
+  `B311xH3P…` is read. The first N bytes of its program area are hashed for each known build,
+  and everything after them must be zeros (the area of an extended program, and the old
+  ELF's own last bytes). Known builds (`src/solana/niara-exchange-programs.json`):
+  `2026-11-14-deadline-ignored` (`a2423edf…`, 759 704 bytes: it accepts the 48-byte data
+  and ignores the deadline) and `e4p-845946a-deadline-enforced` (`d97bbdf9…`, 765 048
+  bytes). Unknown or unreadable: `niara_exchange_program_unknown` (error) and
+  `settlement_paused` with reason `unknown_program`; `settlement_resumed` once known.
+  `/health` shows `niaraExchangeProgram` (label, `enforcesDeadline`, `sendsPaused`).
+- **EVM: the settlement code guard** (`src/evm/settlement-code.ts`). At start and every
+  `SETTLEMENT_CODE_CHECK_SECS` (default 300), `eth_getCode` at each settlement chain's bound
+  address is hashed (keccak256, the account's codeHash) and compared with the chain's list
+  in `src/evm/settlement-code-hashes.json`. Base Sepolia:
+  `niara-contracts-477b109-redeploy-phase1`, `0x126ff652…a241`, read on-chain at block
+  73651182 (`eth_getCode` and `eth_getProof` agree) and equal to the 477b109 build with its
+  listingRegistry immutable filled in (`test/evm/fixtures/`). Robinhood, Tempo and HyperEVM:
+  empty, so their sends stay paused until their deadline contracts are deployed and listed.
+  Unknown code, no code or unreadable: `settlement_code_unknown` (error) and
+  `settlement_paused`, reason `unknown_settlement_code`. A row that names another address
+  than the one bound at start: reason `settlement_address_changed`, until a restart binds
+  the new one. `/health` shows `settlementCode` per chain.
+
+Both guards pause sends only: reads, expiry, order admission and cancellation are
+unchanged. A chain is paused until its first check finds a known build. The worker skips a
+paused chain (`sendsPaused`), and the adapters refuse to sign or rebroadcast while paused.
+
+### One source for the settlement address
+
+The EVM NiaraSettlement address is `public.chains.settlement_program`, and nothing else:
+
+- `config/evm-testnets.json` has no `settlement` key; a file that names one is refused
+  (`src/evm/settings.ts`).
+- The service reads the row once at start and binds it (`bindSettlement`) into the
+  adapter, both allowance readers (the spender of the coverage check) and the code guard.
+  A settlement chain without a row address refuses to start.
+- The EVM listing sync reads the row and updates `quote_asset` only `where
+  lower(settlement_program) = lower(<the address it planned with>)`; it never writes
+  `settlement_program`. The operator sets it with SQL (`docs/deploy-railway.md` §8).
+- `scripts/e2e-evm.ts` takes it from `GET /v1/markets`.
+
+`test/evm/settings.test.ts` checks that `src/`, `scripts/` and `config/` hold no copy of
+either deployment's address and no other source.
+
+Tests: `test/solana/codec.test.ts` (the 48 bytes against a fixture built by the program
+repo's Anchor coder, the IDL hash, the error codes), `test/adapters/solana-adapter.test.ts`
+and `test/evm/evm-adapter.test.ts` (the deadline value per chain, the calldata byte for
+byte, the inclusive boundary, simulated and landed `SettlementExpired`, `ZeroDeadline`, the
+send gate), `test/worker/worker.test.ts` (final outcomes), `test/solana/niara-exchange-program.test.ts`
+and `test/evm/settlement-code.test.ts` (the guards on real binaries and code, unknown,
+padded, unreadable, address changed), `test/config.test.ts` (margins and floors).
+
