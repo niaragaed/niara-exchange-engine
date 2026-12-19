@@ -1,5 +1,5 @@
 import { BaseError, ContractFunctionRevertedError, InsufficientFundsError, type Abi } from "viem";
-import { SettlementFailure, isTransientRpcError } from "../adapters/failure.ts";
+import { SettlementFailure, deadlineFailure, isTransientRpcError } from "../adapters/failure.ts";
 import { NATIVE_ASSET_TOKEN_ABI } from "./abi/NativeAssetToken.ts";
 import { NIARA_SETTLEMENT_ABI } from "./abi/NiaraSettlement.ts";
 
@@ -27,6 +27,8 @@ const text = (e: unknown) => (e instanceof BaseError ? e.shortMessage : e instan
  * "already_settled" for `MatchAlreadySettled` (another send of the match landed first:
  * success, not failure).
  *
+ * - the settle deadline's errors (E4a3g), final: `SettlementExpired(bytes16,uint64,uint256)`
+ *   is `expired_on_chain` (the match expired on-chain), `ZeroDeadline()` is `engine_bug`;
  * - the contract's or a token's custom error: `program` with its name (permanent);
  *   `EnforcedPause` (protocol paused) is transient, as on Solana;
  *   `AccessControlUnauthorizedAccount` (the operator lost its role) is a setup problem;
@@ -47,7 +49,7 @@ export function mapEvmError(e: unknown): SettlementFailure | "already_settled" {
       }
       if (name) {
         const args = (reverted.data?.args ?? []).map((a) => String(a)).join(", ");
-        return new SettlementFailure("program", `${name}(${args})`, { name });
+        return deadlineFailure(name, `${name}(${args})`) ?? new SettlementFailure("program", `${name}(${args})`, { name });
       }
       return new SettlementFailure("program", `settle reverted: ${reverted.reason ?? reverted.signature ?? reverted.shortMessage}`);
     }

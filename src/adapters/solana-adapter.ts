@@ -120,7 +120,7 @@ export class SolanaSettlementAdapter implements SettlementAdapter {
     this.pda = pdas(this.programId);
     this.rpcIds = options.rpcIds ?? null;
     this.rpcIds?.watch(this.chain);
-    const margin = options.clockMarginSecs ?? CLOCK_MARGINS[this.chain]?.secs;
+    const margin = options.clockMarginSecs ?? CLOCK_MARGINS[this.chain].secs;
     if (margin === undefined || !Number.isSafeInteger(margin) || margin < 1) throw new RangeError(`clockMarginSecs must be a whole number >= 1, got ${margin}`);
     this.clockMarginSecs = margin;
     this.sendGate = options.sendGate ?? (() => null);

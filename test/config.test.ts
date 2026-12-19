@@ -9,6 +9,8 @@ import { tmpdir } from "node:os";
 import { parse as parsePgUrl } from "pg-connection-string";
 import { ConfigError, SUPABASE_CA_PATH, describeConfig, loadConfig, redactSecrets } from "../src/config.ts";
 import { DEFAULT_EVM_REPLACE_AFTER_BLOCKS } from "../src/adapters/evm-adapter.ts";
+import { CLOCK_MARGINS } from "../src/adapters/clock-margin.ts";
+import { CHAIN_IDS } from "../src/chains.ts";
 
 // TEST ONLY: a placeholder URL, not a real database or password.
 const URL_OK = "postgresql://test_login:test-password-123@db.example.invalid:5432/postgres";
@@ -40,12 +42,13 @@ describe("loadConfig", () => {
       niaraWalletCacheSecs: 15,
       niaraWalletProgramCheckSecs: 3_600,
       niaraExchangeProgramCheckSecs: 300,
+      settlementCodeCheckSecs: 300,
       workerEnabled: false,
       solanaOperatorKeypair: null,
       workerPollSecs: 5,
       workerMaxAttempts: 6,
       settleDeadlineMarginSecs: 90,
-      clockMarginSecs: { "solana-devnet": 3 },
+      clockMarginSecs: { "solana-devnet": 3, "base-sepolia": 2, "robinhood-testnet": 3, "tempo-testnet": 3, "hyperevm-testnet": 3 },
       evmSettlementChains: [],
       evmOperatorKeystore: null,
       evmOperatorKeystorePassword: null,
@@ -392,8 +395,10 @@ describe("loadConfig", () => {
 
   it("settle clock margins (E4a3g): the measured margin per chain is the default and the floor; raised up to 60, leaving 30 s to land", () => {
     const base = { DATABASE_URL: URL_OK, WORKER_ENABLED: "off" };
-    expect(loadConfig(base).clockMarginSecs).toEqual({ "solana-devnet": 3 });
-    expect(describeConfig(loadConfig(base)).clockMarginSecs).toBe("solana-devnet=3");
+    // Every chain has a measured margin (src/adapters/clock-margin.ts): ceil of its worst lag.
+    expect(loadConfig(base).clockMarginSecs).toEqual({ "solana-devnet": 3, "base-sepolia": 2, "robinhood-testnet": 3, "tempo-testnet": 3, "hyperevm-testnet": 3 });
+    for (const id of CHAIN_IDS) expect(CLOCK_MARGINS[id].secs).toBe(Math.ceil(CLOCK_MARGINS[id].worstLagSecs));
+    expect(describeConfig(loadConfig(base)).clockMarginSecs).toBe("solana-devnet=3,base-sepolia=2,robinhood-testnet=3,hyperevm-testnet=3,tempo-testnet=3");
     expect(loadConfig({ ...base, SETTLE_CLOCK_MARGIN_SECS_SOLANA_DEVNET: "10" }).clockMarginSecs["solana-devnet"]).toBe(10);
     expect(() => loadConfig({ ...base, SETTLE_CLOCK_MARGIN_SECS_SOLANA_DEVNET: "2" })).toThrow(
       "SETTLE_CLOCK_MARGIN_SECS_SOLANA_DEVNET must be between 3 and 60",
@@ -405,8 +410,12 @@ describe("loadConfig", () => {
       /must leave at least 30 s of SETTLE_DEADLINE_MARGIN_SECS \(60\)/,
     );
     expect(loadConfig({ ...base, SETTLE_DEADLINE_MARGIN_SECS: "60", SETTLE_CLOCK_MARGIN_SECS_SOLANA_DEVNET: "30" }).clockMarginSecs["solana-devnet"]).toBe(30);
-    // A chain without a measurement has no margin to raise.
-    expect(() => loadConfig({ ...base, SETTLE_CLOCK_MARGIN_SECS_BASE_SEPOLIA: "5" })).toThrow(/base-sepolia has no measured clock margin yet/);
+    // An EVM chain: its own floor (Base Sepolia 2 s).
+    expect(loadConfig({ ...base, SETTLE_CLOCK_MARGIN_SECS_BASE_SEPOLIA: "5" }).clockMarginSecs["base-sepolia"]).toBe(5);
+    expect(() => loadConfig({ ...base, SETTLE_CLOCK_MARGIN_SECS_BASE_SEPOLIA: "1" })).toThrow("SETTLE_CLOCK_MARGIN_SECS_BASE_SEPOLIA must be between 2 and 60");
+    expect(() => loadConfig({ ...base, SETTLE_CLOCK_MARGIN_SECS_HYPEREVM_TESTNET: "2" })).toThrow("SETTLE_CLOCK_MARGIN_SECS_HYPEREVM_TESTNET must be between 3 and 60");
+    expect(loadConfig({ ...base, SETTLEMENT_CODE_CHECK_SECS: "60" }).settlementCodeCheckSecs).toBe(60);
+    expect(() => loadConfig({ ...base, SETTLEMENT_CODE_CHECK_SECS: "86401" })).toThrow("SETTLEMENT_CODE_CHECK_SECS must be between 60 and 86400");
     expect(loadConfig({ ...base, NIARA_EXCHANGE_PROGRAM_CHECK_SECS: "60" }).niaraExchangeProgramCheckSecs).toBe(60);
     expect(() => loadConfig({ ...base, NIARA_EXCHANGE_PROGRAM_CHECK_SECS: "59" })).toThrow("NIARA_EXCHANGE_PROGRAM_CHECK_SECS must be between 60 and 86400");
   });

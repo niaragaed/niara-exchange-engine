@@ -51,7 +51,7 @@ import { NATIVE_ASSET_TOKEN_ABI } from "../src/evm/abi/NativeAssetToken.ts";
 import { NIARA_SETTLEMENT_ABI } from "../src/evm/abi/NiaraSettlement.ts";
 import { VIEM_CHAINS, connectEvm, httpTransport, rpcUrlFor, type EvmClient } from "../src/evm/client.ts";
 import { loadKeystoreFile } from "../src/evm/keystore.ts";
-import { deployedChain, explorerTx, loadEvmSettings } from "../src/evm/settings.ts";
+import { bindSettlement, deployedChain, explorerTx, loadEvmSettings } from "../src/evm/settings.ts";
 import { evmIntentTypedData } from "../src/intents/evm.ts";
 import type { OrderIntent } from "../src/intents/types.ts";
 
@@ -101,13 +101,16 @@ async function main(): Promise<void> {
 
   say("Niara Exchange end-to-end, Base Sepolia (TESTNET ONLY: test tokens, no real assets, no real money)");
   say(`log: ${logFile}`);
-  const s = deployedChain(loadEvmSettings(), CHAIN, { requireReviewed: true });
+  // The settlement address: public.chains.settlement_program, as the service serves it (E4a3g).
+  const markets = await http("GET", "/v1/markets");
+  const row = (markets.body?.chains as { id: string; settlementProgram: string | null }[] | undefined)?.find((c) => c.id === CHAIN);
+  const s = bindSettlement(deployedChain(loadEvmSettings(), CHAIN, { requireReviewed: true }), row?.settlementProgram ?? null);
   const client: EvmClient = await connectEvm(CHAIN, httpTransport(rpcUrlFor(CHAIN)));
   say(`chain: ${CHAIN} (chain id ${s.evmChainId} checked)`);
   const tx = (h: string) => explorerTx(s, h) ?? h;
 
   // ---- 1. checks --------------------------------------------------------------
-  const settlement = s.contracts.settlement;
+  const settlement = s.settlement;
   const read = <T>(address: Address, abi: readonly unknown[], functionName: string, a: readonly unknown[] = []) =>
     client.readContract({ address, abi: abi as never, functionName: functionName as never, args: a as never }) as Promise<T>;
   const [feeToken, paused, feeBps, cashbackBps] = await Promise.all([

@@ -4,7 +4,7 @@ import { getConnInfo } from "@hono/node-server/conninfo";
 import { ConfigError, describeConfig, loadConfig, redactSecrets } from "../config.ts";
 import { connectPg } from "../db/pg.ts";
 import { applyTlsPolicy, hostOf, probeUpstream, upstreamTls, PQ_GROUP, type UpstreamTls } from "../net/tls-policy.ts";
-import { missingMigrations } from "../db/repository.ts";
+import { asServiceRole, loadChains, missingMigrations } from "../db/repository.ts";
 import { randomMatchId } from "../engine/random-id.ts";
 import { solanaCoverageChecker, splDelegationReader, type DelegationReader } from "../solana/coverage.ts";
 import { niaraAllowanceReader, type AllowanceReader } from "../solana/allowance.ts";
@@ -22,7 +22,8 @@ import { CHAINS, type ChainId } from "../chains.ts";
 import { connectEvm, httpTransport, latestBlockNumber, rpcUrlFor, type EvmClient } from "../evm/client.ts";
 import { evmCoverageChecker, evmDelegationReader } from "../evm/coverage.ts";
 import { loadKeystoreSource } from "../evm/keystore.ts";
-import { deployedChain, loadEvmSettings, type DeployedEvmChain } from "../evm/settings.ts";
+import { bindSettlement, deployedChain, loadEvmSettings, type SettlementEvmChain } from "../evm/settings.ts";
+import { SettlementCodeGuard } from "../evm/settlement-code.ts";
 import type { CoverageChecker } from "../solana/coverage.ts";
 import { loadKeypairSource } from "../solana/keypair.ts";
 import { SettlementWorker } from "../worker/worker.ts";
@@ -105,11 +106,21 @@ async function main(): Promise<void> {
 
   // Solana devnet (genesis-checked): on-chain delegate checks (spec §3.5).
   const solana = await connectDevnet(config.solanaRpcUrl);
-  // EVM testnets (chain id checked; the config file must mark each one reviewed).
+  // EVM testnets (chain id checked; the config file must mark each one reviewed). The
+  // NiaraSettlement address has one source, public.chains.settlement_program (E4a3g): read
+  // here once, bound into the adapter, the coverage spender and the code guard; the guard
+  // pauses a chain's sends if the row later names another address.
   const evmSettings = loadEvmSettings();
-  const evm: { chain: DeployedEvmChain; client: EvmClient }[] = [];
+  const startupRows = new Map((await asServiceRole(db, loadChains)).map((c) => [c.id, c]));
+  const evm: { chain: SettlementEvmChain; client: EvmClient }[] = [];
   for (const id of config.evmSettlementChains) {
-    const chain = deployedChain(evmSettings, id, { requireReviewed: true });
+    let chain: SettlementEvmChain | undefined;
+    try {
+      chain = bindSettlement(deployedChain(evmSettings, id, { requireReviewed: true }), startupRows.get(id)?.settlementProgram ?? null);
+    } catch (e) {
+      die("refused_to_start", e);
+    }
+    if (!chain) return;
     evm.push({ chain, client: await connectEvm(id, httpTransport(rpcUrlFor(id))) });
   }
   // The RPC clients keep their sockets inside their HTTP agents: one extra handshake per
@@ -134,8 +145,24 @@ async function main(): Promise<void> {
   const exchangeGuard = new NiaraExchangeProgramGuard({ check: () => checkNiaraExchangeProgram(solana), log });
   await exchangeGuard.run();
   exchangeGuard.start(config.niaraExchangeProgramCheckSecs * 1000);
+  // The code at each EVM settlement address against the vendored deployments (E4a3g):
+  // once now, then every SETTLEMENT_CODE_CHECK_SECS. While unknown (or the row names
+  // another address than the bound one), that chain's sends pause; admission is unchanged.
+  // The row is the startup read until the service's catalog exists, then the catalog's.
+  let rowAddress = (chain: ChainId): string | null => startupRows.get(chain)?.settlementProgram ?? null;
+  const codeGuard = new SettlementCodeGuard({ log });
+  for (const e of evm) {
+    codeGuard.watch(e.chain.chain, {
+      bound: e.chain.settlement,
+      current: () => rowAddress(e.chain.chain),
+      getCode: (address) => e.client.getCode({ address }),
+    });
+  }
+  await codeGuard.run();
+  codeGuard.start(config.settlementCodeCheckSecs * 1000);
   // Per chain, why nothing may be sent there now (null: sends allowed), besides an untrusted RPC.
   const sendGates: Partial<Record<ChainId, () => string | null>> = { "solana-devnet": () => exchangeGuard.pausedReason() };
+  for (const e of evm) sendGates[e.chain.chain] = () => codeGuard.pausedReason(e.chain.chain);
 
   // Niara Wallet devices, for passkey-signed orders (docs/webauthn-intent-spec.md).
   const niaraWallets = niaraWalletDirectory(solana, { ttlMs: config.niaraWalletCacheSecs * 1000, nowMs: Date.now });
@@ -153,8 +180,9 @@ async function main(): Promise<void> {
     delegations["solana-devnet"] = splDelegationReader(solana, PROGRAM_ID);
     niaraAllowances = niaraAllowanceReader(solana, { exchangeProgramId: PROGRAM_ID });
     for (const e of evm) {
-      coverage[e.chain.chain] = evmCoverageChecker(e.client, e.chain.contracts.settlement);
-      delegations[e.chain.chain] = evmDelegationReader(e.client, e.chain.contracts.settlement);
+      // The spender: the row's NiaraSettlement address, as bound above.
+      coverage[e.chain.chain] = evmCoverageChecker(e.client, e.chain.settlement);
+      delegations[e.chain.chain] = evmDelegationReader(e.client, e.chain.settlement);
     }
   } else {
     log("delegate_check_disabled", { notice: "orders are matched without on-chain delegate checks" });
@@ -208,6 +236,7 @@ async function main(): Promise<void> {
     programHealth: () => programGuard.health(),
     settlementRpc: () => rpcIds.health(),
     exchangeProgram: () => exchangeGuard.health(),
+    settlementCode: () => codeGuard.health(),
   };
   // Listen at once, in standby (health "standby", API 503) until the service has the
   // single-instance lock and has rebuilt its books; then the real API takes over.
@@ -229,6 +258,7 @@ async function main(): Promise<void> {
       for (const t of timers) clearInterval(t);
       programGuard.stop();
       exchangeGuard.stop();
+      codeGuard.stop();
     },
     db,
     boundMs: config.shutdownDrainSecs * 1000,
@@ -294,6 +324,7 @@ async function main(): Promise<void> {
   if (!started) return; // stopping while in standby
   const service = started;
   live = service;
+  rowAddress = (chain) => service.chainConfig(chain)?.settlementProgram ?? null;
 
   const program = service.chainConfig("solana-devnet")?.settlementProgram;
   if (program !== PROGRAM_ID.toBase58()) {
@@ -315,7 +346,7 @@ async function main(): Promise<void> {
         operator: solanaOperator,
         log,
         rpcIds,
-        clockMarginSecs: config.clockMarginSecs["solana-devnet"]!,
+        clockMarginSecs: config.clockMarginSecs["solana-devnet"],
         sendGate: () => exchangeGuard.pausedReason(),
       }),
     };
@@ -330,6 +361,8 @@ async function main(): Promise<void> {
           replaceAfterBlocks: config.evmReplaceAfterBlocks,
           log,
           rpcIds,
+          clockMarginSecs: config.clockMarginSecs[e.chain.chain],
+          sendGate: () => codeGuard.pausedReason(e.chain.chain),
         });
         log("worker_starting", { chain: e.chain.chain, operator: evmOperator.address });
       }

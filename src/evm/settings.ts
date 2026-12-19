@@ -11,6 +11,12 @@ import { CHAINS, chainIdsOfKind, type ChainId, type ChainIdOfKind } from "../cha
  * Every address is checked on-chain before use (the adapter and the sync compare the
  * contracts' own links and roles with these values), so a wrong entry stops the run
  * instead of sending to the wrong place.
+ *
+ * The NiaraSettlement address is NOT here (E4a3g): its one source is
+ * `public.chains.settlement_program`, bound once at start (`bindSettlement`). The listing
+ * registry and the cashback distributor stay: they are only compared with what that
+ * NiaraSettlement says on-chain. A config file that still names `contracts.settlement` is
+ * refused, so no second copy can drift from the row.
  */
 
 /** The EVM chains: their kind in CHAINS (src/chains.ts), never a list of ids. */
@@ -39,7 +45,6 @@ export interface GasRules {
 
 export interface EvmContracts {
   listingRegistry: Address;
-  settlement: Address;
   cashbackDistributor: Address;
 }
 
@@ -103,9 +108,11 @@ function parseChain(chain: EvmChainId, o: Record<string, unknown>): EvmChainSett
     if (typeof o[k] !== "boolean") throw new EvmSettingsError(`${at(k)} must be true or false`);
   }
   const c = o["contracts"] as Record<string, unknown> | null;
+  if (c && "settlement" in c) {
+    throw new EvmSettingsError(`${at("contracts.settlement")} is not read from the config file: the settlement address is public.chains.settlement_program (E4a3g)`);
+  }
   const contracts = optional(c, () => ({
     listingRegistry: address(at("contracts.listingRegistry"), c!["listingRegistry"]),
-    settlement: address(at("contracts.settlement"), c!["settlement"]),
     cashbackDistributor: address(at("contracts.cashbackDistributor"), c!["cashbackDistributor"]),
   }));
   const g = o["gas"] as Record<string, unknown>;
@@ -186,6 +193,20 @@ export function deployedChain(
     throw new EvmSettingsError(`${chain} is not marked reviewed in the config file: refusing`);
   }
   return s as DeployedEvmChain;
+}
+
+/**
+ * A deployed chain bound to its NiaraSettlement address, read from
+ * `public.chains.settlement_program` (the only source, E4a3g). Bound once at start: the
+ * settlement code guard pauses the chain's sends if the row changes later.
+ */
+export type SettlementEvmChain = DeployedEvmChain & { settlement: Address };
+
+export function bindSettlement(s: DeployedEvmChain, settlementProgram: string | null): SettlementEvmChain {
+  if (settlementProgram === null) {
+    throw new EvmSettingsError(`${s.chain}: public.chains.settlement_program is not set: no settlement address`);
+  }
+  return { ...s, settlement: address(`public.chains.settlement_program of ${s.chain}`, settlementProgram) };
 }
 
 export function explorerTx(s: EvmChainSettings, hash: string): string | null {

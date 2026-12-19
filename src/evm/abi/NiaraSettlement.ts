@@ -1,6 +1,12 @@
 /**
- * NiaraSettlement ABI, vendored from niara-contracts (commit ffbfa68, forge build of
- * 2026-11-15: out/NiaraSettlement.sol/NiaraSettlement.json). Generated; do not edit by hand. TESTNET ONLY.
+ * NiaraSettlement ABI, vendored from niara-contracts (commit 477b109, the build its
+ * RedeploySettlement phase 1 deployed on Base Sepolia; forge build output
+ * out/NiaraSettlement.sol/NiaraSettlement.json, sha256 c24567127a79cf34978564aac0d101653b79b60bb320fb3b5384d31a6d9d9011, solc 0.8.24+commit.e11b9ed9).
+ * This array is that file's `abi` as JSON.stringify(abi, null, 2) (sha256 b4e136ead04615ab094c22fadf0dfa52b9ef3bf19706ff94593e3f748db5b354).
+ * settle(bytes16,address,address,address,address,uint256,uint256,uint64) is 0x332ce398 (it was
+ * 0x42c4c017 before the deadline); errors ZeroDeadline() 0xf728a305 and
+ * SettlementExpired(bytes16,uint64,uint256) 0x73e78319; Settled unchanged.
+ * Generated; do not edit by hand. TESTNET ONLY.
  */
 export const NIARA_SETTLEMENT_ABI = [
   {
@@ -543,6 +549,11 @@ export const NIARA_SETTLEMENT_ABI = [
         "name": "paymentAmount",
         "type": "uint256",
         "internalType": "uint256"
+      },
+      {
+        "name": "deadline",
+        "type": "uint64",
+        "internalType": "uint64"
       }
     ],
     "outputs": [
@@ -1085,6 +1096,27 @@ export const NIARA_SETTLEMENT_ABI = [
   },
   {
     "type": "error",
+    "name": "SettlementExpired",
+    "inputs": [
+      {
+        "name": "matchId",
+        "type": "bytes16",
+        "internalType": "bytes16"
+      },
+      {
+        "name": "deadline",
+        "type": "uint64",
+        "internalType": "uint64"
+      },
+      {
+        "name": "blockTimestamp",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ]
+  },
+  {
+    "type": "error",
     "name": "TimelockNotElapsed",
     "inputs": [
       {
@@ -1128,6 +1160,11 @@ export const NIARA_SETTLEMENT_ABI = [
   {
     "type": "error",
     "name": "ZeroAmount",
+    "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "ZeroDeadline",
     "inputs": []
   },
   {

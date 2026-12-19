@@ -12,7 +12,7 @@ import { asServiceRole, insertMatch, insertOrder } from "../../src/db/repository
 import { loadSettlement, nextMatchToSettle } from "../../src/db/settlements.ts";
 import type { Match } from "../../src/engine/types.ts";
 import { connectEvm, type EvmClient } from "../../src/evm/client.ts";
-import type { DeployedEvmChain } from "../../src/evm/settings.ts";
+import type { SettlementEvmChain } from "../../src/evm/settings.ts";
 import { niaraWalletDirectory } from "../../src/solana/niara-wallet.ts";
 import { PROGRAM_ID } from "../../src/solana/idl.ts";
 import { pdas } from "../../src/solana/accounts.ts";
@@ -225,12 +225,13 @@ describe("EVM (Base Sepolia): killed while sending, a new worker reconciles", ()
   const SHARE = 10n ** 18n;
   const USDT = 1_000_000n;
 
-  const settings = (): DeployedEvmChain => ({
+  const settings = (): SettlementEvmChain => ({
     chain: "base-sepolia",
     evmChainId: 84532,
     deployed: true,
     reviewed: true,
-    contracts: { listingRegistry: getAddress(T.registry), settlement: getAddress(T.settlement), cashbackDistributor: getAddress(T.distributor) },
+    contracts: { listingRegistry: getAddress(T.registry), cashbackDistributor: getAddress(T.distributor) },
+    settlement: getAddress(T.settlement),
     quoteAsset: getAddress(T.usdt),
     operator: operator.address,
     fromBlock: 1n,
@@ -244,6 +245,8 @@ describe("EVM (Base Sepolia): killed while sending, a new worker reconciles", ()
   beforeEach(async () => {
     operator = privateKeyToAccount(generatePrivateKey());
     chain = new MockEvmChain(84532);
+    // The chain's clock is the real one (the match expires an hour from now; settle checks its deadline).
+    chain.genesisTime = BigInt(now()) - chain.block;
     chain.operators.add(operator.address.toLowerCase());
     chain.nativeBalances.set(operator.address.toLowerCase(), 10n ** 18n);
     chain.fund(T.equity, T.seller, 100n * SHARE);

@@ -16,7 +16,7 @@ import { uuidToBytes } from "../../src/engine/ids.ts";
 import { randomMatchId } from "../../src/engine/random-id.ts";
 import type { Match } from "../../src/engine/types.ts";
 import { connectEvm, type EvmClient } from "../../src/evm/client.ts";
-import type { DeployedEvmChain } from "../../src/evm/settings.ts";
+import type { SettlementEvmChain } from "../../src/evm/settings.ts";
 import { createApp } from "../../src/service/http.ts";
 import { OrderService } from "../../src/service/order-service.ts";
 import { pdas } from "../../src/solana/accounts.ts";
@@ -287,12 +287,13 @@ describe("EVM (Base Sepolia): final by nonce only", () => {
   const USDT = 1_000_000n;
   const bumped = (fee: bigint) => (fee * (100n + REPLACEMENT_BUMP_PCT) + 99n) / 100n;
 
-  const settings = (): DeployedEvmChain => ({
+  const settings = (): SettlementEvmChain => ({
     chain: "base-sepolia",
     evmChainId: 84532,
     deployed: true,
     reviewed: true,
-    contracts: { listingRegistry: getAddress(T.registry), settlement: getAddress(T.settlement), cashbackDistributor: getAddress(T.distributor) },
+    contracts: { listingRegistry: getAddress(T.registry), cashbackDistributor: getAddress(T.distributor) },
+    settlement: getAddress(T.settlement),
     quoteAsset: getAddress(T.usdt),
     operator: operator.address,
     fromBlock: 1n,
@@ -335,6 +336,8 @@ describe("EVM (Base Sepolia): final by nonce only", () => {
   beforeEach(async () => {
     operator = privateKeyToAccount(generatePrivateKey());
     chain = new MockEvmChain(84532);
+    // The chain's clock is the real one, never the worker's (clockAhead): settle checks its deadline against it.
+    chain.genesisTime = BigInt(now()) - chain.block;
     chain.operators.add(operator.address.toLowerCase());
     chain.nativeBalances.set(operator.address.toLowerCase(), 10n ** 18n);
     chain.fund(T.equity, T.seller, 100n * SHARE);

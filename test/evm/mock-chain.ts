@@ -26,7 +26,8 @@ import { SETTLE_ABI } from "../../src/evm/errors.ts";
 /**
  * TEST ONLY: an in-memory EVM testnet behind a viem `custom` transport, answering the
  * JSON-RPC methods the adapter, the coverage check and the listing sync use. It models
- * NiaraSettlement.settle (role, pause, replay guard, fee token, listing checks, ceil fee,
+ * NiaraSettlement.settle (role, pause, replay guard, the inclusive deadline against the
+ * block's timestamp (ZeroDeadline, SettlementExpired), fee token, listing checks, ceil fee,
  * transferFrom with OpenZeppelin errors), ListingRegistry.getListing and its events, and
  * ERC-20 balances/allowances. Transactions are real signed transactions: the sender is
  * recovered from the signature, and Tempo (0x76) transactions are deserialized. Every
@@ -108,6 +109,8 @@ const hexNum = (n: bigint | number) => toHex(n);
 export class MockEvmChain {
   chainId: number;
   block = 1_000n;
+  /** Block n's timestamp is genesisTime + n (raise it to make later blocks late). */
+  genesisTime = 1_800_000_000n;
   baseFee = 1_000_000n;
   priorityFee = 1_000n;
   gasPrice = 2_000_000n;
@@ -283,14 +286,17 @@ export class MockEvmChain {
       case "eth_call": {
         const p = params[0] as { to: Address; data: Hex; from?: Address };
         this.calls.push({ method, fn: this.fnName(p.data) });
-        return this.ethCall(p.from ?? zeroAddress, p.to, p.data, false);
+        // A call at a past block runs with that block's timestamp (the state stays the current one).
+        const tag = params[1];
+        const at = typeof tag === "string" && tag.startsWith("0x") ? BigInt(tag) : this.block;
+        return this.ethCall(p.from ?? zeroAddress, p.to, p.data, false, this.timeAt(at));
       }
       case "eth_estimateGas": {
         const p = params[0] as { to: Address; data?: Hex; from?: Address };
         this.calls.push({ method });
         // A plain transfer (no data, e.g. a cancellation to the sender itself).
         if (!p.data || p.data === "0x") return hexNum(21_000n);
-        this.ethCall(p.from ?? zeroAddress, p.to, p.data, false);
+        this.ethCall(p.from ?? zeroAddress, p.to, p.data, false, this.timeAt(this.block));
         return hexNum(this.estimate);
       }
       case "eth_sendRawTransaction": {
@@ -328,10 +334,15 @@ export class MockEvmChain {
     }
   }
 
-  private ethCall(from: Address, to: Address, data: Hex, execute: boolean): Hex {
+  /** Block n's timestamp. */
+  timeAt(n: bigint): bigint {
+    return this.genesisTime + n;
+  }
+
+  private ethCall(from: Address, to: Address, data: Hex, execute: boolean, timestamp: bigint): Hex {
     try {
       const { functionName, args } = decodeFunctionData({ abi: ABI, data });
-      const result = this.dispatch(from, to, functionName, (args ?? []) as readonly unknown[], execute);
+      const result = this.dispatch(from, to, functionName, (args ?? []) as readonly unknown[], execute, timestamp);
       if (result === undefined) return "0x";
       return encodeFunctionResult({ abi: ABI, functionName: functionName as never, result: result as never });
     } catch (e) {
@@ -340,7 +351,7 @@ export class MockEvmChain {
     }
   }
 
-  private dispatch(from: Address, to: Address, fn: string, args: readonly unknown[], execute: boolean): unknown {
+  private dispatch(from: Address, to: Address, fn: string, args: readonly unknown[], execute: boolean, timestamp: bigint): unknown {
     if (isAddressEqual(to, T.settlement)) {
       switch (fn) {
         case "feeToken":
@@ -358,7 +369,7 @@ export class MockEvmChain {
         case "paused":
           return this.paused;
         case "settle":
-          return this.settle(from, args, execute);
+          return this.settle(from, args, execute, timestamp);
       }
     }
     if (isAddressEqual(to, T.registry) && fn === "getListing") {
@@ -375,12 +386,19 @@ export class MockEvmChain {
     throw new Error(`mock chain: no ${fn} on ${to}`);
   }
 
-  private settle(from: Address, args: readonly unknown[], execute: boolean): bigint {
-    const [matchId, asset, payment, buyer, seller, assetAmount, paymentAmount] = args as [Hex, Address, Address, Address, Address, bigint, bigint];
+  /** The settle calls' deadlines, in order (simulations included). */
+  deadlines: bigint[] = [];
+
+  private settle(from: Address, args: readonly unknown[], execute: boolean, timestamp: bigint): bigint {
+    const [matchId, asset, payment, buyer, seller, assetAmount, paymentAmount, deadline] = args as [Hex, Address, Address, Address, Address, bigint, bigint, bigint];
+    this.deadlines.push(deadline);
     if (!this.operators.has(from.toLowerCase())) throw new Revert("AccessControlUnauthorizedAccount", [from, ROLE]);
     if (this.paused) throw new Revert("EnforcedPause", []);
     if (/^0x0+$/.test(matchId)) throw new Revert("ZeroMatchId", []);
     if (this.settled.has(matchId.toLowerCase())) throw new Revert("MatchAlreadySettled", [matchId]);
+    // NiaraSettlement 477b109: after the replay guard, before every external call; inclusive.
+    if (deadline === 0n) throw new Revert("ZeroDeadline", []);
+    if (timestamp > deadline) throw new Revert("SettlementExpired", [matchId, deadline, timestamp]);
     if (isAddressEqual(buyer, seller)) throw new Revert("BuyerEqualsSeller", []);
     if (!isAddressEqual(payment, this.feeToken)) throw new Revert("NotFeeToken", [payment]);
     const al = this.listings.get(asset.toLowerCase());
@@ -538,7 +556,7 @@ export class MockEvmChain {
     this.pendingLogs = [];
     if (tx.data === "0x") return; // a plain transfer: success, no logs
     try {
-      this.ethCall(tx.from, tx.to, tx.data, true);
+      this.ethCall(tx.from, tx.to, tx.data, true, this.timeAt(this.block));
       tx.logs = this.pendingLogs.map((l, i) => ({ ...l, blockNumber: this.block, transactionHash: tx.hash, logIndex: i }));
       this.logs.push(...tx.logs);
     } catch (e) {
@@ -552,7 +570,7 @@ export class MockEvmChain {
       number: hexNum(this.block),
       hash: keccak256(toHex(`block:${this.block}`)),
       parentHash: zeroHash,
-      timestamp: hexNum(1_800_000_000n + this.block),
+      timestamp: hexNum(this.timeAt(this.block)),
       baseFeePerGas: hexNum(this.baseFee),
       gasLimit: hexNum(30_000_000n),
       gasUsed: "0x0",

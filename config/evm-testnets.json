@@ -1,5 +1,5 @@
 {
-  "note": "TESTNET ONLY. Per-chain settings of the EVM testnets, read by the EVM settlement adapter (src/adapters/evm-adapter.ts) and scripts/sync-evm-listings.ts. Public addresses only, no secrets, no RPC URLs. Addresses, deployment blocks and gas figures come from niara-contracts (README 'v1 deployments' and 'Network quirks', and broadcast/Demo.s.sol/<chain id>/run-latest.json) at commit ffbfa68. Nothing settles and the sync writes nothing on a chain until its 'reviewed' is true.",
+  "note": "TESTNET ONLY. Per-chain settings of the EVM testnets, read by the EVM settlement adapter (src/adapters/evm-adapter.ts) and scripts/sync-evm-listings.ts. Public addresses only, no secrets, no RPC URLs. The NiaraSettlement address is not here: its one source is public.chains.settlement_program (E4a3g). Addresses, deployment blocks and gas figures come from niara-contracts (README 'v1 deployments' and 'Network quirks', and broadcast/Demo.s.sol/<chain id>/run-latest.json) at commit ffbfa68. Nothing settles and the sync writes nothing on a chain until its 'reviewed' is true.",
   "chains": {
     "base-sepolia": {
       "evmChainId": 84532,
@@ -7,7 +7,6 @@
       "reviewed": true,
       "contracts": {
         "listingRegistry": "0x883081A2f4D1860aa92f03Cb3FE0f0aDcEc0C58f",
-        "settlement": "0x14C6F9DeD6C97F67149B4305c57331F9d3820B6F",
         "cashbackDistributor": "0x4b10fF1a44Aca4118F75b1f326cC2EE46b73ADD4"
       },
       "quoteAsset": "0x4ED579b02B53d050624c0F04Fb1F4D9b1d347457",
@@ -50,7 +49,6 @@
       "reviewed": false,
       "contracts": {
         "listingRegistry": "0x883081A2f4D1860aa92f03Cb3FE0f0aDcEc0C58f",
-        "settlement": "0x14C6F9DeD6C97F67149B4305c57331F9d3820B6F",
         "cashbackDistributor": "0x4b10fF1a44Aca4118F75b1f326cC2EE46b73ADD4"
       },
       "quoteAsset": "0x4ED579b02B53d050624c0F04Fb1F4D9b1d347457",
@@ -93,7 +91,6 @@
       "reviewed": false,
       "contracts": {
         "listingRegistry": "0x883081A2f4D1860aa92f03Cb3FE0f0aDcEc0C58f",
-        "settlement": "0x14C6F9DeD6C97F67149B4305c57331F9d3820B6F",
         "cashbackDistributor": "0x4b10fF1a44Aca4118F75b1f326cC2EE46b73ADD4"
       },
       "quoteAsset": "0x4ED579b02B53d050624c0F04Fb1F4D9b1d347457",

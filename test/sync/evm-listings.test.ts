@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { getAddress, type Address } from "viem";
 import { connectEvm, latestBlockNumber, type EvmClient } from "../../src/evm/client.ts";
-import type { DeployedEvmChain } from "../../src/evm/settings.ts";
+import type { SettlementEvmChain } from "../../src/evm/settings.ts";
 import { applyEvmListingSync, planEvmListingSync } from "../../src/sync/evm-listings.ts";
 import { LotSizeChangeError } from "../../src/sync/solana-listings.ts";
 import { resetData, startPglite, type TestDb } from "../db/pglite.ts";
@@ -22,13 +22,14 @@ let t: TestDb;
 let mock: MockEvmChain;
 let client: EvmClient;
 
-function settings(over: Partial<DeployedEvmChain> = {}): DeployedEvmChain {
+function settings(over: Partial<SettlementEvmChain> = {}): SettlementEvmChain {
   return {
     chain: "base-sepolia",
     evmChainId: 84532,
     deployed: true,
     reviewed: true,
-    contracts: { listingRegistry: getAddress(T.registry), settlement: getAddress(T.settlement), cashbackDistributor: getAddress(T.distributor) },
+    contracts: { listingRegistry: getAddress(T.registry), cashbackDistributor: getAddress(T.distributor) },
+    settlement: getAddress(T.settlement),
     quoteAsset: getAddress(T.usdt),
     operator: OPERATOR,
     fromBlock: 1n,
@@ -51,8 +52,14 @@ afterAll(async () => {
   await t.pglite.close();
 });
 
+/** The row the operator sets (E4a3g): the sync reads public.chains.settlement_program, never writes it. */
+async function setSettlementRow(address: string | null): Promise<void> {
+  await t.pglite.query(`update public.chains set settlement_program = $1 where id = 'base-sepolia'`, [address]);
+}
+
 beforeEach(async () => {
   await resetData(t.pglite);
+  await setSettlementRow(getAddress(T.settlement));
   mock = new MockEvmChain(84532); // lists mockUSDT, mockBRL, tEQTY and tBOND, all Approved
   client = await connectEvm("base-sepolia", mock.transport());
 });
@@ -149,7 +156,7 @@ describe("apply (PGlite, real migrations)", () => {
     return r.rows;
   }
 
-  it("writes the listings with their approval transaction, and the chain's settlement and USDT; idempotent", async () => {
+  it("writes the listings with their approval transaction and the chain's USDT, never the settlement address; idempotent", async () => {
     const plan = await planEvmListingSync(client, settings());
     expect(await applyEvmListingSync(t.db, plan)).toEqual({ upserted: 3, statusUpdated: 0 });
     expect(await applyEvmListingSync(t.db, plan)).toEqual({ upserted: 3, statusUpdated: 0 });
@@ -170,6 +177,31 @@ describe("apply (PGlite, real migrations)", () => {
       `select settlement_program, quote_asset from public.chains where id = 'base-sepolia'`,
     );
     expect(chain.rows[0]).toEqual({ settlement_program: getAddress(T.settlement), quote_asset: getAddress(T.usdt) });
+  });
+
+  it("checks the plan against the row: another or no settlement address writes nothing, and the row is never changed (E4a3g)", async () => {
+    const plan = await planEvmListingSync(client, settings());
+    const other = getAddress("0x5e771e00000000000000000000000000000000ff");
+    for (const row of [other, null]) {
+      await setSettlementRow(row);
+      await expect(applyEvmListingSync(t.db, plan)).rejects.toThrow(/settlement_program is no longer 0x5E771E0000000000000000000000000000000001.*nothing written/);
+      const chain = await t.pglite.query<{ settlement_program: string | null; quote_asset: string | null }>(
+        `select settlement_program, quote_asset from public.chains where id = 'base-sepolia'`,
+      );
+      expect(chain.rows[0]!.settlement_program).toBe(row);
+      expect(await listings()).toEqual([]);
+    }
+    // Another spelling of the same address is the same address.
+    await setSettlementRow(T.settlement.toLowerCase());
+    expect(await applyEvmListingSync(t.db, plan)).toEqual({ upserted: 3, statusUpdated: 0 });
+    const chain = await t.pglite.query<{ settlement_program: string }>(`select settlement_program from public.chains where id = 'base-sepolia'`);
+    expect(chain.rows[0]!.settlement_program).toBe(T.settlement.toLowerCase());
+  });
+
+  it("the sync's SQL never names settlement_program as a column to write", () => {
+    const src = readFileSync(join(import.meta.dirname, "../../src/sync/evm-listings.ts"), "utf8");
+    expect(src).not.toMatch(/set[^;`]*settlement_program\s*=/i);
+    expect(src).toMatch(/update public\.chains set quote_asset = \$2 where id = \$1 and lower\(settlement_program\) = lower\(\$3\)/);
   });
 
   it("keeps the stored spelling of an address, and mirrors a suspension", async () => {

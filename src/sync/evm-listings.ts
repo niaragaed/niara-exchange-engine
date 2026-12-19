@@ -7,7 +7,7 @@ import { NATIVE_ASSET_TOKEN_ABI } from "../evm/abi/NativeAssetToken.ts";
 import { NIARA_SETTLEMENT_ABI } from "../evm/abi/NiaraSettlement.ts";
 import { latestBlockNumber, type EvmClient } from "../evm/client.ts";
 import { scanLogs } from "../evm/logs.ts";
-import type { DeployedEvmChain, EvmChainId } from "../evm/settings.ts";
+import type { EvmChainId, SettlementEvmChain } from "../evm/settings.ts";
 import { cleanMetadata } from "./metadata.ts";
 import { LotSizeChangeError, type ListingUpsert, type SyncResult } from "./solana-listings.ts";
 
@@ -17,8 +17,13 @@ import { LotSizeChangeError, type ListingUpsert, type SyncResult } from "./solan
  * ListingDelisted), from the deployment block, READ-ONLY, then reads each one's current
  * state with `getListing` (the events find tokens; the contract's state is what counts),
  * and mirrors them into `public.listings` with `lot_size` from the reviewed config file
- * (`config/evm-testnets.json`). Sets `chains.settlement_program` (NiaraSettlement) and
- * `chains.quote_asset` (its feeToken). TESTNET ONLY.
+ * (`config/evm-testnets.json`). Sets `chains.quote_asset` (NiaraSettlement's feeToken).
+ * TESTNET ONLY.
+ *
+ * The NiaraSettlement address is read from `chains.settlement_program` (its one source,
+ * E4a3g) and never written here: it is set by hand when a deployment changes
+ * (docs/deploy-railway.md). The write applies only while the row still names the address
+ * the plan was checked against.
  *
  * Same rules as the Solana sync: Approved listings are upserted, never without a reviewed
  * lot size; a listing no longer Approved only gets its status updated if it is already
@@ -52,6 +57,7 @@ const STATUS: Record<number, ListingStatus | null> = {
 
 export interface EvmSyncPlan {
   chain: EvmChainId;
+  /** chains.settlement_program, as read (checked on-chain, never written). */
   settlementProgram: Address;
   quoteAsset: Address;
   /** The blocks scanned. */
@@ -67,10 +73,10 @@ export interface EvmSyncPlan {
 /** Reads the chain (read-only) and computes what the sync would write. */
 export async function planEvmListingSync(
   client: EvmClient,
-  s: DeployedEvmChain,
+  s: SettlementEvmChain,
   options: { logChunk?: bigint } = {},
 ): Promise<EvmSyncPlan> {
-  const settlement = s.contracts.settlement;
+  const settlement = s.settlement;
   const [feeToken, registry] = await Promise.all([
     client.readContract({ address: settlement, abi: NIARA_SETTLEMENT_ABI, functionName: "feeToken" }),
     client.readContract({ address: settlement, abi: NIARA_SETTLEMENT_ABI, functionName: "listingRegistry" }),
@@ -157,11 +163,14 @@ export async function planEvmListingSync(
 /** Writes the plan in one service_role transaction. */
 export async function applyEvmListingSync(db: Database, plan: EvmSyncPlan): Promise<SyncResult> {
   return asServiceRole(db, async (tx) => {
-    await tx.query(`update public.chains set settlement_program = $2, quote_asset = $3 where id = $1`, [
+    const set = await tx.query<{ id: string }>(`update public.chains set quote_asset = $2 where id = $1 and lower(settlement_program) = lower($3) returning id`, [
       plan.chain,
-      plan.settlementProgram,
       plan.quoteAsset,
+      plan.settlementProgram,
     ]);
+    if (set.rows.length !== 1) {
+      throw new Error(`${plan.chain}: public.chains.settlement_program is no longer ${plan.settlementProgram} (the address this plan was checked against): nothing written`);
+    }
     let upserted = 0;
     for (const u of plan.upserts) {
       // Any stored spelling of the address (EVM addresses are case-insensitive).

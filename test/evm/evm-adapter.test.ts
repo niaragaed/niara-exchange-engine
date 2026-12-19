@@ -1,5 +1,17 @@
+import { existsSync, readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it } from "vitest";
-import { bytesToHex, getAddress, keccak256, type Address, type Hex } from "viem";
+import {
+  ContractFunctionExecutionError,
+  ContractFunctionRevertedError,
+  bytesToHex,
+  encodeErrorResult,
+  getAddress,
+  keccak256,
+  toFunctionSelector,
+  type AbiFunction,
+  type Address,
+  type Hex,
+} from "viem";
 import { generatePrivateKey, privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import {
   EvmSettlementAdapter,
@@ -15,7 +27,9 @@ import type { SentAttempt, SignedAttempt } from "../../src/adapters/settlement-a
 import type { Match } from "../../src/engine/types.ts";
 import { WrongChainError, connectEvm, type EvmClient } from "../../src/evm/client.ts";
 import { evmCoverageChecker, evmDelegationReader } from "../../src/evm/coverage.ts";
-import type { DeployedEvmChain, EvmChainId, GasRules } from "../../src/evm/settings.ts";
+import { bindSettlement, type SettlementEvmChain, type EvmChainId, type GasRules } from "../../src/evm/settings.ts";
+import { NIARA_SETTLEMENT_ABI } from "../../src/evm/abi/NiaraSettlement.ts";
+import { SETTLE_ABI, mapEvmError } from "../../src/evm/errors.ts";
 import { MockEvmChain, T } from "./mock-chain.ts";
 
 /**
@@ -48,13 +62,14 @@ let mock: MockEvmChain;
 let client: EvmClient;
 let n = 0;
 
-function settings(chain: EvmChainId, over: Partial<DeployedEvmChain> = {}): DeployedEvmChain {
+function settings(chain: EvmChainId, over: Partial<SettlementEvmChain> = {}): SettlementEvmChain {
   return {
     chain,
     evmChainId: CHAIN_IDS[chain],
     deployed: true,
     reviewed: true,
-    contracts: { listingRegistry: getAddress(T.registry), settlement: getAddress(T.settlement), cashbackDistributor: getAddress(T.distributor) },
+    contracts: { listingRegistry: getAddress(T.registry), cashbackDistributor: getAddress(T.distributor) },
+    settlement: getAddress(T.settlement),
     quoteAsset: getAddress(T.usdt),
     operator: operator.address,
     fromBlock: 1n,
@@ -101,7 +116,7 @@ async function setup(chain: EvmChainId = "base-sepolia"): Promise<void> {
   client = await connectEvm(chain, mock.transport());
 }
 
-function adapter(chain: EvmChainId = "base-sepolia", over: Partial<DeployedEvmChain> = {}, extra: Partial<EvmAdapterOptions> = {}) {
+function adapter(chain: EvmChainId = "base-sepolia", over: Partial<SettlementEvmChain> = {}, extra: Partial<EvmAdapterOptions> = {}) {
   return EvmSettlementAdapter.create({ client, settings: settings(chain, over), operator, receiptTimeoutMs: 60, receiptPollMs: 5, logChunk: 1_000n, ...extra });
 }
 
@@ -231,6 +246,146 @@ describe("settle on Base Sepolia (EIP-1559)", () => {
     const out = await a.settle(m);
     expect(out).toEqual({ txHash: mock.sent()[0]!.hash, alreadySettled: false });
     expect(mock.sent()).toHaveLength(1);
+  });
+});
+
+describe("EVM settle deadline (E4a3g)", () => {
+  const NEW_SELECTOR = "0x332ce398"; // settle(bytes16,address,address,address,address,uint256,uint256,uint64), niara-contracts 477b109
+  const OLD_SELECTOR = "0x42c4c017"; // settle(bytes16,address,address,address,address,uint256,uint256), before 477b109
+  const word = (hex: string, side: "left" | "right" = "left") => {
+    const h = hex.replace(/^0x/, "").toLowerCase();
+    return side === "left" ? h.padStart(64, "0") : h.padEnd(64, "0");
+  };
+
+  it("the vendored ABI has the deadline settle only: 0x332ce398, never the old 0x42c4c017", () => {
+    const settles = NIARA_SETTLEMENT_ABI.filter((i) => i.type === "function" && i.name === "settle");
+    expect(settles).toHaveLength(1);
+    expect(toFunctionSelector(settles[0] as AbiFunction)).toBe(NEW_SELECTOR);
+    expect(toFunctionSelector("function settle(bytes16,address,address,address,address,uint256,uint256)")).toBe(OLD_SELECTOR);
+    const selectors = NIARA_SETTLEMENT_ABI.filter((i) => i.type === "function").map((i) => toFunctionSelector(i as AbiFunction));
+    expect(selectors).not.toContain(OLD_SELECTOR);
+    const errors = Object.fromEntries(NIARA_SETTLEMENT_ABI.filter((i) => i.type === "error").map((i) => [i.name, toFunctionSelector(i as never)]));
+    expect(errors["ZeroDeadline"]).toBe("0xf728a305");
+    expect(errors["SettlementExpired"]).toBe("0x73e78319");
+  });
+
+  it("the vendored ABI equals niara-contracts' build output at 477b109 (when that repository is on this machine)", () => {
+    const out = "/mnt/c/Users/henri/niara-contracts/out/NiaraSettlement.sol/NiaraSettlement.json";
+    if (!existsSync(out)) return; // the build output is not part of this repository
+    const built = JSON.parse(readFileSync(out, "utf8")) as { abi: unknown };
+    expect(JSON.parse(JSON.stringify(NIARA_SETTLEMENT_ABI))).toEqual(built.abi);
+  });
+
+  it("sends the calldata byte for byte: selector 0x332ce398, then matchId, the two tokens, buyer, seller, both amounts and deadline = expiresAt - 2 (Base Sepolia's margin)", async () => {
+    const a = await adapter();
+    mock.genesisTime = 1_797_000_000n; // the chain's clock before the match's expiry
+    const m = match("base-sepolia", { expiresAt: 1_797_644_825 });
+    await a.settle(m);
+    const expected =
+      NEW_SELECTOR +
+      word(matchIdBytes16(m.id), "right") +
+      word(T.equity) +
+      word(T.usdt) +
+      word(T.buyer) +
+      word(T.seller) +
+      word((10n * SHARE).toString(16)) +
+      word((250n * USDT).toString(16)) +
+      word((1_797_644_825n - 2n).toString(16));
+    const [tx] = mock.sent();
+    expect(tx!.data).toBe(expected);
+    expect(tx!.data.length).toBe(2 + 8 + 8 * 64);
+    // The simulation, the gas estimate and the mined call carried the same deadline.
+    expect(mock.deadlines).toEqual([1_797_644_823n, 1_797_644_823n, 1_797_644_823n]);
+    for (const t of mock.sent()) expect(t.data.startsWith(OLD_SELECTOR)).toBe(false);
+  });
+
+  it.each([
+    ["base-sepolia", 2],
+    ["robinhood-testnet", 3],
+    ["tempo-testnet", 3],
+    ["hyperevm-testnet", 3],
+  ] as const)("%s: deadline = expiresAt - its measured margin (%i s); a configured margin replaces it", async (chain, margin) => {
+    await setup(chain);
+    const m = match(chain);
+    await (await adapter(chain)).settle(m);
+    expect(mock.deadlines.at(-1)).toBe(BigInt(m.expiresAt - margin));
+    expect(mock.sent().every((t) => t.data.startsWith(NEW_SELECTOR))).toBe(true);
+    await (await adapter(chain, {}, { clockMarginSecs: 7 })).settle(match(chain));
+    expect(mock.deadlines.at(-1)).toBe(BigInt(1_900_000_000 - 7));
+  });
+
+  it("refuses a margin below 1 s at creation, and a match whose deadline would not be positive as engine_bug, before any call", async () => {
+    await expect(adapter("base-sepolia", {}, { clockMarginSecs: 0 })).rejects.toThrow(/clockMarginSecs must be a whole number >= 1/);
+    const a = await adapter();
+    const before = mock.calls.length;
+    const f = await failure(a.settle(match("base-sepolia", { expiresAt: 2 })));
+    expect([f.kind, f.transient]).toEqual(["engine_bug", false]);
+    expect(mock.calls.slice(before).filter((c) => c.fn === "settle")).toEqual([]);
+    expect(mock.count("eth_sendRawTransaction")).toBe(0);
+  });
+
+  it("the deadline is inclusive: a block at the deadline second settles; a simulation past it is a final expired_on_chain, never sent", async () => {
+    const a = await adapter();
+    const m = match("base-sepolia");
+    // The next block (where the transaction is mined) has timestamp = deadline.
+    mock.genesisTime = BigInt(m.expiresAt - 2) - (mock.block + 1n);
+    expect((await a.settle(m)).alreadySettled).toBe(false);
+    expect(mock.sent()[0]!.status).toBe("success");
+    // Latest block already past the next match's deadline.
+    const late = match("base-sepolia");
+    mock.genesisTime = BigInt(late.expiresAt - 2) - mock.block + 1n;
+    const f = await failure(a.settle(late));
+    expect([f.kind, f.errorName, f.transient]).toEqual(["expired_on_chain", "SettlementExpired", false]);
+    expect(f.message).toMatch(/^expired_on_chain: SettlementExpired\(0x[0-9a-f]{32}, 1899999998, 1899999999\)$/);
+    expect(mock.sent()).toHaveLength(1);
+  });
+
+  it("a settle mined after its deadline (reverted SettlementExpired) is a final failure: attemptState names it, and settle never sends again", async () => {
+    const a = await adapter();
+    const m = match("base-sepolia");
+    const signed = await sendHeld(a, m);
+    // Simulated in time; mined one block later, past the deadline.
+    mock.genesisTime = BigInt(m.expiresAt - 2) - (mock.block + 1n) + 1n;
+    mock.release();
+    expect(mock.sent()[0]!.status).toBe("reverted");
+    const st = await a.attemptState(m, signed);
+    expect(st).toMatchObject({ state: "failed", reason: expect.stringMatching(/^reverted on-chain: expired_on_chain: SettlementExpired/) });
+    expect(st.state === "failed" && st.final?.kind).toBe("expired_on_chain");
+    const f = await failure(a.settle(m));
+    expect(f.kind).toBe("expired_on_chain");
+    expect(mock.sent()).toHaveLength(1);
+  });
+
+  it("maps the two deadline errors: SettlementExpired to expired_on_chain, ZeroDeadline to engine_bug, both final", () => {
+    const revert = (errorName: "SettlementExpired" | "ZeroDeadline", args: readonly unknown[]) =>
+      new ContractFunctionExecutionError(
+        new ContractFunctionRevertedError({ abi: SETTLE_ABI, functionName: "settle", data: encodeErrorResult({ abi: SETTLE_ABI, errorName, args } as never) }),
+        { abi: SETTLE_ABI, functionName: "settle", args: [] },
+      );
+    const expired = mapEvmError(revert("SettlementExpired", [`0x${"11".repeat(16)}`, 100n, 101n]));
+    expect(expired).toBeInstanceOf(SettlementFailure);
+    expect(expired).toMatchObject({ kind: "expired_on_chain", errorName: "SettlementExpired", transient: false });
+    const zero = mapEvmError(revert("ZeroDeadline", []));
+    expect(zero).toMatchObject({ kind: "engine_bug", errorName: "ZeroDeadline", transient: false });
+  });
+
+  it("pauses while the send gate says so: nothing simulated, signed or rebroadcast; resumes when it clears", async () => {
+    let gate: string | null = "unknown_settlement_code";
+    const a = await adapter("base-sepolia", {}, { sendGate: () => gate });
+    const m = match("base-sepolia");
+    const f = await failure(a.settle(m));
+    expect([f.kind, f.message]).toEqual(["transient", "base-sepolia: settlement sends are paused (unknown_settlement_code)"]);
+    expect(mock.count("eth_sendRawTransaction")).toBe(0);
+    gate = null;
+    const signed = await sendHeld(a, m);
+    mock.forget(signed.txHash as Hex);
+    gate = "settlement_address_changed";
+    const sends = mock.count("eth_sendRawTransaction");
+    expect(await a.attemptState(m, signed)).toMatchObject({ state: "pending" });
+    expect(mock.count("eth_sendRawTransaction")).toBe(sends); // no rebroadcast while paused
+    gate = null;
+    expect(await a.attemptState(m, signed)).toMatchObject({ state: "pending" });
+    expect(mock.count("eth_sendRawTransaction")).toBe(sends + 1);
   });
 });
 
@@ -550,6 +705,20 @@ describe("per-chain gas rules", () => {
 });
 
 describe("allowance check (spec §3.5 on EVM)", () => {
+  it("the spender is the row's settlement address (public.chains.settlement_program, E4a3g), never another deployment's", async () => {
+    const row = "0xfdef67ed2b3b0b30e16db4834a7ff74eb0c5c8de"; // as a row may spell it
+    const bound = bindSettlement(settings("base-sepolia"), row);
+    expect(bound.settlement).toBe(getAddress(row));
+    // The seller approved the old address (T.settlement) only: no coverage for the row's.
+    const reader = evmDelegationReader(client, bound.settlement);
+    expect(await reader.read(T.seller, T.equity)).toMatchObject({ ok: true, delegatedAmount: 0n, balance: 100n * SHARE });
+    const check = evmCoverageChecker(client, bound.settlement);
+    expect((await check.check([{ mint: T.equity, wallet: T.seller, amount: SHARE }]))[0]).toMatch(/allowance/);
+    mock.approve(T.equity, T.seller, bound.settlement, 5n * SHARE);
+    expect(await reader.read(T.seller, T.equity)).toMatchObject({ ok: true, delegatedAmount: 5n * SHARE });
+    expect(await check.check([{ mint: T.equity, wallet: T.seller, amount: SHARE }])).toEqual([null]);
+  });
+
   it("reads the allowance to NiaraSettlement and the balance for the aggregate check (no expiry)", async () => {
     const reader = evmDelegationReader(client, getAddress(T.settlement));
     // E4a3: eth_blockNumber, then eth_getCode and both eth_call at that block.

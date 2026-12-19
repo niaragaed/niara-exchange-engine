@@ -7,6 +7,7 @@ import { isSolanaAddress } from "../intents/validate.ts";
 import { WALLET_ORIGIN } from "../intents/webauthn.ts";
 import type { ProgramHealth } from "../solana/niara-wallet-program.ts";
 import type { ExchangeProgramHealth } from "../solana/niara-exchange-program.ts";
+import type { SettlementCodeHealth } from "../evm/settlement-code.ts";
 import { ClosedError } from "./in-flight.ts";
 import type { OrderService, Reply } from "./order-service.ts";
 import { NO_CLIENT_IP, RateLimiter } from "./rate-limit.ts";
@@ -34,7 +35,10 @@ import { deployedCommit } from "./version.ts";
  *                                                    sends are paused (E4a3e); niaraExchangeProgram: once
  *                                                    checked, the live niara_exchange build (label, whether it
  *                                                    enforces the settle deadline) and whether Solana sends are
- *                                                    paused (E4a3g); status unchanged)
+ *                                                    paused (E4a3g); settlementCode: per EVM settlement
+ *                                                    chain once checked, the NiaraSettlement deployment at
+ *                                                    chains.settlement_program (known or not) and whether
+ *                                                    its sends are paused (E4a3g); status unchanged)
  *
  * Bodies above `maxBodyBytes` are refused with 413 before they are parsed.
  *
@@ -86,6 +90,11 @@ export interface EdgeOptions {
    * changing `status`. Absent (or null): no field.
    */
   exchangeProgram?: () => ExchangeProgramHealth | null;
+  /**
+   * The EVM settlement code guard (src/evm/settlement-code.ts): shown as `settlementCode`,
+   * per chain once checked, never changing `status`. Absent or empty: no field.
+   */
+  settlementCode?: () => Partial<Record<string, SettlementCodeHealth>>;
   /**
    * Limits of `POST /v1/wallets/:wallet/passkeys/recheck` (defaults: 6 per minute per
    * wallet, 30 per minute per client IP). The IP key and clock default to `rateLimit`'s.
@@ -181,6 +190,7 @@ export function createApp(service: OrderService, options: EdgeOptions & { maxBod
       ...programField(options),
       ...settlementRpcField(options),
       ...exchangeProgramField(options),
+      ...settlementCodeField(options),
     }),
   );
 
@@ -259,6 +269,12 @@ function exchangeProgramField(options: EdgeOptions): { niaraExchangeProgram?: Ex
   return field === null ? {} : { niaraExchangeProgram: field };
 }
 
+/** `{ settlementCode }` once the guard has checked a chain, else nothing. */
+function settlementCodeField(options: EdgeOptions): { settlementCode?: Partial<Record<string, SettlementCodeHealth>> } {
+  const field = options.settlementCode?.() ?? {};
+  return Object.keys(field).length === 0 ? {} : { settlementCode: field };
+}
+
 /** `{ settlementRpc }` once the worker's adapters watch a chain, else nothing. */
 function settlementRpcField(options: EdgeOptions): { settlementRpc?: Partial<Record<string, RpcIdHealth>> } {
   const field = options.settlementRpc?.() ?? {};
@@ -277,6 +293,7 @@ export function createStandbyApp(options: EdgeOptions): Hono {
       detail: "waiting for the previous instance to stop and release the single-instance lock; not serving yet",
       ...programField(options),
       ...exchangeProgramField(options),
+      ...settlementCodeField(options),
     }),
   );
   app.all("*", (c) => {

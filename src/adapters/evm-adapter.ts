@@ -25,7 +25,8 @@ import { NIARA_SETTLEMENT_ABI } from "../evm/abi/NiaraSettlement.ts";
 import { latestBlockNumber, type EvmClient } from "../evm/client.ts";
 import { SETTLE_ABI, mapEvmError } from "../evm/errors.ts";
 import { findLogBackward } from "../evm/logs.ts";
-import type { DeployedEvmChain } from "../evm/settings.ts";
+import type { SettlementEvmChain } from "../evm/settings.ts";
+import { CLOCK_MARGINS, settleDeadline } from "./clock-margin.ts";
 import { SettlementFailure } from "./failure.ts";
 import type { RpcIdGuard } from "./rpc-id-guard.ts";
 import type {
@@ -48,8 +49,15 @@ import type {
  *    A transaction sent earlier for the match (kept here, and recorded by the worker so
  *    it survives a restart) is resolved first with `attemptState`: while it may still be
  *    mined, nothing is sent again.
- * 2. `settle` is SIMULATED (`eth_call` from the operator). A failed simulation is never
- *    sent; its custom error is decoded (contract or token).
+ *    The NiaraSettlement address is `public.chains.settlement_program`, bound at start
+ *    (`settings.settlement`, E4a3g); it is checked on-chain (links, role) and its runtime
+ *    code by the settlement code guard, which `sendGate` reflects.
+ * 2. `settle(matchId, asset, payment, buyer, seller, assetAmount, paymentAmount, deadline)`
+ *    (selector 0x332ce398; `deadline = expiresAt − clockMarginSecs`, uint64, inclusive
+ *    on-chain, E4a3g) is SIMULATED (`eth_call` from the operator). A failed simulation is
+ *    never sent; its custom error is decoded (contract or token): SettlementExpired is
+ *    `expired_on_chain` and ZeroDeadline `engine_bug`, both final. A settle mined reverted
+ *    is simulated again at its block to name the error.
  * 3. Gas: the node's estimate x the chain's multiplier, refused above the chain's
  *    per-transaction cap; fees per the chain's pricing (EIP-1559, Tempo with its fee
  *    token, or legacy); the operator must be able to pay gas limit x max fee.
@@ -85,7 +93,8 @@ import type {
 
 export interface EvmAdapterOptions {
   client: EvmClient;
-  settings: DeployedEvmChain;
+  /** The chain's settings, bound to its row's settlement address (`bindSettlement`). */
+  settings: SettlementEvmChain;
   /** The settlement operator (SETTLEMENT_OPERATOR_ROLE), decrypted from its keystore. */
   operator: LocalAccount;
   receiptTimeoutMs?: number;
@@ -100,6 +109,14 @@ export interface EvmAdapterOptions {
   log?: (event: string, data?: Record<string, unknown>) => void;
   /** Counts the RPC's wrong transaction ids; once it pauses this chain, nothing is sent (E4a3e). */
   rpcIds?: RpcIdGuard;
+  /** The settle deadline's clock margin, seconds (E4a3g; default: the chain's measured one). */
+  clockMarginSecs?: number;
+  /**
+   * Why nothing may be sent on this chain right now, or null (E4a3g: the code at the
+   * settlement address is not a known deployment, or the row changed). Checked before
+   * signing and before any rebroadcast.
+   */
+  sendGate?: () => string | null;
 }
 
 /** Default EVM_REPLACE_AFTER_BLOCKS: 50 blocks, about 100 s on Base Sepolia (2 s blocks). */
@@ -169,9 +186,9 @@ interface TxRequest {
 const pad32 = (a: Address): Hex => `0x${a.slice(2).toLowerCase().padStart(64, "0")}`;
 
 export class EvmSettlementAdapter implements SettlementAdapter {
-  readonly chain: DeployedEvmChain["chain"];
+  readonly chain: SettlementEvmChain["chain"];
   private readonly client: EvmClient;
-  private readonly s: DeployedEvmChain;
+  private readonly s: SettlementEvmChain;
   private readonly operator: LocalAccount;
   private readonly receiptTimeoutMs: number;
   private readonly receiptPollMs: number;
@@ -179,6 +196,8 @@ export class EvmSettlementAdapter implements SettlementAdapter {
   private readonly replaceAfterBlocks: bigint;
   private readonly log: (event: string, data?: Record<string, unknown>) => void;
   private readonly rpcIds: RpcIdGuard | null;
+  private readonly clockMarginSecs: number;
+  private readonly sendGate: () => string | null;
   /** Per match, the attempt this process sent whose outcome is not known yet (recorded by the worker first). */
   private readonly inflight = new Map<string, SignedAttempt>();
   /** Per attempt hash, the block number at its first observation without a receipt (blocks, never seconds). */
@@ -200,6 +219,16 @@ export class EvmSettlementAdapter implements SettlementAdapter {
     this.log = o.log ?? (() => undefined);
     this.rpcIds = o.rpcIds ?? null;
     this.rpcIds?.watch(this.chain);
+    const margin = o.clockMarginSecs ?? CLOCK_MARGINS[this.chain].secs;
+    if (margin === undefined || !Number.isSafeInteger(margin) || margin < 1) throw new RangeError(`clockMarginSecs must be a whole number >= 1, got ${margin}`);
+    this.clockMarginSecs = margin;
+    this.sendGate = o.sendGate ?? (() => null);
+  }
+
+  /** Why nothing may be sent now (untrusted RPC, unknown settlement code), or null. */
+  private pausedReason(): string | null {
+    if (this.rpcIds?.paused(this.chain)) return "rpc_untrusted: the RPC answered wrong transaction ids, until the service restarts";
+    return this.sendGate();
   }
 
   /**
@@ -213,7 +242,7 @@ export class EvmSettlementAdapter implements SettlementAdapter {
     if (!isAddressEqual(o.operator.address, s.operator)) {
       throw new SettlementFailure("precondition", `the operator key is ${o.operator.address}, not the configured operator ${s.operator}`);
     }
-    const settlement = s.contracts.settlement;
+    const settlement = s.settlement;
     const read = <F extends "feeToken" | "listingRegistry" | "cashbackDistributor" | "SETTLEMENT_OPERATOR_ROLE">(functionName: F) =>
       a.call(() => o.client.readContract({ address: settlement, abi: NIARA_SETTLEMENT_ABI, functionName }));
     const [feeToken, registry, distributor, role] = await Promise.all([
@@ -261,7 +290,7 @@ export class EvmSettlementAdapter implements SettlementAdapter {
     const hash = attempt.txHash as Hex;
     const id = matchIdBytes16(match.id);
     const receipt = await this.receiptOf(hash);
-    if (receipt) return this.fromReceipt(match, id, hash, receipt);
+    if (receipt) return await this.fromReceipt(match, id, hash, receipt);
     const nonce = attempt.evmNonce ?? (await this.legacyBound(match, hash)).nonce;
     // No receipt: the same signed bytes again (same hash, same nonce). Whatever the node
     // answers ("already known", "nonce too low", ...), the nonce check below decides.
@@ -270,7 +299,7 @@ export class EvmSettlementAdapter implements SettlementAdapter {
     if (mined > nonce) {
       // The nonce is used. By this transaction (its receipt was not indexed a moment ago)?
       const late = await this.receiptOf(hash);
-      if (late) return this.fromReceipt(match, id, hash, late);
+      if (late) return await this.fromReceipt(match, id, hash, late);
       // By a same-nonce sibling that settled the match (the attempt it replaced, or the other way round)?
       if (await this.isSettled(id)) {
         const by = await this.settleTransactionOf(match, id);
@@ -299,12 +328,40 @@ export class EvmSettlementAdapter implements SettlementAdapter {
     );
   }
 
-  /** A mined attempt: landed only with the match's Settled event (a cancellation is mined without it). */
-  private fromReceipt(match: Match, id: Hex, hash: Hex, r: { status: string; logs: readonly Pick<Log, "address" | "data" | "topics">[] }): AttemptState {
+  /**
+   * A mined attempt: landed only with the match's Settled event (a cancellation is mined
+   * without it). Reverted: failed, with a final failure when the revert is the deadline's
+   * (E4a3g: named by simulating the settle again at its block).
+   */
+  private async fromReceipt(
+    match: Match,
+    id: Hex,
+    hash: Hex,
+    r: { status: string; blockNumber?: bigint; logs: readonly Pick<Log, "address" | "data" | "topics">[] },
+  ): Promise<AttemptState> {
     this.forget(match.id, hash);
-    if (r.status !== "success") return { state: "failed", reason: "reverted on-chain" };
-    const settles = r.logs.some((l) => isAddressEqual(l.address, this.s.contracts.settlement) && decodeSettled(l)?.matchId.toLowerCase() === id);
+    if (r.status !== "success") {
+      const final = r.blockNumber === undefined ? null : await this.finalRevert(match, id, r.blockNumber);
+      return final ? { state: "failed", reason: `reverted on-chain: ${final.message}`, final } : { state: "failed", reason: "reverted on-chain" };
+    }
+    const settles = r.logs.some((l) => isAddressEqual(l.address, this.s.settlement) && decodeSettled(l)?.matchId.toLowerCase() === id);
     return settles ? { state: "landed", txHash: hash } : { state: "failed", reason: "mined without settling the match (a cancellation used its nonce)" };
+  }
+
+  /**
+   * Why a settle mined reverted in `block`, if it is final: the same settle simulated
+   * again at that block (its timestamp, its state) and decoded. `expired_on_chain` or
+   * `engine_bug`, else null (another reason, or the simulation cannot tell: RPC trouble,
+   * a node without that block's state).
+   */
+  private async finalRevert(match: Match, id: Hex, block: bigint): Promise<SettlementFailure | null> {
+    try {
+      await this.client.simulateContract({ ...this.settleCall(match, id), blockNumber: block } as never);
+      return null;
+    } catch (e) {
+      const f = e instanceof SettlementFailure ? e : mapEvmError(e);
+      return f !== "already_settled" && (f.kind === "expired_on_chain" || f.kind === "engine_bug") ? f : null;
+    }
   }
 
   /**
@@ -312,16 +369,15 @@ export class EvmSettlementAdapter implements SettlementAdapter {
    * not errors here: the caller checks the nonce. An answer with another hash is counted.
    */
   private async rebroadcast(hash: Hex, signed: Uint8Array): Promise<void> {
-    if (this.rpcIds?.paused(this.chain)) return;
+    if (this.pausedReason() !== null) return;
     const answer = await this.client.sendRawTransaction({ serializedTransaction: bytesToHex(signed) }).catch(() => null);
     if (answer !== null && answer.toLowerCase() !== hash.toLowerCase()) this.rpcIds?.record(this.chain, hash, answer);
   }
 
-  /** Refuses to sign anything while this chain's sends are paused (rpc_untrusted). */
+  /** Refuses to sign anything while this chain's sends are paused (rpc_untrusted, unknown settlement code). */
   private assertSending(): void {
-    if (this.rpcIds?.paused(this.chain)) {
-      throw new SettlementFailure("transient", `${this.chain}: settlement sends are paused (rpc_untrusted: the RPC answered wrong transaction ids) until the service restarts`);
-    }
+    const paused = this.pausedReason();
+    if (paused !== null) throw new SettlementFailure("transient", `${this.chain}: settlement sends are paused (${paused})`);
   }
 
   /**
@@ -429,7 +485,14 @@ export class EvmSettlementAdapter implements SettlementAdapter {
     return this.outcome(match, id, attempt.txHash as Hex);
   }
 
+  /** `settle(...)` for `match`, with its on-chain deadline (E4a3g); a match without a valid one is an engine bug. */
   private settleCall(match: Match, id: Hex) {
+    let deadline: bigint;
+    try {
+      deadline = settleDeadline(match.expiresAt, this.clockMarginSecs);
+    } catch (e) {
+      throw new SettlementFailure("engine_bug", `engine_bug: no valid settle deadline: ${e instanceof Error ? e.message : String(e)}`);
+    }
     const args = [
       id,
       getAddress(match.asset),
@@ -438,14 +501,15 @@ export class EvmSettlementAdapter implements SettlementAdapter {
       getAddress(match.seller),
       match.quantity,
       match.paymentAmount,
+      deadline,
     ] as const;
-    return { address: this.s.contracts.settlement, abi: SETTLE_ABI, functionName: "settle", args, account: this.operator.address } as const;
+    return { address: this.s.settlement, abi: SETTLE_ABI, functionName: "settle", args, account: this.operator.address } as const;
   }
 
   private settleRequest(call: ReturnType<EvmSettlementAdapter["settleCall"]>): TxRequest {
     return {
       what: "settle",
-      to: this.s.contracts.settlement,
+      to: this.s.settlement,
       data: encodeFunctionData({ abi: SETTLE_ABI, functionName: "settle", args: call.args }),
       estimate: () => this.client.estimateContractGas(call as never),
     };
@@ -544,6 +608,9 @@ export class EvmSettlementAdapter implements SettlementAdapter {
     if (receipt.status === "success") return { txHash: hash, alreadySettled: false };
     // Reverted on-chain after a passing simulation: another settlement may have landed first.
     if (await this.isSettled(id)) return { txHash: await this.settleTransactionOf(match, id), alreadySettled: true };
+    // Mined after its deadline (E4a3g)? Final, never retried.
+    const final = await this.finalRevert(match, id, receipt.blockNumber);
+    if (final) throw final;
     throw new SettlementFailure("program", `settle transaction ${hash} reverted on-chain`);
   }
 
@@ -559,7 +626,7 @@ export class EvmSettlementAdapter implements SettlementAdapter {
 
   private async isSettled(id: Hex): Promise<boolean> {
     return this.call(() =>
-      this.client.readContract({ address: this.s.contracts.settlement, abi: NIARA_SETTLEMENT_ABI, functionName: "settledMatches", args: [id] }),
+      this.client.readContract({ address: this.s.settlement, abi: NIARA_SETTLEMENT_ABI, functionName: "settledMatches", args: [id] }),
     );
   }
 
@@ -570,7 +637,7 @@ export class EvmSettlementAdapter implements SettlementAdapter {
       findLogBackward(
         this.client,
         {
-          address: this.s.contracts.settlement,
+          address: this.s.settlement,
           topics: [SETTLED_TOPIC],
           indexed: [pad32(getAddress(match.asset)), pad32(this.s.quoteAsset), pad32(getAddress(match.buyer))],
           fromBlock: this.s.fromBlock,

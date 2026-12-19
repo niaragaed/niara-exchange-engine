@@ -11,15 +11,18 @@ import type { ChainId } from "../chains.ts";
  *
  *     deadline = expiresAt − margin
  *
- * with a margin at least the worst lag measured on that chain (rounded up to the next
- * whole second, the rule E4p2 used for Solana): a settlement then lands at most at
+ * with a margin at least the worst lag measured on that chain, rounded up to the next
+ * whole second (the rule E4p2 used for Solana). The lag is measured as an upper bound
+ * (E4a3g): the time the RPC's answer was RECEIVED (local clock + the median NTP offset)
+ * minus the chain's timestamp, for each block at its first sight (EVM, polled every
+ * 0.25 s) or each Clock read (Solana). A settlement then lands at most at
  * `expiresAt − margin + lag < expiresAt` by UTC. The margin is always at least 1 s, which
  * also turns the spec's exclusive `expiresAt` into the chains' inclusive deadline.
  *
  * `secs` is the default and the floor: SETTLE_CLOCK_MARGIN_SECS_<CHAIN> (e.g.
  * SETTLE_CLOCK_MARGIN_SECS_SOLANA_DEVNET) may raise a chain's margin, never lower it below
- * what was measured (src/config.ts). A chain without a measurement (`null`) has no
- * deadline yet and cannot be settled with one.
+ * what was measured (src/config.ts). Every chain of src/chains.ts has an entry: a chain
+ * cannot be added without its measurement (the same guarantee on every chain).
  */
 export interface ClockMargin {
   /** Seconds subtracted from `expiresAt`: the default and the floor. */
@@ -30,18 +33,35 @@ export interface ClockMargin {
   measured: string;
 }
 
-export const CLOCK_MARGINS: Readonly<Record<ChainId, ClockMargin | null>> = {
+export const CLOCK_MARGINS: Readonly<Record<ChainId, ClockMargin>> = {
   "solana-devnet": {
     secs: 3,
-    worstLagSecs: 2.06,
+    worstLagSecs: 2.27,
     measured:
       "E4p (2026-12-18): 117 reads of the devnet Clock sysvar at processed, confirmed and finalized against NTP-corrected UTC, " +
-      "0 to 2.06 s behind, never ahead (niara-exchange-solana docs/devnet-deploy.md, 'Devnet clock vs UTC'; decision E4p2)",
+      "0 to 2.06 s behind at the request's midpoint, never ahead; 2.27 s at most at the answer's receipt (E4a3g recomputation) " +
+      "(niara-exchange-solana docs/devnet-deploy.md, 'Devnet clock vs UTC'; decision E4p2)",
   },
-  "base-sepolia": null,
-  "robinhood-testnet": null,
-  "hyperevm-testnet": null,
-  "tempo-testnet": null,
+  "base-sepolia": {
+    secs: 2,
+    worstLagSecs: 1.06,
+    measured: "E4a3g (2026-12-19, 03:44-04:05 UTC): 1 099 blocks in 3 runs, lag median 0.35 s, 0.95 s at most at the midpoint, 1.06 s at most at receipt (docs/settlement-idempotency.md §7)",
+  },
+  "robinhood-testnet": {
+    secs: 3,
+    worstLagSecs: 2.6,
+    measured: "E4a3g (2026-12-19, 03:44-04:05 UTC): 436 blocks in 3 runs, lag median 1.23 s, 2.15 s at most at the midpoint, 2.60 s at most at receipt (docs/settlement-idempotency.md §7)",
+  },
+  "hyperevm-testnet": {
+    secs: 3,
+    worstLagSecs: 2.72,
+    measured: "E4a3g (2026-12-19, 03:44-04:05 UTC): 253 blocks in 3 runs, lag median 0.51 s, 1.71 s at most at the midpoint, 2.72 s at most at receipt (docs/settlement-idempotency.md §7)",
+  },
+  "tempo-testnet": {
+    secs: 3,
+    worstLagSecs: 2.08,
+    measured: "E4a3g (2026-12-19, 03:44-04:05 UTC): 542 blocks in 3 runs, lag median 1.20 s, 1.87 s at most at the midpoint, 2.08 s at most at receipt (docs/settlement-idempotency.md §7)",
+  },
 };
 
 /** The highest margin the configuration accepts, seconds. */

@@ -1,0 +1,15 @@
+{
+  "note": "TESTNET ONLY. Per EVM chain, the runtime code hashes (keccak256 of eth_getCode, = the account's codeHash) of the NiaraSettlement deployments the engine settles with (E4a3g). The runtime code embeds the constructor's immutables, so a hash is per deployment. An empty list: that chain's deadline deployment is not live yet, and its settlement sends stay paused (unknown_settlement_code).",
+  "chains": {
+    "base-sepolia": [
+      {
+        "label": "niara-contracts-477b109-redeploy-phase1",
+        "codeHash": "0x126ff65263fe3bc49dd8fdedd32aec712cc7dee110e59614724bf911bb48a241",
+        "source": "Read on 2026-12-19 at block 73651182 with eth_getCode and eth_getProof (same codeHash) at the address RedeploySettlement phase 1 created in block 73630354 (niara-contracts broadcast/RedeploySettlement.s.sol/84532/run-latest.json, commit 477b109). 7 685 bytes, identical to out/NiaraSettlement.sol/NiaraSettlement.json deployedBytecode with its one immutable (listingRegistry 0x883081A2f4D1860aa92f03Cb3FE0f0aDcEc0C58f) masked."
+      }
+    ],
+    "robinhood-testnet": [],
+    "tempo-testnet": [],
+    "hyperevm-testnet": []
+  }
+}
